@@ -123,7 +123,7 @@ class WorkerAdapter(Adapter):
 
     async def _remember(self):
         """A program that lists things is asked once it is up; the answers are kept, so the lists work while it is stopped."""
-        m = self.spec.get("models") or {}
+        m = next((x for x in self._listings() if x.get("list_path")), {})
         asks = {**({"models": m["list_path"]} if m.get("list_path") else {}), **{k: v["path"] for k, v in (self.spec.get("info") or {}).items() if v.get("remember")}}
         for key, path in asks.items():
             try:
@@ -142,14 +142,18 @@ class WorkerAdapter(Adapter):
             return d
         return {**json.loads(self._memo(name).read_text()), "stale": True} if i.get("remember") and self._memo(name).exists() else i.get("stopped", {"status": "stopped"})
 
+    def _listings(self) -> list: return m if isinstance(m := self.spec.get("models") or [], list) else [m]   # "models" in the spec: one listing or several, since one program may serve different kinds of files for different capabilities
+
     def models(self) -> list:
-        m = self.spec.get("models") or {}
-        if not m.get("root"): return []
-        root, caps = settings.location(m["root"]), m.get("capabilities") or list(self.capabilities)
-        if not root.exists(): return []
-        out = [{"name": str(p.relative_to(root)), "capabilities": caps, "size": p.stat().st_size, "format": p.suffix.lstrip("."), "mtime": p.stat().st_mtime} for g in m.get("glob", []) for p in sorted(root.glob(g)) if p.is_file()]
-        for d in sorted(root.glob("*/")) if m.get("dirs_with") else []:
-            if (d / m["dirs_with"]).exists(): out.append({"name": d.name, "capabilities": caps, "size": sum(f.stat().st_size for f in d.rglob("*") if f.is_file()), "format": "folder", "mtime": d.stat().st_mtime})
+        """What this program's files offer. A listing: {"root": a location, "glob": [files], "dirs": [folders], "dirs_with": a file each offered folder holds, "capabilities": what these serve (all the adapter's when absent), "name": a pattern whose first group is the asset's name (the path below root when absent)}."""
+        out = []
+        for m in self._listings():
+            if not m.get("root") or not (root := settings.location(m["root"])).exists(): continue
+            caps = m.get("capabilities") or list(self.capabilities)
+            named = lambda p, plain: found[1] if m.get("name") and (found := re.search(m["name"], str(p.relative_to(root)))) else plain
+            out += [{"name": named(p, str(p.relative_to(root))), "capabilities": caps, "size": p.stat().st_size, "format": p.suffix.lstrip("."), "mtime": p.stat().st_mtime} for g in m.get("glob", []) for p in sorted(root.glob(g)) if p.is_file()]
+            folders = [d for d in sorted(root.glob("*/")) if m.get("dirs_with") and (d / m["dirs_with"]).exists()] + [d for g in m.get("dirs", []) for d in sorted(root.glob(g)) if d.is_dir()]
+            out += [{"name": named(d, d.name), "capabilities": caps, "size": sum(f.stat().st_size for f in d.rglob("*") if f.is_file()), "format": "folder", "mtime": d.stat().st_mtime} for d in folders]
         return out
 
 def post_later(service, path: str):

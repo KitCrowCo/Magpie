@@ -45,12 +45,25 @@ async def locations(request):
     return {"home": str(Path.home()), "locations": [{"name": n, **v, "exists": Path(v["path"]).exists(), "disk": hardware.disk(v["path"])} for n, v in settings.locations().items()]}   # home: so a manager can give another machine the same place under its own home
 
 def _move_tree(src: Path, dst: Path) -> dict:
-    """Everything in src into dst; refuses before touching anything if a name is already taken there."""
-    dst.mkdir(parents=True, exist_ok=True)
-    items = list(src.iterdir()) if src.exists() else []
-    if taken := [i.name for i in items if (dst / i.name).exists()]: raise HTTPException(status_code=409, detail=f"already at the destination: {taken[:10]}")
-    for i in items: shutil.move(str(i), dst / i.name)
-    return {"moved": len(items)}
+    """Everything in src merged into dst. A folder on both sides is merged the same way. A file on both sides: when size and time agree it is taken as the same and the source's copy stays where it is; otherwise the newer one ends up in dst and the older is kept under dst/_replaced/<time>/ at the same path. Nothing is deleted."""
+    aside, n = dst / "_replaced" / time.strftime("%Y%m%d-%H%M%S"), {"moved": 0, "same": 0, "replaced": 0}
+    def keep(p: Path, rel: Path): (aside / rel).parent.mkdir(parents=True, exist_ok=True) or shutil.move(str(p), aside / rel)
+    def merge(a: Path, b: Path, rel: Path):
+        b.mkdir(parents=True, exist_ok=True)
+        for i in sorted(a.iterdir()):
+            there, r = b / i.name, rel / i.name
+            if i == dst or (rel == Path() and i.name == "_replaced"): continue   # the destination inside the source, and what earlier merges set aside, stay put
+            if not there.exists() and not there.is_symlink(): shutil.move(str(i), there); n["moved"] += 1
+            elif i.is_dir() and there.is_dir() and not i.is_symlink(): merge(i, there, r)
+            elif i.is_file() and there.is_file() and i.stat().st_size == there.stat().st_size and abs(i.stat().st_mtime - there.stat().st_mtime) < 2: n["same"] += 1
+            else:
+                newer = i.lstat().st_mtime > there.lstat().st_mtime
+                keep(there if newer else i, r)
+                if newer: shutil.move(str(i), there)
+                n["replaced"] += 1
+        if a != src and not any(a.iterdir()): a.rmdir()   # a merged folder left empty is gone; the location's old folder itself stays
+    if src.exists(): merge(src, dst, Path())
+    return {**n, **({"kept_in": str(aside)} if n["replaced"] else {})}
 
 @router.get("/browse", scope="admin")
 async def browse(request):
@@ -76,7 +89,7 @@ async def location_set(request, name: str):
         if logs: settings.set_path(f"locations.{name}", {"path": new, "kind": b.get("kind") or cur.get("kind", "long")}, "location set"); journal.start()
     settings.set_path(f"locations.{name}", {"path": new, "kind": b.get("kind") or cur.get("kind", "long")}, "location set")
     Path(new).mkdir(parents=True, exist_ok=True)
-    journal.event("location.set", name=name, path=new, moved=moved.get("moved", 0))
+    journal.event("location.set", name=name, path=new, **{k: v for k, v in moved.items() if v})
     jobs.kick()
     return {"name": name, **settings.locations()[name], **moved}
 

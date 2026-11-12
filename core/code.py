@@ -90,7 +90,7 @@ def _restart_later(by: str):
 @router.get("/node/code")
 async def code_view(request):
     fs = await asyncio.to_thread(files)
-    return {"fingerprint": fingerprint(fs), "files": fs, "skip": CODE_SKIP, "kept": _kept(), "supervised": _supervised(), "python": sys.version.split()[0]}
+    return {"fingerprint": fingerprint(fs), "files": fs, "home": str(settings.HOME), "skip": CODE_SKIP, "kept": _kept(), "supervised": _supervised(), "python": sys.version.split()[0]}
 
 @router.put("/node/code")
 async def code_put(request):

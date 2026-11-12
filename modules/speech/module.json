@@ -166,7 +166,7 @@
   }
  ],
  "defaults": {
-  "_doc": "One worker process in this module's own environment. Another engine (a better TTS, a phone-sized STT) is one more adapter here. Files are in the audio_models location.",
+  "_doc": "One worker process in this module's own environment. Another engine (a better TTS, a phone-sized STT) is one more adapter here. Files are in the audio_models location. What it offers is listed from those files: each Piper voice (text to speech) and each recognizer fetched (speech to text), so a role can be bound to either.",
   "adapters": {
    "speech": {
     "capabilities": {
@@ -211,15 +211,27 @@
      "ram_gb": 1.5
     },
     "idle_stop_s": 1800,
-    "models": {
-     "root": "audio_models",
-     "glob": [
-      "piper/**/*.onnx"
-     ],
-     "capabilities": [
-      "text_to_speech"
-     ]
-    },
+    "models": [
+     {
+      "root": "audio_models",
+      "glob": [
+       "piper/**/*.onnx"
+      ],
+      "capabilities": [
+       "text_to_speech"
+      ]
+     },
+     {
+      "root": "audio_models",
+      "dirs": [
+       "whisper/models--*--faster-whisper-*"
+      ],
+      "name": "faster-whisper-(.+)$",
+      "capabilities": [
+       "speech_to_text"
+      ]
+     }
+    ],
     "info": {
      "voice_list": {
       "path": "/api/voices",

@@ -291,6 +291,12 @@
     {
      "pip": [
       "lightrag-hku[api]",
+      "pypdf",
+      "pypdf2",
+      "pycryptodome",
+      "python-docx",
+      "python-pptx",
+      "openpyxl",
       "ollama==0.6.2"
      ]
     },
