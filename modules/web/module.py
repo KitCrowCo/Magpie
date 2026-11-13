@@ -115,4 +115,6 @@ class Web(Adapter):
         journal.event("web.search", job=job.id, query=str(job.body["query"])[:300], results=len(got))
         return {"query": job.body["query"], "outside": True, "results": [{"title": x.get("title", ""), "url": x.get("url", ""), "text": x.get("content", "")} for x in got]}
 
+def standby() -> list: return Web.models(None)   # what this module serves, listed while it is off
+
 def setup(ctx): ctx.add_adapter(Web("web"))

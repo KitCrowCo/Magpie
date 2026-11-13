@@ -6,7 +6,7 @@ Each module is in one state, and a manager can see all of them before deciding a
   active       its capabilities are on offer
 modules/ ships with the code; node.json "module_dirs" adds more. "always": true marks modules with nothing to install (the node's own tools).
 The capability registry answers "who can do this, for this model" - the only question the portal needs answered."""
-import sys, json, time, inspect, importlib
+import sys, json, time, types, inspect, importlib
 from pathlib import Path
 from core import settings, hardware, journal, jobs, drivers, services
 from core.adapters import WorkerAdapter
@@ -113,8 +113,41 @@ def could() -> dict:
 
 def models(capability: str = "", refresh: bool = False) -> list:
     """Every model every active adapter can serve, one list. Reads files only. Briefly cached: a listing is often asked for many times per page."""
+    if refresh: _CACHE["st"] = 0
     if refresh or time.time() - _CACHE["t"] > 5: _CACHE.update(t=time.time(), models=[{"modified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(m.get("mtime", 0))), "details": {"format": m.get("format", "")}, **m, "adapter": a.name} for a in ADAPTERS.values() for m in a.models()])
     return [m for m in _CACHE["models"] if not capability or capability in m.get("capabilities", [])]
+
+def _import(name: str):
+    if str(settings.HOME) not in sys.path: sys.path.insert(0, str(settings.HOME))
+    return importlib.import_module(f"""modules.{ALL[name]["dir"].name}.module""")
+
+def _standby_of(name: str) -> list:
+    """What one installed, inactive module would serve: its table adapters' listings, and its module.py's standby() for an adapter it makes itself. Reads files only: nothing is set up or started."""
+    m, opts = ALL[name], (drivers.state(name) or {}).get("options", {})
+    out = []
+    for key, spec in (settings.get(f"{name}.adapters", {}) or {}).items():
+        if not isinstance(spec, dict) or not spec.get("enabled", True): continue
+        a = types.SimpleNamespace(spec=spec, capabilities={k: v for k, v in spec.get("capabilities", {}).items() if drivers.when(v, opts)})
+        a._listings = lambda a=a: WorkerAdapter._listings(a)
+        out += [{**x, "adapter": key} for x in WorkerAdapter.models(a)]
+    if (m["dir"] / "module.py").exists() and hasattr(mod := _import(name), "standby"): out += [{"adapter": name, **x} for x in mod.standby()]
+    return [{**x, "standby": name} for x in out]
+
+def standby(capability: str = "") -> list:
+    """Models of the programs installed here but not active: offered so a manager can pin them or plan for them, each marked with the module that would have to be active ("standby"). A module whose listing fails is left out and said in the log."""
+    if time.time() - _CACHE.get("st", 0) > 5:
+        found = []
+        for n in [n for n, m in ALL.items() if not m["active"] and m["spec"].get("provides") and _ready(n)]:
+            try: found += _standby_of(n)
+            except Exception as e: print(f"[MODULE] {n}: its models could not be listed while it is off: {type(e).__name__}: {e}", flush=True)
+        _CACHE.update(st=time.time(), standby=found)
+    return [m for m in _CACHE["standby"] if not capability or capability in m.get("capabilities", [])]
+
+def waking(capability: str, model: str) -> str:
+    """The inactive module that holds this model, when the node is to start such a module for work that names it (modules.activate_on_call); "" otherwise."""
+    if not model or not settings.get("modules.activate_on_call", True): return ""
+    tag = lambda n: n if ":" in n else f"{n}:latest"
+    return next((m["standby"] for m in standby(capability) if tag(m["name"]) == tag(model)), "")
 
 def resolve(capability: str, model: str = "", adapter: str = ""):
     """The adapter for one request: named outright; else the one holding this model; else node policy (defaults.<capability>); else the only or first one able."""

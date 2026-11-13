@@ -39,7 +39,7 @@ class Instance(Adapter):
             rt["env"] = {k: v.replace("{instance}", self.inst) for k, v in rt.get("env", {}).items()}
             chat, embed = _choice(self.spec, "chat"), _choice(self.spec, "embed")
             if miss := [k for k, c in (("chat", chat), ("embedding", embed)) if not c.get("model")]: raise RuntimeError(f"""{self.name} has no {" and no ".join(miss)} model: choose them in the group's settings""")
-            rt["env"].update(LLM_MODEL=_routed(chat), EMBEDDING_MODEL=_routed(embed), EMBEDDING_DIM=str(embed.get("dim") or await _measure_dim(_routed(embed))))
+            rt["env"].update(LLM_MODEL=_routed(chat), EMBEDDING_MODEL=_routed(embed), EMBEDDING_DIM=str(embed.get("dim") or await _measure_dim(_routed(embed))), **{_PROGRAM()[k]["env"]: str(v) for k, v in (self.spec.get("program") or {}).items() if k in _PROGRAM()})
             self.service.spec.update(rt)
             if not await self.service.start(rt["cmd"], rt["env"]): raise RuntimeError(f"""{self.name} is not running ({self.service.status}): {" | ".join(self.service.tail(3))}""")
             self.service.measure()
@@ -53,6 +53,7 @@ class Instance(Adapter):
             yield {"type": "done", "reason": "stop"}
             return
         cap, b = self.capabilities[job.capability], job.body
+        if self._queued(): self.retry_later()
         if cap.get("upload"): b = {**b, "name": _safe_name(str(b["name"]))}
         if cap.get("stored"): data = await asyncio.to_thread(self._stored, cap["stored"], b)
         elif cap.get("pages") and "page" not in b: data = {cap["pages"]["list"]: await self._all(service, job.capability, b)}
@@ -60,10 +61,12 @@ class Instance(Adapter):
         else:
             data = await self._send(service, cap["path"], cap["upload"]["field"], str(b["name"]), base64.b64decode(b["data"]), float(cap.get("timeout_s", 600))) if cap.get("upload") else await self._ask(service, cap.get("method", "POST"), render(cap["path"], b), self._body(cap, b), float(cap.get("timeout_s", 120)), render(cap["query"], {**cap.get("query_add", {}), **b}) if cap.get("query") else None)
             data = data if isinstance(data, dict) else {cap.get("as", "items"): data}   # a program that answers a bare list: the list under the name the table gives
+            if (q := cap.get("queue_when")) and all(dig(data, k) == v for k, v in q.items()): data = self._queue(job.capability, b, data)
             if cap.get("upload"): data = {**data, "name": b["name"]}
             if cap.get("replace") and b.get("name"): self._added({**self._added(), str(b["name"]): _sha(b)})
             if cap.get("forget"): self._added({})   # the group was emptied: nothing counts as added before, so the next sync sends everything
         for key, more in (cap.get("also") or {}).items(): data = {**data, key: dig(await self._ask(service, "GET", more["path"], None, 30.0), more["take"])}
+        if cap.get("shows_queued"): data = {**data, "queued": self._queued()}
         if cap.get("text"): yield {"type": "text", "text": str(dig(data, cap["text"]) or "")}
         yield {"type": "result", "data": data}
         yield {"type": "done", "reason": "stop"}
@@ -89,6 +92,39 @@ class Instance(Adapter):
         entry = json.loads(files[-1].read_text()).get(str(render(how["key"], b)))
         if entry is None: raise HTTPException(status_code=404, detail=f"""{self.name}: {files[-1].name} has no entry {render(how["key"], b)}""")
         return {"id": render(how["key"], b), "text": str(dig(entry, how["take"]) if how.get("take") else entry)}
+
+    # --- Asked while the program was busy: kept and sent again ---
+
+    def _queue_file(self): return settings.location("knowledge") / self.inst / "queued.json"
+    def _queued(self) -> list: return json.loads(self._queue_file().read_text()) if self._queue_file().exists() else []
+
+    def _keep(self, items: list):
+        self._queue_file().parent.mkdir(parents=True, exist_ok=True)
+        self._queue_file().write_text(json.dumps(items, indent=1))
+
+    def _queue(self, capability: str, b: dict, said: dict) -> dict:
+        """A request the program refused because it was busy ("queue_when" in the table), kept in the group's folder and sent again until taken. The same request asked again is kept once."""
+        item = {"capability": capability, "body": {k: v for k, v in b.items() if k != "model"}, "t": time.time(), "said": str(dig(said, "message") or "")[:300]}
+        if not any(i["capability"] == capability and i["body"] == item["body"] for i in self._queued()): self._keep([*self._queued(), item])
+        journal.event("knowledge.queued", group=self.inst, capability=capability)
+        self.retry_later()
+        return {**said, "status": "queued", "queued": len(self._queued()), "note": "the program is busy: kept, and sent again as soon as it takes it"}
+
+    def retry_later(self):
+        if not getattr(self, "_retrying", None) or self._retrying.done(): self._retrying = jobs.spawn(self._retry())
+
+    async def _retry(self):
+        """Every RETRY_S, the oldest kept request sent again; one taken is dropped from the list, one refused as busy again stays. A request the program refuses for another reason is dropped and said in the journal."""
+        while self._queued():
+            await asyncio.sleep(RETRY_S)
+            item, cap = self._queued()[0], self.capabilities.get(self._queued()[0]["capability"], {})
+            try:
+                await _ensure(self)
+                got = await self._ask(self.service, cap.get("method", "POST"), render(cap["path"], item["body"]), self._body(cap, item["body"]), float(cap.get("timeout_s", 120)))
+                if all(dig(got, k) == v for k, v in (cap.get("queue_when") or {}).items()): continue
+                journal.event("knowledge.queued.sent", group=self.inst, capability=item["capability"], status=str(dig(got, "status") or ""))
+            except Exception as e: journal.event("knowledge.queued.failed", group=self.inst, capability=item["capability"], error=f"{type(e).__name__}: {e}"[:300])   # a kept request that cannot be sent is not kept forever
+            self._keep([i for i in self._queued() if i != item])
 
     def _added(self, new: dict = None) -> dict:
         """What has been added under which name, with the hash of its content: read, or written when new is given."""
@@ -118,6 +154,8 @@ class Instance(Adapter):
         return r.json()
 
 INSTANCES: dict = {}
+RETRY_S = 15   # how often a request kept while the program was busy is sent again
+_PROGRAM = lambda: settings.get("knowledge.program_settings", {}) or {}   # {field: {"env", "label", "type", "default", "hint"}}: the program's own settings a group may set, given to it as environment
 
 async def _ensure(inst: Instance):
     """Brings the server up through the scheduler, so it is counted against the node's memory."""
@@ -173,7 +211,7 @@ async def _measure_dim(model: str) -> int:
 def _same(a: dict, b: dict) -> bool: return (a.get("source", ""), a.get("model", "")) == (b.get("source", ""), b.get("model", ""))
 def _stored(name: str) -> bool: return any((settings.location("knowledge") / name / "rag_storage").glob("*")) if (settings.location("knowledge") / name / "rag_storage").exists() else False
 
-def _view(inst) -> dict: return {"name": inst.inst, "status": inst.service.status, "chat": _choice(inst.spec, "chat"), "embed": _choice(inst.spec, "embed"), "ram_gb": inst.mem.get("ram_gb", 2.0), "notes": inst.spec.get("notes", ""), "stored": _stored(inst.inst), "data": str(settings.location("knowledge") / inst.inst)}
+def _view(inst) -> dict: return {"name": inst.inst, "status": inst.service.status, "chat": _choice(inst.spec, "chat"), "embed": _choice(inst.spec, "embed"), "ram_gb": inst.mem.get("ram_gb", 2.0), "notes": inst.spec.get("notes", ""), **(inst.spec.get("program") or {}), "queued": len(inst._queued()), "stored": _stored(inst.inst), "data": str(settings.location("knowledge") / inst.inst)}
 
 async def groups(request): return {"groups": [_view(i) for i in INSTANCES.values()], "sources": sorted((settings.get("remote.sources", {}) or {}).keys())}
 
@@ -189,7 +227,8 @@ async def group_set(request, group: str):
     pick = {k: {"source": str((b.get(k) or {}).get("source") or ""), "model": str((b.get(k) or {}).get("model") or "").strip(), **({"dim": int(b[k]["dim"])} if (b.get(k) or {}).get("dim") else {})} for k in ("chat", "embed")}
     if bad := [c["source"] for c in pick.values() if c["source"] and c["source"] not in known]: raise HTTPException(status_code=400, detail=f"no model source named {bad[0]} on this node - sources: {sorted(known)}")
     if old and _stored(group) and not _same(_choice(old.spec, "embed"), pick["embed"]) and not b.get("embed_change_ok"): raise HTTPException(status_code=409, detail=f"""{group} holds data embedded with {_routed(_choice(old.spec, "embed"))}: searches with another embedding model find nothing. Remove its data and add the documents again, or confirm the change.""")
-    spec = {"memory": {"ram_gb": float(b.get("ram_gb") or 2.0)}, "notes": str(b.get("notes") or "")[:2000], **pick}
+    program = {k: (int(b[k]) if f.get("type") == "integer" else float(b[k]) if f.get("type") == "number" else str(b[k])) for k, f in _PROGRAM().items() if b.get(k) not in (None, "")}   # only what is set: the rest stays the program's own default
+    spec = {"memory": {"ram_gb": float(b.get("ram_gb") or 2.0)}, "notes": str(b.get("notes") or "")[:2000], **pick, **({"program": program} if program else {})}
     settings.set_path(f"knowledge.instances.{group}", spec, str(b.get("source") or request.state.key.get("name", "")))
     if old:
         if old.service.running(): await old.service.stop("group settings changed")
@@ -226,6 +265,6 @@ def setup(ctx):
             ctx.add_adapter(INSTANCES[name])   # each group is an adapter of its own: its name is the "model" a knowledge request names
     ctx.add_router(router)
     ctx.add_asset_kind("knowledge", {"label": "Knowledge group", "about": "A body of documents that can be asked. Each group has its own server and data folder, and its own two models: one that reads and answers, one that embeds.",
-        "fields": [{"name": "chat", "label": "Model that reads and answers", "pick": "model:chat", "required": True}, {"name": "embed", "label": "Model that embeds", "pick": "model:embed", "required": True, "hint": "Changing it later makes what is stored unfindable: the documents then have to be added again."}, {"name": "ram_gb", "label": "Memory for its server (GB)", "type": "number", "default": 2.0}, {"name": "notes", "label": "What it holds", "type": "long", "hint": "For people and for models choosing where to look."}],
+        "fields": [{"name": "chat", "label": "Model that reads and answers", "pick": "model:chat", "required": True}, {"name": "embed", "label": "Model that embeds", "pick": "model:embed", "required": True, "hint": "Changing it later makes what is stored unfindable: the documents then have to be added again."}, {"name": "ram_gb", "label": "Memory for its server (GB)", "type": "number", "default": 2.0}, {"name": "notes", "label": "What it holds", "type": "long", "hint": "For people and for models choosing where to look."}, *({"name": k, "advanced": True, **{x: v for x, v in f.items() if x != "env"}} for k, f in _PROGRAM().items())],
         "holds": True, "list": _asset_list, "set": group_set, "remove": group_remove})   # holds: removing one may also delete what it stored (?data=1)
     print(f"""[KNOWLEDGE] instances: {sorted(INSTANCES) or 'none'}""", flush=True)

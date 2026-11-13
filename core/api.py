@@ -27,6 +27,11 @@ def make_job(request: Request, capability: str, body: dict, adapter: str = ""):
     """The job for one request; 404 with what would help when nothing here can do it. Nothing is started by this."""
     model = str(body.get("model") or "")
     a = modules.resolve(capability, model, adapter or str(body.get("adapter") or ""))
+    if not a and (off := modules.waking(capability, model)):   # the model's program is installed but off: started for this work, and kept on (deactivate it to stop offering it)
+        modules.activate(off)
+        modules.remember_active(off)
+        journal.event("module.woken", module=off, model=model, capability=capability)
+        a = modules.resolve(capability, model, adapter or str(body.get("adapter") or ""))
     if not a:
         able = modules.capabilities().get(capability)
         raise HTTPException(status_code=404, detail=f"no model {model!r} for {capability} on this node (see /models)" if able else f"this node has nothing active that does {capability} (see /modules)")
@@ -238,7 +243,7 @@ async def models_list(request):
     extra = {}
     for a in modules.ADAPTERS.values():
         if hasattr(a, "listed"): extra.update(a.listed())
-    return {**extra, "models": modules.models(request.query_params.get("capability", ""), refresh=bool(request.query_params.get("refresh")))}
+    return {**extra, "models": modules.models(request.query_params.get("capability", ""), refresh=bool(request.query_params.get("refresh"))) + ([] if request.query_params.get("active") else modules.standby(request.query_params.get("capability", "")))}   # ?active=1: only what is on offer now
 
 # --- A program's status and its own controls, by what they are rather than which program ---
 

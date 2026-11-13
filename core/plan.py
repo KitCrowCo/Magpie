@@ -10,6 +10,8 @@ CORE = {   # the node's own knobs, in the same shape a module declares its setti
     "scheduler.max_hold_s": {"type": "number", "label": "Longest wait behind loaded work (s)", "when": "now", "default": 900, "min": 0, "hint": "after this, the oldest waiting job wins: what stands in its way finishes its running work and stops"},
     "scheduler.wait_for_memory": {"type": "boolean", "label": "Wait when memory is short", "when": "now", "default": False, "hint": "off: a job that cannot fit with everything stoppable stopped fails at once and says by how much"},
     "jobs.kept_days": {"type": "number", "label": "Days an unfetched answer is kept", "when": "start", "default": 7, "min": 0, "hint": "answers of work that went on without its caller, removed at start when older than this"},
+    "modules.activate_on_call": {"type": "boolean", "label": "Turn an installed program on for work that names its model", "when": "now", "default": True, "hint": "the models of programs installed but off are listed (marked standby) so they can be pinned; with this on, the first work that names one turns its program on and it stays on. Off: such work is refused until the program is turned on"},
+    "code.keep": {"type": "number", "label": "Earlier versions of Magpie's code kept", "when": "now", "default": 5, "min": 1, "hint": "each update keeps only the files it replaced; the oldest kept versions beyond this are removed at the next update"},
     "resources.reserve_gb": {"type": "number", "label": "Memory kept for the system (GB)", "when": "now", "default": 2.5, "min": 0, "hint": "never promised to any service"},
 }
 
@@ -37,6 +39,9 @@ def _alone_set(a, model: str, service: str) -> dict:
 def make(capability: str, model: str = "", want: dict = None, adapter: str = "") -> dict:
     """{"fits": "yes" | "yes_if" | "no", "needs", "have", "ways", "will"}. LookupError when nothing here does this."""
     a = modules.resolve(capability, model, adapter)
+    if not a and (off := modules.waking(capability, model) or next((m["standby"] for m in modules.standby(capability) if m["name"] == model), "")):
+        on = settings.get("modules.activate_on_call", True)
+        return {"fits": "yes" if on else "yes_if", "running": False, "standby": off, "needs": {"service": "", "ram_gb": 0.0, "gpu_gb": 0.0, "alone": False, "keep": False, "source": "unknown until its program is on"}, "have": have(), "will": f"its program {off} is installed and off: " + ("it is turned on when work names this model, then planned as usual" if on else "turn it on first (Machines), or set modules.activate_on_call"), "ways": [] if on else [{"id": "activate", "label": f"Turn {off} on", "fits": True, "auto": False, "activate": off, "set": {}}]}
     if not a: raise LookupError(f"no model {model!r} for {capability} on this node" if modules.capabilities().get(capability) else f"nothing active on this node does {capability}")
     if not a.needs_service(types.SimpleNamespace(capability=capability, model=model, body=want or {}, session="default", record={})): return {"fits": "yes", "running": True, "needs": {"service": "", "ram_gb": 0.0, "gpu_gb": 0.0, "alone": False, "keep": False, "source": "estimated", "elsewhere": True}, "have": have(), "ways": [], "will": "Nothing starts on this node for it: the work is done where the model is."}
     p = a.plan(capability, model, {**(want or {}), "_room_gb": have()["free_if_alone_gb"]})

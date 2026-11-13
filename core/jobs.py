@@ -30,10 +30,11 @@ class Job:
         self.id = clean_id(rid) or uuid.uuid4().hex[:12]
         self.capability, self.adapter, self.body, self.model, self.session, self.priority, self.key = capability, adapter, body, model, session, int(priority), key
         self.phase, self.t0, self.t_grant, self.t_first, self.out, self.task, self.outcome, self.reason = "queued", time.time(), None, None, asyncio.Queue(), None, None, ""
+        self.out_n = 0
         self.pieces, self.timings, self.service, self.need, self.cancelled, self.result, self.record, self.granted, self.wait_load, self.background, self.holds_slot = 0, {}, None, None, False, None, {}, asyncio.Event(), None, False, False
         JOBS[self.id] = self
 
-    def public(self) -> dict: return {"id": self.id, "capability": self.capability, "kind": self.capability, "adapter": self.adapter.name, "model": self.model, "session": self.session, "phase": self.phase, "priority": self.priority, "age_s": round(time.time() - self.t0, 1), "service": self.service.name if self.service else None, "timings": self.timings, "progress": self.record.get("progress")}
+    def public(self) -> dict: return {"id": self.id, "capability": self.capability, "kind": self.capability, "adapter": self.adapter.name, "model": self.model, "session": self.session, "phase": self.phase, "priority": self.priority, "age_s": round(time.time() - self.t0, 1), "service": self.service.name if self.service else None, "timings": self.timings, "progress": self.record.get("progress"), "out_n": self.out_n, **({"live_tps": round(self.out_n / max(time.time() - self.t_first, 0.001), 1)} if self.t_first and self.out_n else {})}
 
 # --- Running one job ---
 
@@ -56,6 +57,7 @@ async def _run(job: Job):
         else: job.phase, job.t_grant = "running", time.time()
         async for ev in job.adapter.run(job, job.service):
             if job.t_first is None and ev.get("type") in ("text", "thinking", "tool_calls", "result"): job.t_first = time.time()
+            if ev.get("type") in ("text", "thinking"): job.out_n += 1   # pieces streamed so far: about one token each from the model programs here, so a running job's speed can be seen before its own figures come at the end
             t = ev.get("type")
             if t == "usage":
                 job.timings.update({k: v for k, v in ev.items() if k != "type"})

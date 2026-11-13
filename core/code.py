@@ -11,7 +11,7 @@ from core.http import Router, json_body
 
 router = Router()
 CODE_SKIP = {"dirs": [".git", ".venv", "venv", "data", "__pycache__", ".pytest_cache", ".ipynb_checkpoints", "node_modules"], "names": ["node.json", "magpie.env", ".env", "first_admin.key"], "suffixes": [".pyc", ".pyo", ".save", ".bak", ".log", ".key"]}
-KEEP = 5   # earlier versions kept; the oldest beyond this are removed when a new one is kept
+def _keep() -> int: return max(1, int(settings.get("code.keep", 5) or 5))   # earlier versions kept; the oldest beyond this are removed when a new one is kept
 CHECK_IMPORT = "import core.contract, core.http, core.settings, core.modules, core.api"   # what must import in the changed copy before it replaces this one
 
 def _kept_dir() -> Path: return settings.STATE / "code"
@@ -73,7 +73,7 @@ def _apply(changes: dict, remove: list, label: str) -> dict:
     for rel in remove: _safe(rel).unlink(missing_ok=True)
     rec["after"] = fingerprint(files())
     (keep / "kept.json").write_text(json.dumps(rec, indent=1))
-    for old in sorted(d for d in _kept_dir().glob("*/") if (d / "kept.json").exists())[:-KEEP]: shutil.rmtree(old)
+    for old in sorted(d for d in _kept_dir().glob("*/") if (d / "kept.json").exists())[:-_keep()]: shutil.rmtree(old)
     return rec
 
 def _requirements(changed: bool) -> str:
@@ -90,7 +90,7 @@ def _restart_later(by: str):
 @router.get("/node/code")
 async def code_view(request):
     fs = await asyncio.to_thread(files)
-    return {"fingerprint": fingerprint(fs), "files": fs, "home": str(settings.HOME), "skip": CODE_SKIP, "kept": _kept(), "supervised": _supervised(), "python": sys.version.split()[0]}
+    return {"fingerprint": fingerprint(fs), "files": fs, "home": str(settings.HOME), "skip": CODE_SKIP, "kept": _kept(), "kept_bytes": sum(f.stat().st_size for f in _kept_dir().rglob("*") if f.is_file()) if _kept_dir().exists() else 0, "keep": _keep(), "supervised": _supervised(), "python": sys.version.split()[0]}
 
 @router.put("/node/code")
 async def code_put(request):

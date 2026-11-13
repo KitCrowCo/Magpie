@@ -105,6 +105,8 @@ def tags_entry(m: dict) -> dict:
 
 # --- Crash classification ---
 
+def standby() -> list: return [{**tags_entry(m), "capabilities": _caps(m), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]   # what this module serves, listed while it is off (reads files only)
+
 def _oom_kills() -> int:
     """This container's OOM-kill counter (cgroup v2), by any OOM killer. -1 where unavailable."""
     ev = Path("/sys/fs/cgroup/memory.events")

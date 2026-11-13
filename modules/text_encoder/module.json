@@ -13,7 +13,11 @@
   },
   "adapters.flux2_text.runtime.env.FLUX2_QWEN_MODEL": {
    "when": "runtime",
-   "hint": "The GGUF file to encode with"
+   "hint": "The GGUF file used when work names no encoder model. Work may name any one listed (Qwen3 8B files: GGUF files at the top of image_models or under image_models/text_encoders, and Qwen3 8B files under models/gguf_local)."
+  },
+  "adapters.flux2_text.runtime.env.TEXT_ENCODER_MAX_SEQ_LEN": {
+   "when": "runtime",
+   "hint": "Tokens kept of a prompt when work does not say (default 512)."
   }
  },
  "drivers": [
@@ -148,13 +152,37 @@
       "QWEN3_LAYER_DUMP_BIN": "{bin:dump}",
       "FLUX2_QWEN_MODEL": "{loc:image_models}/qwen3-8b-q8_0.gguf",
       "TEXT_ENCODER_LAYERS": "9,18,27",
-      "TEXT_ENCODER_HIDDEN_SIZE": "4096"
+      "TEXT_ENCODER_HIDDEN_SIZE": "4096",
+      "ENCODER_ROOTS": "image_models={loc:image_models};models={loc:models}"
      }
     },
     "memory": {
      "ram_gb": 9
     },
-    "idle_stop_s": 300
+    "idle_stop_s": 300,
+    "models": [
+     {
+      "root": "image_models",
+      "glob": [
+       "*.gguf",
+       "text_encoders/**/*.gguf"
+      ],
+      "prefix": "image_models/",
+      "capabilities": [
+       "text_encode"
+      ]
+     },
+     {
+      "root": "models",
+      "glob": [
+       "gguf_local/**/*[Qq]wen3*8[Bb]*.gguf"
+      ],
+      "prefix": "models/",
+      "capabilities": [
+       "text_encode"
+      ]
+     }
+    ]
    }
   }
  }

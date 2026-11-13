@@ -145,12 +145,12 @@ class WorkerAdapter(Adapter):
     def _listings(self) -> list: return m if isinstance(m := self.spec.get("models") or [], list) else [m]   # "models" in the spec: one listing or several, since one program may serve different kinds of files for different capabilities
 
     def models(self) -> list:
-        """What this program's files offer. A listing: {"root": a location, "glob": [files], "dirs": [folders], "dirs_with": a file each offered folder holds, "capabilities": what these serve (all the adapter's when absent), "name": a pattern whose first group is the asset's name (the path below root when absent)}."""
+        """What this program's files offer. A listing: {"root": a location, "glob": [files], "dirs": [folders], "dirs_with": a file each offered folder holds, "capabilities": what these serve (all the adapter's when absent), "name": a pattern whose first group is the asset's name (the path below root when absent), "prefix": put before each name, so listings under different roots cannot give the same name}."""
         out = []
         for m in self._listings():
             if not m.get("root") or not (root := settings.location(m["root"])).exists(): continue
             caps = m.get("capabilities") or list(self.capabilities)
-            named = lambda p, plain: found[1] if m.get("name") and (found := re.search(m["name"], str(p.relative_to(root)))) else plain
+            named = lambda p, plain: m.get("prefix", "") + (found[1] if m.get("name") and (found := re.search(m["name"], str(p.relative_to(root)))) else plain)
             out += [{"name": named(p, str(p.relative_to(root))), "capabilities": caps, "size": p.stat().st_size, "format": p.suffix.lstrip("."), "mtime": p.stat().st_mtime} for g in m.get("glob", []) for p in sorted(root.glob(g)) if p.is_file()]
             folders = [d for d in sorted(root.glob("*/")) if m.get("dirs_with") and (d / m["dirs_with"]).exists()] + [d for g in m.get("dirs", []) for d in sorted(root.glob(g)) if d.is_dir()]
             out += [{"name": named(d, d.name), "capabilities": caps, "size": sum(f.stat().st_size for f in d.rglob("*") if f.is_file()), "format": "folder", "mtime": d.stat().st_mtime} for d in folders]

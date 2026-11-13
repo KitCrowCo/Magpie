@@ -161,6 +161,11 @@ async def experts_put(request, model: str):
     journal.event("experts.placement", model=model, pairs=len(b["pairs"]), source=b.get("source", ""))
     return {"model": model, "pairs": len(b["pairs"]), "applies": "at the next engine start"}
 
+def standby() -> list:
+    """What this module serves, listed while it is off (reads files only)."""
+    d = settings.location("models") / "colibri"
+    return [{"name": m.name, "capabilities": ["chat"], "size": sum(f.stat().st_size for f in m.glob("*.safetensors")), "format": "colibri", "mtime": m.stat().st_mtime} for m in sorted(d.glob("*/")) if (m / "config.json").exists()] if d.exists() else []
+
 def setup(ctx):
     A["adapter"] = ColibriAdapter(ctx.cfg())
     ctx.add_adapter(A["adapter"])

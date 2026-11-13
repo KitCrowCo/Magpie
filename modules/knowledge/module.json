@@ -17,7 +17,7 @@
   "rerank"
  ],
  "defaults": {
-  "_doc": "instances: one per knowledge group, each its own server and data folder, managed through /knowledge (none to begin with). Each group names its own chat and embedding model ({source, model}: source empty for this node, else one of remote.sources); LLM_MODEL, EMBEDDING_MODEL and EMBEDDING_DIM are filled from them when its server starts, EMBEDDING_DIM measured from the model unless the group gives it. allowed: the only paths a client can reach. Its LLM and embedding calls come back through this node, so they queue with everything else. capabilities: how each contract capability is asked of the knowledge program (path, method, body from the request's fields, query: the URL's query from them with query_add as defaults, as: the name a bare-list answer is given, map from its answer to the contract's result, text: the part of the answer that is the reply). query_options: the program's own query options, listed with each group so a caller can offer them without knowing the program. pages: how a list is gathered over all its pages when no page is asked for (the program's largest page). replace: adding under a name the group holds replaces it, and the same content again is not sent. stored: answered from a file the program keeps in the group's folder ({file: a pattern under that folder, key: the entry, take: the part that is the text}), for what the program has no route for - knowledge_document reads one document's whole text this way from the JSON store LightRAG writes by default; with another storage setting the entry has to name that. forget: once the call has succeeded the record of what was added (added.json) is cleared - knowledge_clear, which empties the group and keeps it.",
+  "_doc": "instances: one per knowledge group, each its own server and data folder, managed through /knowledge (none to begin with). Each group names its own chat and embedding model ({source, model}: source empty for this node, else one of remote.sources); LLM_MODEL, EMBEDDING_MODEL and EMBEDDING_DIM are filled from them when its server starts, EMBEDDING_DIM measured from the model unless the group gives it. allowed: the only paths a client can reach. Its LLM and embedding calls come back through this node, so they queue with everything else. capabilities: how each contract capability is asked of the knowledge program (path, method, body from the request's fields, query: the URL's query from them with query_add as defaults, as: the name a bare-list answer is given, map from its answer to the contract's result, text: the part of the answer that is the reply). query_options: the program's own query options, listed with each group so a caller can offer them without knowing the program. pages: how a list is gathered over all its pages when no page is asked for (the program's largest page). replace: adding under a name the group holds replaces it, and the same content again is not sent. stored: answered from a file the program keeps in the group's folder ({file: a pattern under that folder, key: the entry, take: the part that is the text}), for what the program has no route for - knowledge_document reads one document's whole text this way from the JSON store LightRAG writes by default; with another storage setting the entry has to name that. forget: once the call has succeeded the record of what was added (added.json) is cleared - knowledge_clear, which empties the group and keeps it. program_settings: the knowledge program's own settings a group may set (shown under Program settings in its form), each given to that group's server as an environment variable; a group that sets none uses the program's defaults.",
   "instances": {},
   "allowed": [
    "/health",
@@ -157,7 +157,8 @@
     },
     "map": {
      "counts": "status_counts"
-    }
+    },
+    "shows_queued": true
    },
    "knowledge_documents": {
     "path": "/documents/paginated",
@@ -182,6 +183,9 @@
     "body": {
      "doc_ids": "{ids}",
      "delete_file": "{delete_file}"
+    },
+    "queue_when": {
+     "status": "busy"
     }
    },
    "knowledge_upload": {
@@ -268,6 +272,49 @@
     "type": "integer",
     "default": 10,
     "label": "Chunk Top K"
+   }
+  },
+  "program_settings": {
+   "chunk_size": {
+    "env": "CHUNK_SIZE",
+    "label": "Chunk size (tokens)",
+    "type": "integer",
+    "hint": "How long each piece of a document is when it is split for reading and embedding. The program's default is 1200. Applies to documents added after the change; documents already in keep their pieces until added again."
+   },
+   "chunk_overlap": {
+    "env": "CHUNK_OVERLAP_SIZE",
+    "label": "Chunk overlap (tokens)",
+    "type": "integer",
+    "hint": "How much each piece repeats of the one before it. Default 100."
+   },
+   "top_k": {
+    "env": "TOP_K",
+    "label": "Entities and relations found per question",
+    "type": "integer",
+    "hint": "Default 40."
+   },
+   "chunk_top_k": {
+    "env": "CHUNK_TOP_K",
+    "label": "Passages found per question",
+    "type": "integer",
+    "hint": "Default 20."
+   },
+   "max_async": {
+    "env": "MAX_ASYNC_LLM",
+    "label": "Model requests at the same time",
+    "type": "integer",
+    "hint": "This node sets 1. More is faster where the model's machine can take several at once."
+   },
+   "num_ctx": {
+    "env": "OLLAMA_LLM_NUM_CTX",
+    "label": "Context length for reading (tokens)",
+    "type": "integer",
+    "hint": "This node sets 16384."
+   },
+   "summary_language": {
+    "env": "SUMMARY_LANGUAGE",
+    "label": "Language of what it writes",
+    "hint": "Default English."
    }
   }
  },

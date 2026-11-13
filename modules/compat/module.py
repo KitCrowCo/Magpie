@@ -7,9 +7,11 @@ from core.http import Router, HTTPException, HTMLResponse, json_body, ndjson, ss
 
 router = Router()
 
+def _iso() -> str: return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + f"""{time.time() % 1:.6f}"""[1:] + "Z"   # Ollama's created_at is RFC 3339 text: clients that check types (the ollama package LightRAG uses) refuse a number
+
 def ollama_line(job, ev: dict, key: str = "message") -> dict | None:
     """One event as a line of the portal's chat stream (Ollama's shape)."""
-    now, t = journal.now(), ev.get("type")
+    now, t = _iso(), ev.get("type")
     msg = lambda **m: {"model": job.model, "created_at": now, "job": job.id, key: ({"role": "assistant", "content": "", **m} if key == "message" else m.get("content", "")), **({"thinking": m["thinking"]} if key != "message" and "thinking" in m else {}), "done": False}
     if t == "text": return msg(content=ev["text"])
     if t == "thinking": return msg(thinking=ev["text"])
@@ -37,12 +39,12 @@ def _job(request, capability: str, body: dict, adapter: str = ""): return jobs.s
 @router.post("/api/chat", scope="infer")
 async def ol_chat(request):
     body = await json_body(request)
-    if not body.get("messages") and body.get("model") and "keep_alive" in body: return {"model": body["model"], "created_at": time.time(), "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "load"}   # Ollama's bare preload call: nothing is loaded for it, the first real request does that
+    if not body.get("messages") and body.get("model") and "keep_alive" in body: return {"model": body["model"], "created_at": _iso(), "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "load"}   # Ollama's bare preload call: nothing is loaded for it, the first real request does that
     job = _job(request, "chat", body)
     if body.get("stream", True): return ndjson(ollama_stream(job))
     out = await api.collect(job)
     api.raise_error(out["error"])
-    return {"model": job.model, "created_at": time.time(), "message": {"role": "assistant", "content": out["text"], **({"thinking": out["thinking"]} if out["thinking"] else {}), **({"tool_calls": out["tool_calls"]} if out["tool_calls"] else {})}, "done": True, "done_reason": out["reason"], **_final(out["usage"], job)}
+    return {"model": job.model, "created_at": _iso(), "message": {"role": "assistant", "content": out["text"], **({"thinking": out["thinking"]} if out["thinking"] else {}), **({"tool_calls": out["tool_calls"]} if out["tool_calls"] else {})}, "done": True, "done_reason": out["reason"], **_final(out["usage"], job)}
 
 @router.post("/api/generate", scope="infer")
 async def ol_generate(request):
@@ -51,7 +53,7 @@ async def ol_generate(request):
     if body.get("stream", True): return ndjson(ollama_stream(job, "response"))
     out = await api.collect(job)
     api.raise_error(out["error"])
-    return {"model": job.model, "created_at": time.time(), "response": out["text"], **({"thinking": out["thinking"]} if out["thinking"] else {}), "done": True, "done_reason": out["reason"], **_final(out["usage"], job)}
+    return {"model": job.model, "created_at": _iso(), "response": out["text"], **({"thinking": out["thinking"]} if out["thinking"] else {}), "done": True, "done_reason": out["reason"], **_final(out["usage"], job)}
 
 def _final(u: dict, job) -> dict: return {"total_duration": int((time.time() - job.t0) * 1e9), **({"eval_count": u["gen_n"]} if u.get("gen_n") is not None else {}), **({"eval_duration": int(u["gen_ms"] * 1e6)} if u.get("gen_ms") else {}), **({"prompt_eval_count": u["prompt_n"], "prompt_eval_duration": int((u.get("prompt_ms") or 0) * 1e6), "cache_n": u.get("cache_n")} if u.get("prompt_n") is not None else {})}
 
