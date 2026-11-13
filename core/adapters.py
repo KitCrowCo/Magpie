@@ -1,7 +1,7 @@
 """core/adapters.py - an adapter is how one program does some of this node's work. The rest of Magpie only sees capabilities, models and services, never how a program wants to be run.
 Adapter is the interface. WorkerAdapter runs any HTTP program from data alone (settings "<module>.adapters.<name>", shipped in module.json), so a new engine or a hyper-specific working setup is a data block, not new code. It reads its data when it starts the program, so a manager's change applies at the next start, by itself. Its request maps use one placeholder rule, the same as the portal's profiles: "{key}" alone keeps the value's type; a field whose placeholder has no value is dropped.
 Spec keys: capabilities {name: {"path", "method", "body" (a map; absent = the job's body as sent), "body_add" (fields always sent), "stream" (progress lines), "result" (dotted path into the answer)}}, runtime {"cmd", "cwd", "env", "health", "start_timeout_s", ...} (core/services.py; placeholders core/drivers.py), memory {"ram_gb", "gpu_gb", "keep"}, models {"root" (a location), "glob", "dirs_with", "list_path"}, idle_stop_s, cancel {"path"}, slots, info {name: {"path", "stopped" (answer while stopped), "remember"}} (GET /info/<name>: never starts it), actions {name: {"path", "method", "starts"}} (POST /act/<name>; starts: bring it up first, else "stopped" is the answer)."""
-import re, json, types
+import importlib, re, json, types
 from pathlib import Path
 import httpx
 from core import settings, services, budget, drivers
@@ -148,6 +148,7 @@ class WorkerAdapter(Adapter):
         """What this program's files offer. A listing: {"root": a location, "glob": [files], "dirs": [folders], "dirs_with": a file each offered folder holds, "capabilities": what these serve (all the adapter's when absent), "name": a pattern whose first group is the asset's name (the path below root when absent), "prefix": put before each name, so listings under different roots cannot give the same name}."""
         out = []
         for m in self._listings():
+            if m.get("call"): out += [{**x, "capabilities": x.get("capabilities") or list(self.capabilities)} for x in getattr(importlib.import_module(m["call"].split(":")[0]), m["call"].split(":")[1])()]   # "call": "<module path>:<function>" - a listing too particular for globs (what a file's header says), written in Python by the module
             if not m.get("root") or not (root := settings.location(m["root"])).exists(): continue
             caps = m.get("capabilities") or list(self.capabilities)
             named = lambda p, plain: m.get("prefix", "") + (found[1] if m.get("name") and (found := re.search(m["name"], str(p.relative_to(root)))) else plain)

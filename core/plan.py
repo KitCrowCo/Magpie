@@ -76,4 +76,4 @@ def knobs(model: str = "", capability: str = "") -> list:
         if not a or not a.owner: return []
         autos = a.knob_auto(model)
         return [_knob(f"{a.owner}.models.{model}.{k}", k, d, a.owner, "asset", inherit=f"{a.owner}.{k}", auto=str(autos.get(k, ""))) for k, d in modules.ALL[a.owner]["spec"].get("settings", {}).items() if d.get("per") == "asset"]
-    return [_knob(k, k, d, "node", "node") for k, d in CORE.items()] + [_knob(f"{n}.{k}", k, d, n, "module") for n, m in modules.ALL.items() if m["active"] for k, d in m["spec"].get("settings", {}).items()]
+    return [_knob(k, k, d, "node", "node") for k, d in CORE.items()] + [_knob(f"{n}.{k}", k, d, n, "module") for n, m in modules.ALL.items() if m["active"] or modules._ready(n) for k, d in m["spec"].get("settings", {}).items()]   # an installed program that is off can be set up before it is turned on

@@ -3,6 +3,7 @@ import os, json, time, hashlib, subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 import numpy as np
+import listing
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -11,7 +12,7 @@ VAULT = Path(os.environ["EMBED_VAULT_DIR"])
 JOBS, SHARED = VAULT / "jobs", VAULT / "shared"
 for d in (JOBS, SHARED): d.mkdir(parents=True, exist_ok=True)
 TOOL, MODEL = os.environ["QWEN3_LAYER_DUMP_BIN"], os.environ["FLUX2_QWEN_MODEL"]   # MODEL: the one used when a request names none
-ROOTS = dict(x.split("=", 1) for x in os.getenv("ENCODER_ROOTS", "").split(";") if "=" in x)   # what the names the node lists ("image_models/<file>") are under
+ROOTS = {"models": os.getenv("ENCODER_MODELS", ""), "image_models": os.getenv("ENCODER_IMAGE_MODELS", "")}   # where the names the node lists are found (listing.py)
 CHECKED: dict = {}   # model path -> what is wrong with it ("" when sound): a model's graph is looked at once
 LAYERS = tuple(int(x) for x in os.getenv("TEXT_ENCODER_LAYERS", "9,18,27").split(","))
 HIDDEN = int(os.getenv("TEXT_ENCODER_HIDDEN_SIZE", "4096"))
@@ -21,11 +22,8 @@ N_CTX = int(os.getenv("QWEN3_N_CTX", "16384"))
 CHARS_PER_TOKEN = 4   # good enough for a warning before tokenizing
 
 def _model(name: str) -> str:
-    """A listed name ("image_models/qwen3-8b-q8_0.gguf") as its file; empty: the default model. A name outside the listed roots is refused."""
-    if not name: return MODEL
-    root, _, rel = name.partition("/")
-    if root not in ROOTS or ".." in Path(rel).parts: raise ValueError(f"not an encoder model this node lists: {name}")
-    return str(Path(ROOTS[root]) / rel)
+    """A listed name ("ollama/<name>", "models/gguf_local/...", "image_models/...") as its file; empty: the default model. A name the node does not list is refused."""
+    return str(listing.path_of(name, ROOTS)) if name else MODEL
 
 def _tool_error(model: str) -> str:
     """What is wrong with the tool or the model, or empty. Files are looked at per request, so a model moved into place needs no restart; a model's graph once."""
