@@ -2,6 +2,7 @@
 GET  /health, /node, /node/capabilities, /node/log, /budget, /models?capability=   POST /node/restart
 POST /run/<capability>           any work. stream true/absent: NDJSON events (?shape=events: always, for every capability); ?background=1: answers a job id at once and the work goes on without its caller
 GET  /info/<name>                POST /act/<name>   a program's status and controls, by what they are
+POST /node/linktest {url, ticket, mb}, /node/linktest/ticket   GET /node/linktest/blob, PUT /node/linktest/sink (ticket only)   the path between two nodes
 POST /plan                       what one capability and model would take here, and the ways to make it fit   GET /knobs?model=   every adjustable value, typed
 GET  /assets/kinds, /assets/<kind>   PUT, DELETE /assets/<kind>/<name>   things a manager makes here, by kind (a knowledge group); what one is made of is listed with the kind
 GET  /jobs, /jobs/<id>?wait=s    DELETE /jobs/<id> (a kept answer)   POST /jobs/<id>/cancel, /control/cancel, /control/kill   GET /control/status
@@ -9,9 +10,10 @@ GET  /services, /services/<name>/log   POST /services/<name>/<start|stop|kill|re
 GET  /modules, /modules/<name>   POST /modules/<name>/<install|activate|deactivate>   DELETE /modules/<name>
 GET  /policy                     PUT /policy, PATCH /settings, POST /policy/rollback
 GET  /keys                       POST /keys, DELETE /keys/<id>"""
-import os, time, json, asyncio, signal
+import os, time, json, asyncio, signal, secrets
+import httpx
 from core import settings, auth, hardware, budget, services, jobs, journal, modules, drivers, contract, plan
-from core.http import Router, Request, HTTPException, json_body, ndjson
+from core.http import Router, Request, HTTPException, StreamingResponse, json_body, ndjson
 
 router = Router()
 STARTED = time.time()
@@ -197,6 +199,59 @@ async def node_restart(request: Request):
 
 @router.post("/node/speed")
 async def node_speed(request: Request): return await asyncio.to_thread(hardware.speed, True)
+
+# --- Paths between nodes (a portal measures node to node without either node holding the other's key) ---
+
+TICKETS: dict = {}   # ticket -> [expires (epoch s), uses left]: what lets one other node fetch from and send to the routes below, briefly
+LINK_MB_MAX = 256
+
+def _ticket(request: Request):
+    t = TICKETS.get(request.query_params.get("ticket", ""))
+    if not t or t[0] < time.time() or t[1] < 1: raise HTTPException(status_code=403, detail="no valid link-test ticket (one is made by POST /node/linktest/ticket, lasts 120 s and two uses)")
+    t[1] -= 1
+
+@router.post("/node/linktest/ticket")
+async def linktest_ticket(request: Request):
+    """A ticket another node uses to measure the path to this one: good for 120 seconds and two uses (one fetch, one send)."""
+    for k in [k for k, v in TICKETS.items() if v[0] < time.time()]: TICKETS.pop(k)
+    TICKETS[t := secrets.token_urlsafe(18)] = [time.time() + 120, 2]
+    return {"ticket": t, "expires_s": 120}
+
+@router.get("/node/linktest/blob", scope="open")
+async def linktest_blob(request: Request):
+    """mb megabytes of filler for the path test (at most LINK_MB_MAX), with a valid ticket."""
+    _ticket(request)
+    mb, chunk = min(int(request.query_params.get("mb", 32)), LINK_MB_MAX), bytes(range(256)) * 4096
+    async def gen():
+        for _ in range(mb): yield chunk
+    return StreamingResponse(gen(), media_type="application/octet-stream")
+
+@router.put("/node/linktest/sink", scope="open")
+async def linktest_sink(request: Request):
+    """Takes what is sent and keeps nothing: the far end of the path test, with a valid ticket. Stops reading past LINK_MB_MAX."""
+    _ticket(request)
+    n = 0
+    async for b in request.stream():
+        n += len(b)
+        if n > LINK_MB_MAX << 20: raise HTTPException(status_code=413, detail=f"more than {LINK_MB_MAX} MB")
+    return {"bytes": n}
+
+@router.post("/node/linktest")
+async def linktest(request: Request):
+    """The path from this node to another, both ways: {"url": the other node, "ticket": one it made, "mb"}. Answers from_mb_s (other to this) and to_mb_s (this to other)."""
+    b = await json_body(request)
+    url, mb, q = str(b["url"]).rstrip("/"), min(int(b.get("mb", 32)), LINK_MB_MAX), f"""ticket={b["ticket"]}"""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=300.0, write=300.0, pool=10.0), trust_env=False) as c:
+        t0, n = time.perf_counter(), 0
+        async with c.stream("GET", f"{url}/node/linktest/blob?{q}&mb={mb}") as r:
+            if r.status_code != 200: raise HTTPException(status_code=502, detail=f"""the other node answered {r.status_code}: {(await r.aread()).decode(errors="replace")[:300]}""")
+            async for chunk in r.aiter_bytes(): n += len(chunk)
+        down = n / 1e6 / (time.perf_counter() - t0)
+        data, t0 = bytes(range(256)) * (mb * 4096), time.perf_counter()
+        r = await c.put(f"{url}/node/linktest/sink?{q}", content=data)
+        if r.status_code != 200: raise HTTPException(status_code=502, detail=f"the other node answered {r.status_code} to the send: {r.text[:300]}")
+        up = len(data) / 1e6 / (time.perf_counter() - t0)
+    return {"from_mb_s": round(down, 1), "to_mb_s": round(up, 1), "mb": mb}
 
 @router.get("/budget")
 async def budget_view(request: Request): return budget.view()

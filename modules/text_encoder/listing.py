@@ -20,9 +20,9 @@ def _ollama(models: Path) -> list:
     return out
 
 def files(roots: dict) -> list:
-    """(name, path) of every GGUF the encoder may use, under the roots {"models": ..., "image_models": ...}. Split files are taken by their first part."""
+    """(name, path) of every GGUF under the roots {"models": ..., "image_models": ...}, at any depth; whether one can encode is decided by its header (fit), not by its folder. Split files are taken by their first part."""
     out = _ollama(Path(roots["models"])) if roots.get("models") else []
-    for root, globs in (("models", ["gguf_local/**/*.gguf"]), ("image_models", ["*.gguf", "text_encoders/**/*.gguf"])):
+    for root, globs in (("models", ["**/*.gguf"]), ("image_models", ["**/*.gguf"])):   # anywhere under the node's model places: where a file is kept is the owner's choice, and the header (fit) says what it is
         base = Path(roots.get(root) or "/nonexistent")
         out += [(f"{root}/{p.relative_to(base).as_posix()}", p) for g in globs for p in sorted(base.glob(g)) if p.is_file() and "mmproj" not in p.name.lower() and not re.search(r"-0*[2-9]\d*-of-\d+\.gguf$", p.name)]
     return out
