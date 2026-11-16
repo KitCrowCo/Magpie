@@ -1,6 +1,6 @@
 """modules/llama/module.py - llama.cpp as one adapter: chat (vision through a projector file), completion, embeddings and decision models, each on a llama-server of its own that the node's scheduler starts, stops and accounts for.
 The main server is planned per request from the machine and the model (planner.py, optimizer_rules.json) and learns from failures. Its KV state is saved to a ring on disk, its LoRA scales change live. All of its paths under /api/cache, /api/lora and /api/optimizer are kept as they were."""
-import os, re, glob, json, time, shutil, asyncio
+import os, re, copy, glob, json, time, shutil, asyncio
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone
@@ -14,7 +14,7 @@ from modules.llama import planner as optim
 from modules.llama.gguf_lite import Reader
 
 router = Router()
-def models_dir() -> str: return str(settings.location("models"))
+def models_dir() -> str: return str(settings.location("text_models"))
 def local_dir() -> str: return os.path.join(models_dir(), "gguf_local")
 def lora_dir() -> str: return str(settings.location("loras"))
 def cache_dir() -> str: return str(settings.location("cache"))
@@ -337,6 +337,13 @@ class LlamaAdapter(Adapter):
 
     async def run(self, job, sv):
         if job.capability == "warm":
+            if job.body.get("messages"):   # the start every request will share (standing instructions), read once now: the server keeps it as its prompt cache, so the first real turn reads only what is new
+                w = copy.copy(job)
+                w.capability, w.body = "chat", {**job.body, "stream": True, "options": {**(job.body.get("options") or {}), "num_predict": 1}}
+                try:
+                    bad = [ev["message"] for ev in [e async for e in self._main_stream(w, sv)] if ev.get("type") == "error"]
+                    yield {"type": "result", "data": {"read_ahead": not bad, **({"why": bad[0][:300]} if bad else {})}}
+                except HTTPException as e: yield {"type": "result", "data": {"read_ahead": False, "why": str(e.detail)[:300]}}   # loaded all the same; a chat template that wants more than the standing start (a user turn) refuses it alone
             yield {"type": "done", "reason": "stop"}
             return
         if job.capability == "embed":

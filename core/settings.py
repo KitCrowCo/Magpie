@@ -55,14 +55,32 @@ def add_defaults(name: str, d: dict):
 
 # --- Locations: named places for files, none of them fixed at install ---
 
-LOCATIONS = {"models": "models", "loras": "models/loras", "cache": "cache", "outputs": "outputs", "logs": "logs", "vault": "vault", "image_models": "models/image", "audio_models": "models/audio", "knowledge": "knowledge"}
+LOCATIONS = {"models": "models", "text_models": "models/text", "image_models": "models/image", "audio_models": "models/audio", "loras": "models/text/loras", "cache": "cache", "outputs": "outputs", "logs": "logs", "vault": "vault", "knowledge": "knowledge"}
+
+DIVISIONS = {"text_models": "text", "image_models": "image", "audio_models": "audio"}   # the kinds of model, each a folder inside the one models folder unless set on its own
+ABOUT = {"models": "The one folder for every kind of model. Each kind below is a folder inside it, unless that kind is set to a place of its own.",
+         "text_models": "Language models (GGUF) and the text encoders picture models use.",
+         "image_models": "Picture and video models: transformers/ (the models), lora/<family>/ (their LoRAs), and their VAE files.",
+         "audio_models": "Voices and speech recognition models.",
+         "loras": "LoRA adapters for language models (a picture model's LoRAs are in image_models, under lora/).",
+         "cache": "Downloads and builds that can be made again.", "outputs": "What programs make: pictures, clips, recordings.", "logs": "Each program's log.", "vault": "Work kept between steps (prompt encodings).", "knowledge": "Knowledge groups: their documents and indexes."}
 
 def locations() -> dict:
-    """{name: {"path", "kind"}}: the defaults under DATA, then what a manager or the owner set under "locations". kind long: nothing changes files here unless told to. kind scratch: shared and transient, cleared after its age limit."""
-    out = {n: {"path": str(DATA / p), "kind": "long"} for n, p in LOCATIONS.items()}
-    for n, v in (get("locations", {}) or {}).items(): out[n] = {**out.get(n, {"kind": "long", "path": str(DATA / "locations" / n)}), **(v if isinstance(v, dict) else {"path": v})}
+    """{name: {"path", "kind", "about", "follows"?}}: the defaults under DATA, then what a manager or the owner set under "locations". A kind of model not set on its own is a folder inside models (DIVISIONS), and loras a folder inside text_models - "follows" names what it is inside of.
+    A models folder that is not divided (none of the kinds' folders is in it: an install that kept only language models there) is itself where language models are.
+    Each: "path" (a folder; "~" is the home of the user Magpie runs as), "kind" (long: kept | scratch: may be cleared), "about" (what it is for)."""
+    out = {n: {"path": str(DATA / sub), "kind": "long"} for n, sub in LOCATIONS.items()}
+    given = get("locations", {}) or {}
+    for n, v in given.items(): out[n] = {**out.get(n, {"kind": "long", "path": str(DATA / "locations" / n)}), **(v if isinstance(v, dict) else {"path": v})}
     for v in out.values(): v["path"] = os.path.expanduser(v["path"])   # "~/..." means the home of the user Magpie runs as, so one node.json fits every machine
-    return out
+    root = Path(out["models"]["path"])
+    divided = any((root / sub).is_dir() for n, sub in DIVISIONS.items() if n != "text_models")   # a text folder alone does not make it the divided root: a folder of language models may well have one
+    for n, sub in DIVISIONS.items():
+        if n in given or "models" not in given: continue
+        if divided and ((root / sub).is_dir() or not Path(out[n]["path"]).is_dir()): out[n] = {**out[n], "path": str(root / sub), "follows": "models"}   # inside models - unless it is not there and the place used so far is
+        elif not divided and n == "text_models": out[n] = {**out[n], "path": str(root), "follows": "models"}
+    if "loras" not in given and ("models" in given or "text_models" in given): out["loras"] = {**out["loras"], "path": str(Path(out["text_models"]["path"]) / "loras"), "follows": "text_models"}
+    return {n: {**v, "about": ABOUT.get(n, "")} for n, v in out.items()}
 
 def location(name: str) -> Path: return Path(locations()[name]["path"])
 

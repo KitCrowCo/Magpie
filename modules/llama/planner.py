@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 
 from core import settings
-MODELS_DIR = settings.location("models")
+MODELS_DIR = settings.location("text_models")
 RULES_PATH = Path(os.getenv("OPTIMIZER_RULES", Path(__file__).parent / "optimizer_rules.json"))
 LEARNED_PATH, PROFILE_PATH = settings.STATE / "optimizer_learned.json", settings.STATE / "node_profile.json"
 GB, MODES = 1e9, ("ON", "SET", "UPPER", "LOWER", "OFF")

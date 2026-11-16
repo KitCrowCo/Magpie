@@ -171,7 +171,7 @@
       "FLUX2_QWEN_MODEL": "{loc:image_models}/qwen3-8b-q8_0.gguf",
       "TEXT_ENCODER_LAYERS": "9,18,27",
       "TEXT_ENCODER_HIDDEN_SIZE": "4096",
-      "ENCODER_MODELS": "{loc:models}",
+      "ENCODER_MODELS": "{loc:text_models}",
       "ENCODER_IMAGE_MODELS": "{loc:image_models}"
      }
     },

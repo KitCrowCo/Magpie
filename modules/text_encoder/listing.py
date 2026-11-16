@@ -51,7 +51,7 @@ def fit(h: dict, want: dict) -> tuple:
 def models() -> list:
     """The node's listing for text_encode (called by the adapter's listing): what fits, what the owner accepts, or everything when the owner says so. Each says how its fit is known."""
     from core import settings
-    roots, want = {"models": settings.location("models"), "image_models": settings.location("image_models")}, settings.get("text_encoder.fits", {}) or {}
+    roots, want = {"models": settings.location("text_models"), "image_models": settings.location("image_models")}, settings.get("text_encoder.fits", {}) or {}
     accept, offer = set(settings.get("text_encoder.accept", []) or []), settings.get("text_encoder.offer", "fitting")
     out = []
     for name, p in files(roots):
