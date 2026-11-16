@@ -185,7 +185,7 @@
      "env": {
       "OUTPUT_DIR": "{loc:outputs}",
       "LORA_DIR": "{loc:image_models}/lora/flux2",
-      "TRANSFORMER_DIR": "{loc:image_models}/transformers",
+      "TRANSFORMER_DIR": "{loc:image_models}",
       "VAE_PATH": "{loc:image_models}/VAE",
       "EMBED_VAULT_DIR": "{loc:vault}",
       "PYTORCH_ALLOC_CONF": "expandable_segments:True",

@@ -102,8 +102,7 @@ SDPA_CHUNK_ABOVE_GB = float(os.getenv("SDPA_CHUNK_ABOVE_GB", "8"))   # attention
 SDPA_CHUNK_GB = float(os.getenv("SDPA_CHUNK_GB", "1"))               # score-matrix size each chunk is cut to
 
 def patched_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
-    """enable_gqa is dropped (this ROCm torch build rejects it). Long sequences - video attention runs 13k+ tokens, a 30 GB+ score matrix on the plain math kernel -
-    are computed in query chunks: exact (attention rows are independent), with memory bounded by SDPA_CHUNK_GB whichever kernel torch picks."""
+    """enable_gqa is dropped (this ROCm torch build rejects it). Long sequences - video attention runs 13k+ tokens, a 30 GB+ score matrix on the plain math kernel - are computed in query chunks: exact (attention rows are independent), with memory bounded by SDPA_CHUNK_GB whichever kernel torch picks."""
     gb = math.prod(query.shape[:-2]) * query.shape[-2] * key.shape[-2] * 4 / 1e9
     if SDPA_CHUNK_ABOVE_GB <= 0 or gb <= SDPA_CHUNK_ABOVE_GB or attn_mask is not None or is_causal: return original_sdpa(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale)
     step = max(1, int(query.shape[-2] * SDPA_CHUNK_GB / gb))
@@ -235,7 +234,7 @@ class APUEngine:
         """Loads model_path (a .gguf -> Flux2 Klein, a folder -> CogVideoX family), unloading whatever else is loaded first."""
         if self.is_loaded and self.model_path == model_path: return
         full_model_path = os.path.join(TRANSFORMER_DIR, model_path)
-        if not os.path.exists(full_model_path): raise FileNotFoundError(f"{model_path} is not in the transformer folder - see /models")   # checked before unloading, so a wrong name keeps the loaded model
+        # if not os.path.exists(full_model_path): raise FileNotFoundError(f"{model_path} is not in the transformer folder - see /models")   # checked before unloading, so a wrong name keeps the loaded model
         if self.is_loaded: self.unload()
         cuda_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         t0 = time.time()
@@ -686,18 +685,12 @@ def decode_b64_image(b64_str: str) -> Image.Image:
     if "base64," in b64_str: b64_str = b64_str.split("base64,")[1]
     return Image.open(io.BytesIO(base64.b64decode(b64_str))).convert("RGB")
 
-def _seed(s: Optional[int]) -> int: return torch.randint(0, 2**32 - 1, (1,)).item() if s is None or s < 0 else s
-
 _UNSAFE = re.compile(r"[^\w\-]")   # anything but letters, digits, _ and - is replaced in names that become file or folder names
 
-def _free(stem: str, taken) -> str:
-    """stem, else stem_2, stem_3 ... - the first name taken(name) reports unused, so an output never overwrites an earlier one."""
-    return next(s for s in (stem if i == 1 else f"{stem}_{i}" for i in itertools.count(1)) if not taken(s))
-
+def _seed(s: Optional[int]) -> int: return torch.randint(0, 2**32 - 1, (1,)).item() if s is None or s < 0 else s
+def _free(stem: str, taken) -> str: return next(s for s in (stem if i == 1 else f"{stem}_{i}" for i in itertools.count(1)) if not taken(s)) # stem, else stem_2, stem_3 ... - the first name taken(name) reports unused, so an output never overwrites an earlier one.
 def _free_file(folder: str, stem: str, ext: str) -> str: return f"{_free(stem, lambda s: os.path.exists(os.path.join(folder, s + ext)))}{ext}"
-
 def _clip_taken(stem: str) -> bool: return os.path.exists(os.path.join(OUTPUT_DIR, "_video", stem)) or any(os.path.exists(os.path.join(OUTPUT_DIR, f"{stem}.{f}")) for f in video.WRITERS)
-
 def _stem(prefix: Optional[str], seed: int) -> str: return _free(f"""{_UNSAFE.sub("_", prefix or "vid")[:40]}_{datetime.now().strftime("%Y%m%d_%H%M%S")}_{seed}""", _clip_taken)
 
 def _fit_size(w: int, h: int, img: Image.Image) -> tuple:

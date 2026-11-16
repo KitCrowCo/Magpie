@@ -1,5 +1,9 @@
-"""core/files.py - the node's files as something a manager administers from afar. Magpie is a remote administration handler, and what happens to a model, an image, a video or a log is the same few operations: find it, move it, rename it, copy it, send it, fetch it, delete it.
-A location is a named place (models, outputs, logs ... or any name a manager makes); none is fixed at install. Programs are told their locations when they start, so moving one takes effect at their next start. A long location never has a file replaced or removed unless told to (overwrite, confirm); a scratch one is shared and clears itself after scratch_ttl_h. A name already taken gets the next free one (-2, -3) when free is asked for. Paths cannot leave their location.
+"""core/files.py - the node's files as something a manager administers from afar.
+Magpie is a remote administration handler, and what happens to a model, an image, a video or a log is the same few operations: find it, move it, rename it, copy it, send it, fetch it, delete it.
+A location is a named place (models, outputs, logs ... or any name a manager makes); none is fixed at install.
+Programs are told their locations when they start, so moving one takes effect at their next start.
+A long location never has a file replaced or removed unless told to (overwrite, confirm); a scratch one is shared and clears itself after scratch_ttl_h.
+A name already taken gets the next free one (-2, -3) when free is asked for. Paths cannot leave their location.
 A send or fetch contacts only the host it names, by plain HTTP with no client library."""
 import os, json, time, shutil, asyncio, secrets
 from pathlib import Path
