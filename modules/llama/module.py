@@ -81,7 +81,7 @@ def gguf_info(path: str) -> dict:
     kv_sum = (sum(kvh) if isinstance(kvh, list) else kvh * kv_layers) if kvh and layers else None
     n_params = sum(t["n_elements"] for t in r.tensors)
     size = sum(_fsize(f) for f in glob.glob(re.sub(r"-\d+-of-(\d+)\.gguf$", r"-*-of-\1.gguf", path))) or _fsize(path)
-    return {"general.architecture": arch, "file_type": FILE_TYPES.get(r.fields.get("general.file_type"), r.fields.get("general.file_type")), "block_count": layers, "kv_layers": kv_layers, "mtp": any(".nextn." in t["name"] for t in r.tensors), "nextn_layers": g("nextn_predict_layers"), "head_count": heads, "head_count_kv": kvh, "embedding_length": emb, "context_length": g("context_length"), "pooling_type": g("pooling_type"), "kv_bytes_per_token_f16": 2 * kv_sum * hd * 2 if kv_sum and hd else None, "params_b": round(n_params / 1e9, 2), "bpw": round(size * 8 / n_params, 2) if n_params else None}
+    return {"general.architecture": arch, "file_type": FILE_TYPES.get(r.fields.get("general.file_type"), r.fields.get("general.file_type")), "block_count": layers, "kv_layers": kv_layers, "mtp": any(".nextn." in t["name"] for t in r.tensors), "nextn_layers": g("nextn_predict_layers"), "head_count": heads, "head_count_kv": kvh, "embedding_length": emb, "context_length": g("context_length"), "pooling_type": g("pooling_type"), "kv_bytes_per_token_f16": 2 * kv_sum * hd * 2 if kv_sum and hd else None, "params_b": round(n_params / 1e9, 2), "experts": g("expert_count"), "experts_used": g("expert_used_count"), "bpw": round(size * 8 / n_params, 2) if n_params else None}
 
 def model_meta_sync(m: dict) -> dict:
     try: return gguf_info(m["path"])
@@ -478,6 +478,13 @@ async def lora_list(request):
 async def lora_set(request):
     """Adjusts scale (0 = off) on adapters passed at launch through options.lora_paths; a new adapter file needs a reload, same as a model swap. body: {"adapters": [{"id": 0, "scale": 0.7}]}"""
     return (await _main().client().post("/lora-adapters", json=(await json_body(request)).get("adapters", []))).json()
+
+@router.get("/api/model/facts")
+async def model_facts(request):
+    """What one model file's header says (architecture, layers, attention and KV heads, experts, trained context, parameters, bits per weight, KV bytes per token): the stated side of the model's figures. Reads the header only."""
+    m = require_model(request.query_params.get("model", ""))
+    base = Path(models_dir()).resolve()
+    return {"name": m["name"], "size": m["size"], "source": m["source"], "files": [{"location": "models", "path": Path(f).resolve().relative_to(base).as_posix(), "size": _fsize(f)} for f in m["files"] if Path(f).resolve().is_relative_to(base)], **await model_meta(m)}   # files: where its file(s) are, for a manager that copies or removes it
 
 @router.get("/api/optimizer/sysinfo")
 async def optimizer_sysinfo(request): return optim.info(bool(request.query_params.get("refresh")))

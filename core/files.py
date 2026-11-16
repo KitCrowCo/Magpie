@@ -1,7 +1,7 @@
 """core/files.py - the node's files as something a manager administers from afar. Magpie is a remote administration handler, and what happens to a model, an image, a video or a log is the same few operations: find it, move it, rename it, copy it, send it, fetch it, delete it.
 A location is a named place (models, outputs, logs ... or any name a manager makes); none is fixed at install. Programs are told their locations when they start, so moving one takes effect at their next start. A long location never has a file replaced or removed unless told to (overwrite, confirm); a scratch one is shared and clears itself after scratch_ttl_h. A name already taken gets the next free one (-2, -3) when free is asked for. Paths cannot leave their location.
 A send or fetch contacts only the host it names, by plain HTTP with no client library."""
-import os, json, time, shutil, asyncio
+import os, json, time, shutil, asyncio, secrets
 from pathlib import Path
 import httpx
 from core import settings, journal, hardware, jobs
@@ -111,9 +111,32 @@ async def file_get(request, location: str, path: str):
             while b := f.read(1 << 20): yield b
     return StreamingResponse(chunks(), media_type="application/octet-stream", headers={"Content-Length": str(p.stat().st_size), "X-File-Name": p.name})
 
+# --- Tickets: another node sends files here without holding this node's key (declared before PUT /files/<location>/..., which would otherwise take /files/in/...) ---
+
+TICKETS: dict = {}   # ticket -> {"location", "under", "until"}: lets a PUT to /files/in/<location>/<under>... until then
+
+@router.post("/files/ticket")
+async def file_ticket(request):
+    """{"location", "under": a folder or file path, "seconds" (3600)}: a ticket another node uses to write there (and only there) for that long. Made for a manager that copies between nodes."""
+    b = await json_body(request)
+    for k in [k for k, v in TICKETS.items() if v["until"] < time.time()]: TICKETS.pop(k)
+    resolve(b["location"], b["under"])   # refuses a path outside the location
+    TICKETS[t := secrets.token_urlsafe(18)] = {"location": b["location"], "under": str(b["under"]).strip("/"), "until": time.time() + float(b.get("seconds", 3600))}
+    return {"ticket": t}
+
+@router.put("/files/in/{location}/{path:path}", scope="open")
+async def file_put_ticketed(request, location: str, path: str):
+    """The same as PUT /files/<location>/<path>, with a ticket instead of a key (?ticket=): only into the place the ticket names, only while it lasts."""
+    t, rel = TICKETS.get(request.query_params.get("ticket", "")), os.path.normpath(path).strip("/")   # normalised first, so "under/../elsewhere" is not under
+    if not t or t["until"] < time.time() or t["location"] != location or not (rel == t["under"] or rel.startswith(t["under"] + "/")): raise HTTPException(status_code=403, detail="no ticket for this place (one is made by POST /files/ticket)")
+    return await _write(request, location, rel)
+
 @router.put("/files/{location}/{path:path}", scope="infer")
 async def file_put(request, location: str, path: str):
     """The request body is the file. Written beside the target and renamed, so a cut connection leaves no half file. ?overwrite=1 or ?free=1 when the name may be taken."""
+    return await _write(request, location, path)
+
+async def _write(request, location: str, path: str) -> dict:
     p = _target(resolve(location, path), request.query_params)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp, n = p.with_name(p.name + ".part"), 0
@@ -170,7 +193,7 @@ async def _send_one(c: httpx.AsyncClient, f: Path, url: str, key: str, q: dict):
 
 @router.post("/files/send")
 async def file_send(request):
-    """{"from": {"location", "path"}, "to": {"url": another node, "key", "location", "path"}, "overwrite", "free", "delete_after"}: a file or a folder to another node's location, streamed. The source goes only after everything arrived, and only if delete_after is sent."""
+    """{"from": {"location", "path"}, "to": {"url": another node, "key" or "ticket" (one that node made: POST /files/ticket), "location", "path"}, "overwrite", "free", "delete_after"}: a file or a folder to another node's location, streamed. The source goes only after everything arrived, and only if delete_after is sent."""
     b = await json_body(request)
     src, to = _ref(b["from"]), b["to"]
     if not src.exists(): raise HTTPException(status_code=404, detail=f"""no such path: {b["from"]}""")
@@ -178,7 +201,7 @@ async def file_send(request):
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=600.0, write=600.0, pool=20.0)) as c:
         for f in files:
             rel = f"""{to.get("path") or src.name}""" if src.is_file() else f"""{to.get("path") or src.name}/{f.relative_to(src)}"""
-            await _send_one(c, f, f"""{to["url"].rstrip("/")}/files/{to["location"]}/{rel}""", to.get("key", ""), q)
+            await _send_one(c, f, f"""{to["url"].rstrip("/")}/files/{"in/" if to.get("ticket") else ""}{to["location"]}/{rel}""", to.get("key", ""), {**q, **({"ticket": to["ticket"]} if to.get("ticket") else {})})
             sent += f.stat().st_size
     if b.get("delete_after"): await asyncio.to_thread(shutil.rmtree, src) if src.is_dir() else src.unlink()
     journal.event("file.send", src=str(src), to=to["url"], bytes=sent, files=len(files))

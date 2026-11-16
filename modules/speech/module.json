@@ -92,8 +92,10 @@
     },
     {
      "pip": [
-      "faster-whisper"
+      "faster-whisper",
+      "av<19"
      ],
+     "_doc": "av<19: PyAV 19 removed open(metadata_errors=...), which faster-whisper up to 1.2.1 passes (TypeError on every recording); lift once a faster-whisper release checks the version (its master does)",
      "when": {
       "opt": "stt",
       "isnt": "none"
