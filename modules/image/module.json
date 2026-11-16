@@ -24,6 +24,12 @@
   },
   "adapters.flux2_image.memory.ram_gb": {
    "when": "runtime"
+  },
+  "adapters.flux2_image.memory.model_factor": {
+   "when": "runtime"
+  },
+  "adapters.flux2_image.memory.base_gb": {
+   "when": "runtime"
   }
  },
  "drivers": [
@@ -185,7 +191,7 @@
      "env": {
       "OUTPUT_DIR": "{loc:outputs}",
       "LORA_DIR": "{loc:image_models}/lora/flux2",
-      "TRANSFORMER_DIR": "{loc:image_models}",
+      "IMAGE_DIR": "{loc:image_models}",
       "VAE_PATH": "{loc:image_models}/VAE",
       "EMBED_VAULT_DIR": "{loc:vault}",
       "PYTORCH_ALLOC_CONF": "expandable_segments:True",
@@ -196,7 +202,9 @@
     },
     "memory": {
      "ram_gb": 14,
-     "gpu_gb": 10
+     "gpu_gb": 10,
+     "model_factor": 1.05,
+     "base_gb": 4.5
     },
     "idle_stop_s": 1800,
     "cancel": {

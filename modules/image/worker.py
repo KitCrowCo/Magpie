@@ -129,9 +129,10 @@ LOG_FILE = os.path.join(OUTPUT_DIR, "logs.txt")
 EMBED_VAULT_DIR = os.getenv("EMBED_VAULT_DIR", "/app/shared_vault/embeds")
 JOBS_DIR = os.path.join(EMBED_VAULT_DIR, "jobs")
 T5_CACHE_DIR = Path(EMBED_VAULT_DIR) / "t5"
-TRANSFORMER_DIR = os.getenv("TRANSFORMER_DIR", "/app/models/transformers")
+IMAGE_DIR = os.getenv("IMAGE_DIR", "/app/models")   # the node's image models folder; a model is named by its path below it, as the node lists it (transformers/x.gguf, transformers/<video folder>)
+TRANSFORMER_DIR = os.path.join(IMAGE_DIR, "transformers")   # this worker's own part of it: Flux2 GGUF files and CogVideoX-family folders
 VAE_PATH = os.getenv("VAE_PATH", "/app/models/VAE")
-DEFAULT_IMAGE_MODEL = os.getenv("DEFAULT_IMAGE_MODEL", "flux-2-klein-9b-Q6_K.gguf")
+DEFAULT_IMAGE_MODEL = os.getenv("DEFAULT_IMAGE_MODEL", "transformers/flux-2-klein-9b-Q6_K.gguf")
 for _d in (OUTPUT_DIR, os.path.join(OUTPUT_DIR, "_video"), str(T5_CACHE_DIR)): os.makedirs(_d, exist_ok=True)
 
 logging.basicConfig(filename=LOG_FILE, level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -233,7 +234,7 @@ class APUEngine:
     def load(self, model_path: str, vae_path: str = "flux2"):
         """Loads model_path (a .gguf -> Flux2 Klein, a folder -> CogVideoX family), unloading whatever else is loaded first."""
         if self.is_loaded and self.model_path == model_path: return
-        full_model_path = os.path.join(TRANSFORMER_DIR, model_path)
+        full_model_path = os.path.join(IMAGE_DIR, model_path)
         # if not os.path.exists(full_model_path): raise FileNotFoundError(f"{model_path} is not in the transformer folder - see /models")   # checked before unloading, so a wrong name keeps the loaded model
         if self.is_loaded: self.unload()
         cuda_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -777,8 +778,8 @@ def get_progress(): return dict(_progress) # Lightweight endpoint polled every 2
 def list_models():
     """What the transformer folder holds: Flux2 GGUF files (image) and CogVideoX-family folders (video, with each one's modes and default sizes)."""
     root = Path(TRANSFORMER_DIR)
-    return {"image": [{"name": str(p.relative_to(root)), "family": "flux", "kind": "image", "modes": ["text_to_image", "image_to_image", "inpaint"]} for p in sorted(root.rglob("*.gguf"))],
-            "video": video.video_models(root), "loaded": engine.model_path, "family": engine.family, "default_image_model": DEFAULT_IMAGE_MODEL}
+    return {"image": [{"name": str(p.relative_to(IMAGE_DIR)), "family": "flux", "kind": "image", "modes": ["text_to_image", "image_to_image", "inpaint"]} for p in sorted(root.rglob("*.gguf"))],
+            "video": video.video_models(root, Path(IMAGE_DIR)), "loaded": engine.model_path, "family": engine.family, "default_image_model": DEFAULT_IMAGE_MODEL}
 
 @app.delete("/outputs/{filename:path}")
 def delete_output(filename: str):
@@ -900,7 +901,7 @@ _MODE_FRAMES = {"text_to_video": (False, False), "image_to_video": (True, False)
 
 def _video_model(name: Optional[str], mode: str) -> dict:
     """The named model folder, or with none named the loaded video model when it can do mode, else the first folder that can."""
-    models = video.video_models(Path(TRANSFORMER_DIR))
+    models = video.video_models(Path(TRANSFORMER_DIR), Path(IMAGE_DIR))
     if name:
         info = next((m for m in models if m["name"] == name), None)
         if not info: raise HTTPException(404, f"no video model folder {name!r} in {TRANSFORMER_DIR} - see /models")
@@ -947,7 +948,7 @@ def _video(req: VideoRequest, plan: dict) -> dict:
     seed = _seed(req.seed)
     stem = _stem(req.name, seed)
     _progress.update({"step": 0, "total": steps, "pct": 0, "status": "running", "job_id": stem, "ts": time.time()})
-    pe, ne = video.text_embeds(Path(TRANSFORMER_DIR) / name, req.prompt, req.negative_prompt, T5_CACHE_DIR, engine.unload)   # before the denoiser loads when possible: the encoder needs room
+    pe, ne = video.text_embeds(Path(IMAGE_DIR) / name, req.prompt, req.negative_prompt, T5_CACHE_DIR, engine.unload)   # before the denoiser loads when possible: the encoder needs room
     engine.load(name)
     vm = engine.video
     guards = _offload_guards(req.offload_mode, vm.transformer, None, vm.device)

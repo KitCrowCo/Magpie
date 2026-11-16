@@ -1,6 +1,6 @@
 """core/adapters.py - an adapter is how one program does some of this node's work. The rest of Magpie only sees capabilities, models and services, never how a program wants to be run.
 Adapter is the interface. WorkerAdapter runs any HTTP program from data alone (settings "<module>.adapters.<name>", shipped in module.json), so a new engine or a hyper-specific working setup is a data block, not new code. It reads its data when it starts the program, so a manager's change applies at the next start, by itself. Its request maps use one placeholder rule, the same as the portal's profiles: "{key}" alone keeps the value's type; a field whose placeholder has no value is dropped.
-Spec keys: capabilities {name: {"path", "method", "body" (a map; absent = the job's body as sent), "body_add" (fields always sent), "stream" (progress lines), "result" (dotted path into the answer)}}, runtime {"cmd", "cwd", "env", "health", "start_timeout_s", ...} (core/services.py; placeholders core/drivers.py), memory {"ram_gb", "gpu_gb", "keep"}, models {"root" (a location), "glob", "dirs_with", "list_path"}, idle_stop_s, cancel {"path"}, slots, info {name: {"path", "stopped" (answer while stopped), "remember"}} (GET /info/<name>: never starts it), actions {name: {"path", "method", "starts"}} (POST /act/<name>; starts: bring it up first, else "stopped" is the answer)."""
+Spec keys: capabilities {name: {"path", "method", "body" (a map; absent = the job's body as sent), "body_add" (fields always sent), "stream" (progress lines), "result" (dotted path into the answer)}}, runtime {"cmd", "cwd", "env", "health", "start_timeout_s", ...} (core/services.py; placeholders core/drivers.py), memory {"ram_gb", "gpu_gb", "keep", "model_factor", "base_gb" (with a factor, a job that names a listed model is estimated from that file: its size times the factor plus the base; ram_gb stays the estimate for everything else)}, models {"root" (a location), "glob", "dirs_with", "list_path"}, idle_stop_s, cancel {"path"}, slots, info {name: {"path", "stopped" (answer while stopped), "remember"}} (GET /info/<name>: never starts it), actions {name: {"path", "method", "starts"}} (POST /act/<name>; starts: bring it up first, else "stopped" is the answer)."""
 import importlib, re, json, types
 from pathlib import Path
 import httpx
@@ -70,8 +70,14 @@ class WorkerAdapter(Adapter):
         """What to start, with this moment's settings, locations and driver filled in."""
         return drivers.fill(self.spec.get("runtime", {}), self.owner)
 
-    def need(self, job) -> dict:
+    def _est_gb(self, model: str) -> float:
+        """What the program is expected to hold for this model, before it is up: its file's size times memory.model_factor plus memory.base_gb when the spec gives a factor and the model is one this adapter lists, else memory.ram_gb. Only an estimate - once the program is up, what it is measured to hold takes its place (Service.measure)."""
         mem = self.spec.get("memory", {})
+        size = next((m["size"] for m in self.models() if m["name"] == model), 0) if mem.get("model_factor") and model else 0
+        return round(size / 1e9 * float(mem["model_factor"]) + float(mem.get("base_gb", 0.0)), 2) if size else float(mem.get("ram_gb", 1.0))
+
+    def need(self, job) -> dict:
+        mem, est = self.spec.get("memory", {}), self._est_gb(str(job.model or (job.body or {}).get("model") or ""))
         async def load(j):
             rt = self.runtime()
             self.service.spec.update(rt, idle_stop_s=self.spec.get("idle_stop_s", 0), slots=self.spec.get("slots", 1))
@@ -79,7 +85,7 @@ class WorkerAdapter(Adapter):
             if not await self.service.start(rt["cmd"], rt.get("env"), sig=json.dumps(rt, sort_keys=True)): raise RuntimeError(f"""{self.name} is not running ({self.service.status}): {" | ".join(self.service.tail(3))}""")
             self.service.measure()
             await self._remember()
-        return {"service": self.service, "est_gb": float(mem.get("ram_gb", 1.0)), "ram_gb": min(float(mem.get("ram_gb", 1.0)), budget.can_free(services.REG, self.name)), "gpu_gb": float(mem.get("gpu_gb", 0.0)), "keep": bool(mem.get("keep")), "label": self.name, "load": load}
+        return {"service": self.service, "est_gb": est, "ram_gb": min(est, budget.can_free(services.REG, self.name)), "gpu_gb": float(mem.get("gpu_gb", 0.0)), "keep": bool(mem.get("keep")), "label": self.name, "load": load}
 
     def fits(self, service, job) -> bool: return service.sig == json.dumps(self.runtime(), sort_keys=True)   # a changed setting or a moved location: restart when idle; the program swaps its own models
 

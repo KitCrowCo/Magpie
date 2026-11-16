@@ -315,6 +315,12 @@
     "env": "SUMMARY_LANGUAGE",
     "label": "Language of what it writes",
     "hint": "Default English."
+   },
+   "max_graph_nodes": {
+    "env": "MAX_GRAPH_NODES",
+    "label": "Most graph nodes it gives at once",
+    "type": "integer",
+    "hint": "Default 1000: the program's own ceiling on a graph view, whatever number the view asks for. Larger graphs take longer to draw and more memory in the browser."
    }
   }
  },

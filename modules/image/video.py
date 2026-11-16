@@ -58,12 +58,13 @@ def _defaults(cfg: dict, kind: str) -> dict:
     n = (85 if kind == "inp" else 81) if p_t else 49
     return {"width": w, "height": h, "num_frames": min(n, lim["max_frames"]) if lim["max_frames"] else n, "fps": 16 if (p_t and kind != "inp") else 8, "steps": 50, "guidance_scale": 6.0, "scheduler": "ddim" if kind == "inp" else "cog_ddim"}
 
-def video_models(root: Path) -> list:
+def video_models(root: Path, base: Path = None) -> list:
+    """The video model folders in root, each named by its path below base (root when none is given)."""
     out = []
     for d in sorted(p for p in Path(root).iterdir() if (p / "transformer" / "config.json").is_file()):
         cfg = json.loads((d / "transformer" / "config.json").read_text())
         kind = _kind(cfg, d.name)
-        out.append({"name": d.name, "family": "cogvideox", "kind": kind, "modes": MODES.get(kind, []), "defaults": _defaults(cfg, kind), **_limits(cfg, kind), "patch_size_t": cfg.get("patch_size_t"), "temporal_compression": cfg.get("temporal_compression_ratio", 4), "text_encoder": (d / "text_encoder").is_dir(), "note": "" if kind in MODES else "listed only - this node runs text-to-video, image-to-video and Fun InP models"})
+        out.append({"name": str(d.relative_to(base or root)), "family": "cogvideox", "kind": kind, "modes": MODES.get(kind, []), "defaults": _defaults(cfg, kind), **_limits(cfg, kind), "patch_size_t": cfg.get("patch_size_t"), "temporal_compression": cfg.get("temporal_compression_ratio", 4), "text_encoder": (d / "text_encoder").is_dir(), "note": "" if kind in MODES else "listed only - this node runs text-to-video, image-to-video and Fun InP models"})
     return out
 
 # --- Text encoding (the model's own T5, cached) ---
