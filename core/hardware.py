@@ -60,7 +60,7 @@ def disk(path) -> dict:
     p = Path(path)
     while not p.exists() and p != p.parent: p = p.parent
     u = shutil.disk_usage(p)
-    return {"free_gb": round(u.free / 1e9, 1), "total_gb": round(u.total / 1e9, 1)}
+    return {"free_gb": round(u.free / 1e9, 1), "total_gb": round(u.total / 1e9, 1), "dev": p.stat().st_dev}   # dev: which disk (places on one disk share it, so their free space is one figure)
 
 def rss_gb(pid: int, field: str = "VmRSS") -> float:
     """A process's resident memory (VmRSS now, VmHWM peak). On unified-memory machines this includes GPU buffers. 0 when the process is gone."""

@@ -3,7 +3,7 @@ What a group can do is offered as contract capabilities (knowledge_query, knowle
 A health check or a status read while it is stopped answers "stopped" and starts nothing; real work starts it. Groups (instances) are managed from afar: GET /knowledge lists them, PUT /knowledge/<group> adds or changes one (its chat and embedding models, its memory), DELETE /knowledge/<group> removes one - all without a restart. A portal reaches a group through this node's own connection; its knowledge profile names the paths. Its own LLM and embedding calls come back through this node, so they share the queue, the budget and the kill switch with everything else. Each instance's data is under the knowledge location."""
 import re, json, time, base64, shutil, asyncio, hashlib
 import httpx
-from core import settings, services, journal, jobs, drivers, auth, modules
+from core import settings, services, journal, jobs, drivers, auth, modules, api
 from core.adapters import Adapter, render, dig
 from core.http import Router, HTTPException, StreamingResponse, json_body
 
@@ -39,8 +39,8 @@ class Instance(Adapter):
             rt["env"] = {k: v.replace("{instance}", self.inst) for k, v in rt.get("env", {}).items()}
             chat, embed = _choice(self.spec, "chat"), _choice(self.spec, "embed")
             if miss := [k for k, c in (("chat", chat), ("embedding", embed)) if not c.get("model")]: raise RuntimeError(f"""{self.name} has no {" and no ".join(miss)} model: choose them in the group's settings""")
-            rt["env"].update(LLM_MODEL=_routed(chat), EMBEDDING_MODEL=_routed(embed), EMBEDDING_DIM=str(embed.get("dim") or await _measure_dim(_routed(embed))), **{_PROGRAM()[k]["env"]: str(v) for k, v in (self.spec.get("program") or {}).items() if k in _PROGRAM()})
-            if (vision := _choice(self.spec, "vision")).get("model"): rt["env"].update(VLM_PROCESS_ENABLE="true", VLM_LLM_MODEL=_routed(vision), VLM_LLM_BINDING=rt["env"].get("LLM_BINDING", "ollama"), VLM_LLM_BINDING_HOST=rt["env"].get("LLM_BINDING_HOST", ""))   # pictures in documents described by this model, through the same door as the chat model (LightRAG from 2026.05; an older program ignores these)
+            rt["env"].update(LLM_MODEL=f"kimi~{self.inst}~chat", EMBEDDING_MODEL=f"kimi~{self.inst}~embed", EMBEDDING_DIM=str(embed.get("dim") or await _measure_dim(_routed(embed))), **{_PROGRAM()[k]["env"]: str(v) for k, v in (self.spec.get("program") or {}).items() if k in _PROGRAM()})
+            if (vision := _choice(self.spec, "vision")).get("model"): rt["env"].update(VLM_PROCESS_ENABLE="true", VLM_LLM_MODEL=f"kimi~{self.inst}~vision", VLM_LLM_BINDING=rt["env"].get("LLM_BINDING", "ollama"), VLM_LLM_BINDING_HOST=rt["env"].get("LLM_BINDING_HOST", ""))   # pictures in documents described by this model, through the same door as the chat model (LightRAG from 2026.05; an older program ignores these)
             self.service.spec.update(rt)
             if not await self.service.start(rt["cmd"], rt["env"]): raise RuntimeError(f"""{self.name} is not running ({self.service.status}): {" | ".join(self.service.tail(3))}""")
             self.service.measure()
@@ -204,6 +204,25 @@ def _choice(spec: dict, kind: str) -> dict:
     """A group's model choice for kind ("chat", "embed", or "vision" - optional, describes pictures in documents): {"source": "" (this node) or one of remote.sources, "model": the name that machine uses, "dim": embedding size when known}."""
     return {"source": "", "model": "", **(spec.get(kind) or {})}
 
+_LACKS: dict = {}   # what _lacks found, and the install it was found in
+
+def _lacks() -> dict:
+    """{field: why} for the group fields this node's knowledge program cannot act on, judged from what is installed (its own settings in its code), so a choice it would ignore says so instead of doing nothing."""
+    env = settings.STATE / "envs" / "lightrag"
+    if not env.exists(): return {"vision": "the knowledge program is not installed on this node yet"}
+    code = next(iter(env.glob("lib/python*/site-packages/lightrag")), None)
+    if code and _LACKS.get("at") == code.stat().st_mtime: return _LACKS["is"]   # read again only when the program is installed again
+    _LACKS["at"] = code.stat().st_mtime if code else None
+    _LACKS["is"] = {} if code and any("VLM_PROCESS_ENABLE" in f.read_text(errors="ignore") for f in code.rglob("*.py")) else {"vision": "the installed knowledge program does not describe pictures (LightRAG from 2026.05 does): update the program on this node, then the choice takes effect"}
+    return _LACKS["is"]
+
+def _standing(rest: str) -> str:
+    """What "kimi~<group>~<kind>" names now: the group's current choice for kind, as this node routes it. The knowledge program is given these standing names, so its models are chosen here (and can change) instead of fixed in it at start."""
+    group, _, kind = rest.rpartition("~")
+    if group not in INSTANCES: raise HTTPException(status_code=404, detail=f"no knowledge group {group!r} for the name kimi~{rest}")
+    if not (c := _choice(INSTANCES[group].spec, kind)).get("model"): raise HTTPException(status_code=404, detail=f"knowledge group {group} has no {kind} model set")
+    return _routed(c)
+
 def _routed(c: dict) -> str: return f"""{c["source"]}/{c["model"]}""" if c.get("source") else c.get("model", "")   # the name this node routes: a source's models are offered here as <source>/<model> (modules/remote)
 
 async def _measure_dim(model: str) -> int:
@@ -218,6 +237,13 @@ def _stored(name: str) -> bool: return any((settings.location("knowledge") / nam
 def _view(inst) -> dict: return {"name": inst.inst, "status": inst.service.status, "chat": _choice(inst.spec, "chat"), "embed": _choice(inst.spec, "embed"), "vision": _choice(inst.spec, "vision"), "ram_gb": inst.mem.get("ram_gb", 2.0), "notes": inst.spec.get("notes", ""), **(inst.spec.get("program") or {}), "queued": len(inst._queued()), "stored": _stored(inst.inst), "data": str(settings.location("knowledge") / inst.inst)}
 
 async def groups(request): return {"groups": [_view(i) for i in INSTANCES.values()], "sources": sorted((settings.get("remote.sources", {}) or {}).keys())}
+
+def _fields() -> list: return [{"name": "chat", "label": "Model that reads and answers", "pick": "model:chat", "required": True}, {"name": "embed", "label": "Model that embeds", "pick": "model:embed", "required": True, "hint": "Changing it later makes what is stored unfindable: the documents then have to be added again."}, {"name": "vision", "label": "Model that describes pictures in documents", "pick": "model:vision", "hint": "Optional. Pictures, charts and scanned pages in what is added are described by this model and the description is stored with the text. Empty: pictures are skipped. Needs a model that sees (a llama model with its mmproj file beside it lists as vision) and a knowledge program from 2026.05 or later; an older one ignores it."}, {"name": "ram_gb", "label": "Memory for its server (GB)", "type": "number", "default": 2.0}, {"name": "notes", "label": "What it holds", "type": "long", "hint": "For people and for models choosing where to look."}, *({"name": k, "advanced": True, **{x: v for x, v in f.items() if x != "env"}} for k, f in _PROGRAM().items())]   # what a knowledge group is made of: its models, then its program's own settings (_PROGRAM, "advanced"; read when asked, after settings are loaded)
+
+def _fields_now() -> list:
+    """The group fields, each marked with what this node cannot act on yet ("unavailable": why), asked each time the kinds are listed."""
+    lacks = _lacks()
+    return [{**f, **({"unavailable": lacks[f["name"]]} if f["name"] in lacks else {})} for f in _fields()]
 
 async def _asset_list(request) -> list: return [{**_view(i), "chat": _routed(_choice(i.spec, "chat")), "embed": _routed(_choice(i.spec, "embed")), "vision": _routed(_choice(i.spec, "vision"))} for i in INSTANCES.values()]   # the groups in the shape of /assets: each field as it is set
 
@@ -235,11 +261,32 @@ async def group_set(request, group: str):
     spec = {"memory": {"ram_gb": float(b.get("ram_gb") or 2.0)}, "notes": str(b.get("notes") or "")[:2000], **pick, **({"program": program} if program else {})}
     settings.set_path(f"knowledge.instances.{group}", spec, str(b.get("source") or request.state.key.get("name", "")))
     if old:
-        if old.service.running(): await old.service.stop("group settings changed")
+        fixed = lambda s: (_choice(s, "embed"), s.get("program"), s.get("memory"), bool(_choice(s, "vision").get("model")))   # what the program is started with; the chat and vision models it reaches by standing names, so changing those needs no restart
+        if old.service.running() and fixed(old.spec) != fixed(spec): await old.service.stop("group settings changed")
         old._spec, old.mem = spec, spec["memory"]
     else: INSTANCES[group] = modules.ADAPTERS[f"knowledge:{group}"] = Instance(group, spec)
     journal.event("knowledge.group.set", group=group, chat=_routed(pick["chat"]), embed=_routed(pick["embed"]))
     return _view(INSTANCES[group])
+
+async def group_rename(request, group: str):
+    """{"to": new name}: the group and everything it stored under a new name (its folder moved, its settings moved, its program stopped first). Refused when the new name is taken, on this node or as a folder."""
+    to, inst = str((await json_body(request)).get("to") or "").strip(), INSTANCES.get(group)
+    if not inst: raise HTTPException(status_code=404, detail=f"no knowledge group {group}")
+    if not GROUP_NAME.match(to): raise HTTPException(status_code=400, detail="a group name is letters, digits, - and _ (up to 64)")
+    if to in INSTANCES or (to.lower() != group.lower() and (settings.location("knowledge") / to).exists()): raise HTTPException(status_code=409, detail=f"{to} is already a group or a folder in this node's knowledge place: nothing was moved")
+    if settings.owner(f"knowledge.instances.{group}") is not None: raise HTTPException(status_code=409, detail=f"{group} is set in this node's own node.json: only its owner renames it there")
+    if inst.service.running(): await inst.service.stop("group renamed")
+    old_dir, new_dir = settings.location("knowledge") / group, settings.location("knowledge") / to
+    if old_dir.exists(): (old_dir.rename(old_dir.with_name(f".{to}.renaming")).rename(new_dir)) if to.lower() == group.lower() else old_dir.rename(new_dir)   # through a third name when only the case changes, for filesystems that ignore case
+    who = str(request.state.key.get("name", ""))
+    settings.set_path(f"knowledge.instances.{to}", inst.spec, who)
+    settings.set_path(f"knowledge.instances.{group}", None, who)
+    INSTANCES.pop(group)
+    modules.ADAPTERS.pop(inst.name, None)
+    services.REG.pop(inst.name, None)
+    INSTANCES[to] = modules.ADAPTERS[f"knowledge:{to}"] = Instance(to, inst.spec)
+    journal.event("knowledge.group.renamed", group=group, to=to)
+    return _view(INSTANCES[to])
 
 async def group_remove(request, group: str):
     """?confirm=1 removes the group; &data=1 also deletes what it stored (documents, graph, embeddings). Without data its folder stays, and a group of the same name finds it again."""
@@ -260,6 +307,8 @@ async def group_remove(request, group: str):
 router.add("/knowledge", groups, ("GET",), "read")
 router.add("/knowledge/{group}", group_set, ("PUT",), "admin")
 router.add("/knowledge/{group}", group_remove, ("DELETE",), "admin")
+router.add("/knowledge/{group}/rename", group_rename, ("POST",), "admin")
+api.ALIASES["kimi"] = _standing
 router.add("/knowledge/{instance}/{path:path}", proxy, ("GET", "POST", "PUT", "DELETE"), "infer")
 
 def setup(ctx):
@@ -269,6 +318,6 @@ def setup(ctx):
             ctx.add_adapter(INSTANCES[name])   # each group is an adapter of its own: its name is the "model" a knowledge request names
     ctx.add_router(router)
     ctx.add_asset_kind("knowledge", {"label": "Knowledge group", "about": "A body of documents that can be asked. Each group has its own server and data folder, and its own two models: one that reads and answers, one that embeds.",
-        "fields": [{"name": "chat", "label": "Model that reads and answers", "pick": "model:chat", "required": True}, {"name": "embed", "label": "Model that embeds", "pick": "model:embed", "required": True, "hint": "Changing it later makes what is stored unfindable: the documents then have to be added again."}, {"name": "vision", "label": "Model that describes pictures in documents", "pick": "model:vision", "hint": "Optional. Pictures, charts and scanned pages in what is added are described by this model and the description is stored with the text. Empty: pictures are skipped. Needs a model that sees (a llama model with its mmproj file beside it lists as vision) and a knowledge program from 2026.05 or later; an older one ignores it."}, {"name": "ram_gb", "label": "Memory for its server (GB)", "type": "number", "default": 2.0}, {"name": "notes", "label": "What it holds", "type": "long", "hint": "For people and for models choosing where to look."}, *({"name": k, "advanced": True, **{x: v for x, v in f.items() if x != "env"}} for k, f in _PROGRAM().items())],
-        "holds": True, "keep_case": True, "list": _asset_list, "set": group_set, "remove": group_remove})   # holds: removing one may also delete what it stored (?data=1)
+        "fields": _fields(), "fields_now": _fields_now,
+        "holds": True, "keep_case": True, "list": _asset_list, "set": group_set, "remove": group_remove, "rename": group_rename})   # holds: removing one may also delete what it stored (?data=1)
     print(f"""[KNOWLEDGE] instances: {sorted(INSTANCES) or 'none'}""", flush=True)

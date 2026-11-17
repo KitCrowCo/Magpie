@@ -4,7 +4,7 @@ POST /run/<capability>           any work. stream true/absent: NDJSON events (?s
 GET  /info/<name>                POST /act/<name>   a program's status and controls, by what they are
 POST /node/linktest {url, ticket, mb}, /node/linktest/ticket   GET /node/linktest/blob, PUT /node/linktest/sink (ticket only)   the path between two nodes
 POST /plan                       what one capability and model would take here, and the ways to make it fit   GET /knobs?model=   every adjustable value, typed
-GET  /assets/kinds, /assets/<kind>   PUT, DELETE /assets/<kind>/<name>   things a manager makes here, by kind (a knowledge group); what one is made of is listed with the kind
+GET  /assets/kinds, /assets/<kind>   PUT, DELETE /assets/<kind>/<name>   POST /assets/<kind>/<name>/rename   things a manager makes here, by kind (a knowledge group); what one is made of is listed with the kind
 GET  /jobs, /jobs/<id>?wait=s    DELETE /jobs/<id> (a kept answer)   POST /jobs/<id>/cancel, /control/cancel, /control/kill   GET /control/status
 GET  /services, /services/<name>/log   POST /services/<name>/<start|stop|kill|restart>
 GET  /modules, /modules/<name>   POST /modules/<name>/<install|activate|deactivate>   DELETE /modules/<name>
@@ -25,8 +25,16 @@ def _opt(body: dict, key: str, default=None):
     o = body.get("options") if isinstance(body.get("options"), dict) else {}
     return o.get(key, body.get(key, default))
 
+ALIASES: dict = {}   # "<prefix>": fn(rest) -> the model name it stands for now. A module registers one so a program it runs can name a model that is chosen elsewhere and may change while it runs (knowledge: "kimi~<group>~chat").
+
+def unalias(body: dict) -> dict:
+    """The request with a standing name ("<prefix>~<rest>") replaced by the model it names now; any other name unchanged."""
+    p, _, rest = str(body.get("model") or "").partition("~")
+    return {**body, "model": ALIASES[p](rest)} if rest and p in ALIASES else body
+
 def make_job(request: Request, capability: str, body: dict, adapter: str = ""):
     """The job for one request; 404 with what would help when nothing here can do it. Nothing is started by this."""
+    body = unalias(body)
     model = str(body.get("model") or "")
     a = modules.resolve(capability, model, adapter or str(body.get("adapter") or ""))
     if not a and (off := modules.waking(capability, model)):   # the model's program is installed but off: started for this work, and kept on (deactivate it to stop offering it)
@@ -263,7 +271,7 @@ def _kind(kind: str) -> dict:
     return modules.ASSET_KINDS[kind]
 
 @router.get("/assets/kinds")
-async def asset_kinds(request: Request): return {"kinds": {k: {x: v[x] for x in ("label", "about", "fields", "module", "holds", "plain_names", "keep_case") if x in v} for k, v in modules.ASSET_KINDS.items()}}
+async def asset_kinds(request: Request): return {"kinds": {k: {**{x: v[x] for x in ("label", "about", "fields", "module", "holds", "plain_names", "keep_case") if x in v}, **({"fields": v["fields_now"]()} if v.get("fields_now") else {}), "renames": "rename" in v} for k, v in modules.ASSET_KINDS.items()}}   # fields_now: a kind whose fields say, each time, what this node cannot act on yet ("unavailable")   # renames: the node can rename one in place (what it holds is kept)
 
 @router.get("/assets/{kind}")
 async def asset_list(request: Request, kind: str): return {"kind": kind, "assets": await _kind(kind)["list"](request)}
@@ -277,6 +285,12 @@ async def asset_set(request: Request, kind: str, name: str):
 async def asset_remove(request: Request, kind: str, name: str):
     """?confirm=1 removes it; &data=1 also deletes what it holds."""
     return await _kind(kind)["remove"](request, name)
+
+@router.post("/assets/{kind}/{name}/rename")
+async def asset_rename(request: Request, kind: str, name: str):
+    """{"to": new name}: the asset and what it holds under a new name, for kinds that can (GET /assets/kinds: "renames")."""
+    if not (k := _kind(kind)).get("rename"): raise HTTPException(status_code=405, detail=f"{kind} cannot be renamed on this node: remove it and make it again under the new name")
+    return await k["rename"](request, name)
 
 @router.post("/plan", scope="read")
 async def plan_make(request: Request):
