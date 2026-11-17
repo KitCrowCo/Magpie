@@ -96,6 +96,7 @@
     "LLM_MODEL": "",
     "EMBEDDING_MODEL": "",
     "MAX_ASYNC_LLM": "1",
+    "MAX_GRAPH_NODES": "10000",
     "MAX_PARALLEL_INSERT": "1",
     "OLLAMA_LLM_NUM_CTX": "16384",
     "OLLAMA_LLM_NUM_PREDICT": "6000",
@@ -320,7 +321,7 @@
     "env": "MAX_GRAPH_NODES",
     "label": "Most graph nodes it gives at once",
     "type": "integer",
-    "hint": "Default 1000: the program's own ceiling on a graph view, whatever number the view asks for. Larger graphs take longer to draw and more memory in the browser."
+    "hint": "This node sets 10000 (the program's own default is 1000): its ceiling on a graph view, whatever number the view asks for. Larger graphs take longer to draw and more memory in the browser."
    }
   }
  },

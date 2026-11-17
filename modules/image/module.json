@@ -210,16 +210,31 @@
     "cancel": {
      "path": "/system/stop"
     },
-    "models": {
-     "root": "image_models",
-     "glob": [
-      "transformers/**/*.gguf"
-     ],
-     "capabilities": [
-      "image_generate"
-     ],
-     "list_path": "/models"
-    },
+    "models": [
+     {
+      "root": "image_models",
+      "glob": [
+       "transformers/**/*.gguf"
+      ],
+      "capabilities": [
+       "image_generate"
+      ],
+      "list_path": "/models"
+     },
+     {
+      "call": "modules.image.listing:video"
+     },
+     {
+      "root": "image_models",
+      "glob": [
+       "lora/flux2/**/*.safetensors"
+      ],
+      "name": "^lora/flux2/(.+)$",
+      "capabilities": [
+       "image_lora"
+      ]
+     }
+    ],
     "info": {
      "image_status": {
       "path": "/system/status",
