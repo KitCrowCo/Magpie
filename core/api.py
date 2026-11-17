@@ -263,7 +263,7 @@ def _kind(kind: str) -> dict:
     return modules.ASSET_KINDS[kind]
 
 @router.get("/assets/kinds")
-async def asset_kinds(request: Request): return {"kinds": {k: {x: v[x] for x in ("label", "about", "fields", "module", "holds", "plain_names") if x in v} for k, v in modules.ASSET_KINDS.items()}}
+async def asset_kinds(request: Request): return {"kinds": {k: {x: v[x] for x in ("label", "about", "fields", "module", "holds", "plain_names", "keep_case") if x in v} for k, v in modules.ASSET_KINDS.items()}}
 
 @router.get("/assets/{kind}")
 async def asset_list(request: Request, kind: str): return {"kind": kind, "assets": await _kind(kind)["list"](request)}

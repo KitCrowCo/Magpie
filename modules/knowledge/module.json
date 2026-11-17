@@ -154,6 +154,17 @@
      "doing": {
       "path": "/documents/pipeline_status",
       "take": "latest_message"
+     },
+     "progress": {
+      "path": "/documents/pipeline_status",
+      "take": [
+       "job_name",
+       "job_start",
+       "docs",
+       "batchs",
+       "cur_batch",
+       "history_messages"
+      ]
      }
     },
     "map": {

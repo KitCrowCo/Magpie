@@ -40,6 +40,7 @@ class Instance(Adapter):
             chat, embed = _choice(self.spec, "chat"), _choice(self.spec, "embed")
             if miss := [k for k, c in (("chat", chat), ("embedding", embed)) if not c.get("model")]: raise RuntimeError(f"""{self.name} has no {" and no ".join(miss)} model: choose them in the group's settings""")
             rt["env"].update(LLM_MODEL=_routed(chat), EMBEDDING_MODEL=_routed(embed), EMBEDDING_DIM=str(embed.get("dim") or await _measure_dim(_routed(embed))), **{_PROGRAM()[k]["env"]: str(v) for k, v in (self.spec.get("program") or {}).items() if k in _PROGRAM()})
+            if (vision := _choice(self.spec, "vision")).get("model"): rt["env"].update(VLM_PROCESS_ENABLE="true", VLM_LLM_MODEL=_routed(vision), VLM_LLM_BINDING=rt["env"].get("LLM_BINDING", "ollama"), VLM_LLM_BINDING_HOST=rt["env"].get("LLM_BINDING_HOST", ""))   # pictures in documents described by this model, through the same door as the chat model (LightRAG from 2026.05; an older program ignores these)
             self.service.spec.update(rt)
             if not await self.service.start(rt["cmd"], rt["env"]): raise RuntimeError(f"""{self.name} is not running ({self.service.status}): {" | ".join(self.service.tail(3))}""")
             self.service.measure()
@@ -65,7 +66,10 @@ class Instance(Adapter):
             if cap.get("upload"): data = {**data, "name": b["name"]}
             if cap.get("replace") and b.get("name"): self._added({**self._added(), str(b["name"]): _sha(b)})
             if cap.get("forget"): self._added({})   # the group was emptied: nothing counts as added before, so the next sync sends everything
-        for key, more in (cap.get("also") or {}).items(): data = {**data, key: dig(await self._ask(service, "GET", more["path"], None, 30.0), more["take"])}
+        asked = {}   # each extra path asked once, however many fields are taken from it
+        for key, more in (cap.get("also") or {}).items():
+            got = asked[more["path"]] = asked.get(more["path"]) or await self._ask(service, "GET", more["path"], None, 30.0)
+            data = {**data, key: {k: dig(got, k) for k in more["take"]} if isinstance(more["take"], list) else dig(got, more["take"])}   # "take": one field, or a list of fields given together
         if cap.get("shows_queued"): data = {**data, "queued": self._queued()}
         if cap.get("text"): yield {"type": "text", "text": str(dig(data, cap["text"]) or "")}
         yield {"type": "result", "data": data}
@@ -197,7 +201,7 @@ async def proxy(request, instance: str, path: str = ""):
 GROUP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")   # no dots: a group name is one step of a settings path
 
 def _choice(spec: dict, kind: str) -> dict:
-    """A group's model choice for kind ("chat" or "embed"): {"source": "" (this node) or one of remote.sources, "model": the name that machine uses, "dim": embedding size when known}."""
+    """A group's model choice for kind ("chat", "embed", or "vision" - optional, describes pictures in documents): {"source": "" (this node) or one of remote.sources, "model": the name that machine uses, "dim": embedding size when known}."""
     return {"source": "", "model": "", **(spec.get(kind) or {})}
 
 def _routed(c: dict) -> str: return f"""{c["source"]}/{c["model"]}""" if c.get("source") else c.get("model", "")   # the name this node routes: a source's models are offered here as <source>/<model> (modules/remote)
@@ -211,20 +215,20 @@ async def _measure_dim(model: str) -> int:
 def _same(a: dict, b: dict) -> bool: return (a.get("source", ""), a.get("model", "")) == (b.get("source", ""), b.get("model", ""))
 def _stored(name: str) -> bool: return any((settings.location("knowledge") / name / "rag_storage").glob("*")) if (settings.location("knowledge") / name / "rag_storage").exists() else False
 
-def _view(inst) -> dict: return {"name": inst.inst, "status": inst.service.status, "chat": _choice(inst.spec, "chat"), "embed": _choice(inst.spec, "embed"), "ram_gb": inst.mem.get("ram_gb", 2.0), "notes": inst.spec.get("notes", ""), **(inst.spec.get("program") or {}), "queued": len(inst._queued()), "stored": _stored(inst.inst), "data": str(settings.location("knowledge") / inst.inst)}
+def _view(inst) -> dict: return {"name": inst.inst, "status": inst.service.status, "chat": _choice(inst.spec, "chat"), "embed": _choice(inst.spec, "embed"), "vision": _choice(inst.spec, "vision"), "ram_gb": inst.mem.get("ram_gb", 2.0), "notes": inst.spec.get("notes", ""), **(inst.spec.get("program") or {}), "queued": len(inst._queued()), "stored": _stored(inst.inst), "data": str(settings.location("knowledge") / inst.inst)}
 
 async def groups(request): return {"groups": [_view(i) for i in INSTANCES.values()], "sources": sorted((settings.get("remote.sources", {}) or {}).keys())}
 
-async def _asset_list(request) -> list: return [{**_view(i), "chat": _routed(_choice(i.spec, "chat")), "embed": _routed(_choice(i.spec, "embed"))} for i in INSTANCES.values()]   # the groups in the shape of /assets: each field as it is set
+async def _asset_list(request) -> list: return [{**_view(i), "chat": _routed(_choice(i.spec, "chat")), "embed": _routed(_choice(i.spec, "embed")), "vision": _routed(_choice(i.spec, "vision"))} for i in INSTANCES.values()]   # the groups in the shape of /assets: each field as it is set
 
 async def group_set(request, group: str):
     """{"chat": {"source", "model"}, "embed": {"source", "model", "dim" (optional: else measured at start)}, "ram_gb", "notes" (what the group holds, for people and agents), "embed_change_ok"}: adds the group or changes it. source "" is this node; otherwise one of remote.sources. A running group stops and starts again with the change at its next use. Changing the embedding model of a group that holds data needs embed_change_ok: what is stored was embedded with the old one."""
     if not GROUP_NAME.match(group): raise HTTPException(status_code=400, detail="a group name is letters, digits, - and _ (up to 64)")
     b, old = await json_body(request), INSTANCES.get(group)
     known = set((settings.get("remote.sources", {}) or {}).keys())
-    for k in ("chat", "embed"):   # a model may also be named the way this node lists it: "<source>/<model>" for a source's, the bare name for its own
+    for k in ("chat", "embed", "vision"):   # a model may also be named the way this node lists it: "<source>/<model>" for a source's, the bare name for its own
         if isinstance(b.get(k), str): b[k] = {"source": b[k].split("/", 1)[0], "model": b[k].split("/", 1)[1]} if b[k].split("/", 1)[0] in known and "/" in b[k] else {"source": "", "model": b[k]}
-    pick = {k: {"source": str((b.get(k) or {}).get("source") or ""), "model": str((b.get(k) or {}).get("model") or "").strip(), **({"dim": int(b[k]["dim"])} if (b.get(k) or {}).get("dim") else {})} for k in ("chat", "embed")}
+    pick = {k: {"source": str((b.get(k) or {}).get("source") or ""), "model": str((b.get(k) or {}).get("model") or "").strip(), **({"dim": int(b[k]["dim"])} if (b.get(k) or {}).get("dim") else {})} for k in ("chat", "embed", "vision") if k != "vision" or (b.get(k) or {}).get("model")}
     if bad := [c["source"] for c in pick.values() if c["source"] and c["source"] not in known]: raise HTTPException(status_code=400, detail=f"no model source named {bad[0]} on this node - sources: {sorted(known)}")
     if old and _stored(group) and not _same(_choice(old.spec, "embed"), pick["embed"]) and not b.get("embed_change_ok"): raise HTTPException(status_code=409, detail=f"""{group} holds data embedded with {_routed(_choice(old.spec, "embed"))}: searches with another embedding model find nothing. Remove its data and add the documents again, or confirm the change.""")
     program = {k: (int(b[k]) if f.get("type") == "integer" else float(b[k]) if f.get("type") == "number" else str(b[k])) for k, f in _PROGRAM().items() if b.get(k) not in (None, "")}   # only what is set: the rest stays the program's own default
@@ -265,6 +269,6 @@ def setup(ctx):
             ctx.add_adapter(INSTANCES[name])   # each group is an adapter of its own: its name is the "model" a knowledge request names
     ctx.add_router(router)
     ctx.add_asset_kind("knowledge", {"label": "Knowledge group", "about": "A body of documents that can be asked. Each group has its own server and data folder, and its own two models: one that reads and answers, one that embeds.",
-        "fields": [{"name": "chat", "label": "Model that reads and answers", "pick": "model:chat", "required": True}, {"name": "embed", "label": "Model that embeds", "pick": "model:embed", "required": True, "hint": "Changing it later makes what is stored unfindable: the documents then have to be added again."}, {"name": "ram_gb", "label": "Memory for its server (GB)", "type": "number", "default": 2.0}, {"name": "notes", "label": "What it holds", "type": "long", "hint": "For people and for models choosing where to look."}, *({"name": k, "advanced": True, **{x: v for x, v in f.items() if x != "env"}} for k, f in _PROGRAM().items())],
-        "holds": True, "list": _asset_list, "set": group_set, "remove": group_remove})   # holds: removing one may also delete what it stored (?data=1)
+        "fields": [{"name": "chat", "label": "Model that reads and answers", "pick": "model:chat", "required": True}, {"name": "embed", "label": "Model that embeds", "pick": "model:embed", "required": True, "hint": "Changing it later makes what is stored unfindable: the documents then have to be added again."}, {"name": "vision", "label": "Model that describes pictures in documents", "pick": "model:vision", "hint": "Optional. Pictures, charts and scanned pages in what is added are described by this model and the description is stored with the text. Empty: pictures are skipped. Needs a model that sees (a llama model with its mmproj file beside it lists as vision) and a knowledge program from 2026.05 or later; an older one ignores it."}, {"name": "ram_gb", "label": "Memory for its server (GB)", "type": "number", "default": 2.0}, {"name": "notes", "label": "What it holds", "type": "long", "hint": "For people and for models choosing where to look."}, *({"name": k, "advanced": True, **{x: v for x, v in f.items() if x != "env"}} for k, f in _PROGRAM().items())],
+        "holds": True, "keep_case": True, "list": _asset_list, "set": group_set, "remove": group_remove})   # holds: removing one may also delete what it stored (?data=1)
     print(f"""[KNOWLEDGE] instances: {sorted(INSTANCES) or 'none'}""", flush=True)
