@@ -246,7 +246,7 @@ async def linktest_sink(request: Request):
 
 @router.post("/node/linktest")
 async def linktest(request: Request):
-    """The path from this node to another, both ways: {"url": the other node, "ticket": one it made, "mb"}. Answers from_mb_s (other to this) and to_mb_s (this to other)."""
+    """The path from this node to another, both ways: {"url": the other node, "ticket": one it made, "mb"}. Answers from_mb_s (other to this), to_mb_s (this to other) and rtt_ms (the median round trip of 10 small requests, its open /health, on a connection already made: the delay alone, without the transfer)."""
     b = await json_body(request)
     url, mb, q = str(b["url"]).rstrip("/"), min(int(b.get("mb", 32)), LINK_MB_MAX), f"""ticket={b["ticket"]}"""
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=300.0, write=300.0, pool=10.0), trust_env=False) as c:
@@ -259,7 +259,12 @@ async def linktest(request: Request):
         r = await c.put(f"{url}/node/linktest/sink?{q}", content=data)
         if r.status_code != 200: raise HTTPException(status_code=502, detail=f"the other node answered {r.status_code} to the send: {r.text[:300]}")
         up = len(data) / 1e6 / (time.perf_counter() - t0)
-    return {"from_mb_s": round(down, 1), "to_mb_s": round(up, 1), "mb": mb}
+        trips = []
+        for _ in range(10):
+            t0 = time.perf_counter()
+            await c.get(f"{url}/health")
+            trips.append((time.perf_counter() - t0) * 1000)
+    return {"from_mb_s": round(down, 1), "to_mb_s": round(up, 1), "rtt_ms": round(sorted(trips)[len(trips) // 2], 2), "mb": mb}
 
 @router.get("/budget")
 async def budget_view(request: Request): return budget.view()

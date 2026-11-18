@@ -1,6 +1,6 @@
 """core/hardware.py - what this machine is and how fast it is, for anything from a phone to a mini PC. Knows nothing about AI.
 facts(): probed once and kept. now(): memory, load and heat as of this moment. speed(): short measurements, run only on request and cached against the hardware. unmet(requires): why a module cannot run here, each with what would resolve it."""
-import os, glob, json, time, shutil, hashlib, platform, threading
+import ctypes, os, glob, json, time, shutil, hashlib, platform, threading
 from pathlib import Path
 from core import settings
 
@@ -51,10 +51,18 @@ def _temp_c():
     t = [int(v) / 1000 for z in glob.glob("/sys/class/thermal/thermal_zone*/temp") if (v := _read(z)).lstrip("-").isdigit()]
     return round(max(t), 1) if t else None
 
+def power_w() -> dict:
+    """What the machine's own sensors say it draws now, in watts, by sensor ({"amdgpu": 18.4}): AMD APUs report their package power through the graphics driver (power1_average or power1_input, in microwatts). Empty when no sensor reports power; an outlet meter (the whole machine, PSU included) is a separate, optional reading."""
+    out = {}
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        f = next((Path(h) / n for n in ("power1_average", "power1_input") if (Path(h) / n).exists()), None)
+        if f and (v := _read(str(f)).strip()).isdigit(): out[_read(f"{h}/name").strip() or Path(h).name] = round(int(v) / 1e6, 1)
+    return out
+
 def now() -> dict:
     m = {l.split(":")[0]: int(l.split()[1]) / 1e6 for l in _read("/proc/meminfo").splitlines() if l.startswith(("SwapTotal", "SwapFree"))}
     load = os.getloadavg() if hasattr(os, "getloadavg") else (None,)
-    return {"ram_avail_gb": round(mem_avail_gb(), 1), "swap_used_gb": round(m.get("SwapTotal", 0) - m.get("SwapFree", 0), 1), "gpu_used_gb": gpu_used_gb(), "load1": round(load[0], 2) if load[0] is not None else None, "temp_c": _temp_c()}
+    return {"ram_avail_gb": round(mem_avail_gb(), 1), "swap_used_gb": round(m.get("SwapTotal", 0) - m.get("SwapFree", 0), 1), "gpu_used_gb": gpu_used_gb(), "load1": round(load[0], 2) if load[0] is not None else None, "temp_c": _temp_c(), "power_w": power_w()}
 
 def disk(path) -> dict:
     p = Path(path)
@@ -81,10 +89,26 @@ def _threads_mb_s(threads: int) -> float:
     for t in ts: t.join()
     return sum(out)
 
-def _mem_gb_s() -> float:
-    src, n, t0 = bytearray(1 << 28), 0, time.perf_counter()
-    while time.perf_counter() - t0 < 0.5: bytes(src); n += 1
-    return n * 0.268 / (time.perf_counter() - t0)
+def _mem_gb_s(threads: int = 1, seconds: float = 1.0, mb: int = 128) -> float:
+    """Memory bandwidth as copies between buffers made and touched beforehand (so allocation is not measured), on threads at once: GB/s of traffic, read and written counted both (a copy of n bytes moves 2n, as STREAM counts it). ctypes.memmove runs without the interpreter lock, so the threads copy in parallel. Uses threads x 2 x mb of memory for about a second."""
+    size = mb << 20
+    bufs = [(bytearray(size), bytearray(size)) for _ in range(threads)]
+    views = [((ctypes.c_char * size).from_buffer(d), (ctypes.c_char * size).from_buffer(s)) for d, s in bufs]
+    for d, s in views: ctypes.memmove(d, s, size)
+    moved, go = [0] * threads, threading.Barrier(threads + 1)
+    def work(i):
+        d, s = views[i]
+        go.wait()
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < seconds:
+            ctypes.memmove(d, s, size)
+            moved[i] += 2 * size
+    ts = [threading.Thread(target=work, args=(i,)) for i in range(threads)]
+    for t in ts: t.start()
+    go.wait()
+    t0 = time.perf_counter()
+    for t in ts: t.join()
+    return sum(moved) / 1e9 / (time.perf_counter() - t0)
 
 def _disk_read_gb_s(path) -> float:
     """Reads up to 1 GB of the largest file under path after asking the kernel to forget it. Reads only; None when there is no large file to read."""
@@ -103,7 +127,7 @@ def speed(refresh: bool = False) -> dict:
     p, sig = settings.STATE / "speed.json", hashlib.sha256(json.dumps({k: facts()[k] for k in ("cpu", "threads", "ram_gb", "arch")}).encode()).hexdigest()[:12]
     old = json.loads(p.read_text()) if p.exists() else {}
     if old.get("sig") == sig and not refresh: return old
-    out = {"sig": sig, "t": round(time.time()), "cpu_mb_s_1": round(_cpu_mb_s(), 1), "cpu_mb_s_all": round(_threads_mb_s(facts()["threads"]), 1), "mem_gb_s": round(_mem_gb_s(), 1), "disk_read_gb_s": (d := _disk_read_gb_s(settings.location("models"))) and round(d, 2)}
+    out = {"sig": sig, "t": round(time.time()), "cpu_mb_s_1": round(_cpu_mb_s(), 1), "cpu_mb_s_all": round(_threads_mb_s(facts()["threads"]), 1), "mem_gb_s_1": round(_mem_gb_s(), 1), "mem_gb_s": round(_mem_gb_s(min(facts()["threads"], 8)), 1), "disk_read_gb_s": (d := _disk_read_gb_s(settings.location("models"))) and round(d, 2)}
     p.write_text(json.dumps(out, indent=1))
     return out
 
