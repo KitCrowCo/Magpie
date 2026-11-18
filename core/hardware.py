@@ -1,6 +1,6 @@
 """core/hardware.py - what this machine is and how fast it is, for anything from a phone to a mini PC. Knows nothing about AI.
 facts(): probed once and kept. now(): memory, load and heat as of this moment. speed(): short measurements, run only on request and cached against the hardware. unmet(requires): why a module cannot run here, each with what would resolve it."""
-import ctypes, os, glob, json, time, shutil, hashlib, platform, threading
+import ctypes, os, glob, json, time, shutil, hashlib, platform, threading, subprocess
 from pathlib import Path
 from core import settings
 
@@ -50,6 +50,26 @@ def gpu_used_gb() -> float: return round(sum(int(_read(f"{d}/mem_info_vram_used"
 def _temp_c():
     t = [int(v) / 1000 for z in glob.glob("/sys/class/thermal/thermal_zone*/temp") if (v := _read(z)).lstrip("-").isdigit()]
     return round(max(t), 1) if t else None
+
+VIRTUAL = ("lo", "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "tailscale", "zt")   # interface names that are not a physical lane between machines
+
+def net() -> list:
+    """This machine's network interfaces as lanes to other machines: name, kind, link speed (Mbit/s, as the driver negotiated it), duplex, state, MTU, its IPv4 addresses (with prefix length, so a portal can tell which addresses share a network), the driver, whether it carries the default route, the queue it sends through (a shaping queue such as tbf or htb limits what leaves), and error and drop counts since boot. A link that negotiated 10 or 100 Mbit, half duplex, or errors that keep growing are the usual causes of a slow path. Linux only; elsewhere empty."""
+    out, addrs = [], {}
+    try: addrs = {i["ifname"]: [f"""{a["local"]}/{a["prefixlen"]}""" for a in i.get("addr_info", []) if a.get("family") == "inet"] for i in json.loads(subprocess.run(["ip", "-j", "addr", "show"], capture_output=True, text=True, timeout=5).stdout or "[]")}
+    except (OSError, ValueError, subprocess.TimeoutExpired): pass   # no ip tool (not Linux, or a minimal system): interfaces are listed without addresses
+    try: qd = {q["dev"]: q.get("kind") for q in json.loads(subprocess.run(["tc", "-j", "qdisc", "show"], capture_output=True, text=True, timeout=5).stdout or "[]") if q.get("root")}
+    except (OSError, ValueError, subprocess.TimeoutExpired): qd = {}   # no tc tool: the queue each interface sends through is not reported
+    try: via = {r.get("dev") for r in json.loads(subprocess.run(["ip", "-j", "route", "show", "default"], capture_output=True, text=True, timeout=5).stdout or "[]")}
+    except (OSError, ValueError, subprocess.TimeoutExpired): via = set()   # which interface carries traffic to everything not on a local network
+    for d in sorted(Path("/sys/class/net").glob("*")) if Path("/sys/class/net").exists() else []:
+        if d.name.startswith(VIRTUAL): continue
+        r = lambda f: _read(d / f)
+        drv = (d / "device" / "driver").resolve().name if (d / "device" / "driver").exists() else None
+        kind = "wifi" if (d / "wireless").exists() or (d / "phy80211").exists() else "thunderbolt" if drv == "thunderbolt-net" else "usb" if "usb" in str((d / "device").resolve()) else "ethernet" if (d / "device").exists() else "other"
+        sp = r("speed")   # reading it on a link that is down fails or gives -1
+        out.append({"name": d.name, "kind": kind, "speed_mbit": int(sp) if sp.lstrip("-").isdigit() and int(sp) > 0 else None, "duplex": r("duplex") or None, "state": r("operstate"), "mtu": int(r("mtu") or 0) or None, "addrs": addrs.get(d.name, []), "driver": drv, "qdisc": qd.get(d.name), "default_route": d.name in via, **{k: int(r(f"statistics/{k}") or 0) for k in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped")}})
+    return out
 
 def power_w() -> dict:
     """What the machine's own sensors say it draws now, in watts, by sensor ({"amdgpu": 18.4}): AMD APUs report their package power through the graphics driver (power1_average or power1_input, in microwatts). Empty when no sensor reports power; an outlet meter (the whole machine, PSU included) is a separate, optional reading."""

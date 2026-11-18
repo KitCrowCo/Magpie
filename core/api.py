@@ -2,7 +2,7 @@
 GET  /health, /node, /node/capabilities, /node/log, /budget, /models?capability=   POST /node/restart
 POST /run/<capability>           any work. stream true/absent: NDJSON events (?shape=events: always, for every capability); ?background=1: answers a job id at once and the work goes on without its caller
 GET  /info/<name>                POST /act/<name>   a program's status and controls, by what they are
-POST /node/linktest {url, ticket, mb}, /node/linktest/ticket   GET /node/linktest/blob, PUT /node/linktest/sink (ticket only)   the path between two nodes
+POST /node/linktest {url, ticket, mb, from}, /node/linktest/ticket   GET /node/linktest/blob, PUT /node/linktest/sink (ticket only)   the path between two nodes
 POST /plan                       what one capability and model would take here, and the ways to make it fit   GET /knobs?model=   every adjustable value, typed
 GET  /assets/kinds, /assets/<kind>   PUT, DELETE /assets/<kind>/<name>   POST /assets/<kind>/<name>/rename   things a manager makes here, by kind (a knowledge group); what one is made of is listed with the kind
 GET  /jobs, /jobs/<id>?wait=s    DELETE /jobs/<id> (a kept answer)   POST /jobs/<id>/cancel, /control/cancel, /control/kill   GET /control/status
@@ -181,7 +181,7 @@ async def health(request: Request): return {"status": "ok"}
 
 @router.get("/node")
 async def node(request: Request):
-    return {"node": settings.NODE_ID, "magpie": 2, "uptime_s": round(time.time() - STARTED), "auth_open": auth.is_open(), "hardware": hardware.facts(), "now": hardware.now(), "speed": json.loads(p.read_text()) if (p := settings.STATE / "speed.json").exists() else None, "locations": settings.locations(), "budget": budget.view(), "modules": modules.view(), "capabilities": modules.capabilities(), "could": modules.could(), "services": services.view(), "jobs": jobs.view(), "queued": len(jobs.QUEUE), "counts": jobs.COUNTS, "policy_version": settings.manager_view()["version"], "journal": {"last_id": journal.J["id"], "epoch": journal.J["epoch"], "hook_errors": journal.HOOK_ERRORS}, "adapters": {a.name: a.status() for a in modules.ADAPTERS.values()}}
+    return {"node": settings.NODE_ID, "magpie": 2, "uptime_s": round(time.time() - STARTED), "auth_open": auth.is_open(), "hardware": hardware.facts(), "now": hardware.now(), "net": hardware.net(), "speed": json.loads(p.read_text()) if (p := settings.STATE / "speed.json").exists() else None, "locations": settings.locations(), "budget": budget.view(), "modules": modules.view(), "capabilities": modules.capabilities(), "could": modules.could(), "services": services.view(), "jobs": jobs.view(), "queued": len(jobs.QUEUE), "counts": jobs.COUNTS, "policy_version": settings.manager_view()["version"], "journal": {"last_id": journal.J["id"], "epoch": journal.J["epoch"], "hook_errors": journal.HOOK_ERRORS}, "adapters": {a.name: a.status() for a in modules.ADAPTERS.values()}}
 
 @router.get("/node/capabilities")
 async def node_caps(request: Request): return {"capabilities": modules.capabilities(), "could": modules.could()}
@@ -246,10 +246,10 @@ async def linktest_sink(request: Request):
 
 @router.post("/node/linktest")
 async def linktest(request: Request):
-    """The path from this node to another, both ways: {"url": the other node, "ticket": one it made, "mb"}. Answers from_mb_s (other to this), to_mb_s (this to other) and rtt_ms (the median round trip of 10 small requests, its open /health, on a connection already made: the delay alone, without the transfer)."""
+    """The path from this node to another, both ways: {"url": the other node, "ticket": one it made, "mb", "from": optional address of this node to send from (which lane, when it has more than one network)}. Answers from_mb_s (other to this), to_mb_s (this to other) and rtt_ms (the median round trip of 10 small requests, its open /health, on a connection already made: the delay alone, without the transfer)."""
     b = await json_body(request)
     url, mb, q = str(b["url"]).rstrip("/"), min(int(b.get("mb", 32)), LINK_MB_MAX), f"""ticket={b["ticket"]}"""
-    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=300.0, write=300.0, pool=10.0), trust_env=False) as c:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=300.0, write=300.0, pool=10.0), trust_env=False, transport=httpx.AsyncHTTPTransport(local_address=b["from"]) if b.get("from") else None) as c:
         t0, n = time.perf_counter(), 0
         async with c.stream("GET", f"{url}/node/linktest/blob?{q}&mb={mb}") as r:
             if r.status_code != 200: raise HTTPException(status_code=502, detail=f"""the other node answered {r.status_code}: {(await r.aread()).decode(errors="replace")[:300]}""")
@@ -264,7 +264,7 @@ async def linktest(request: Request):
             t0 = time.perf_counter()
             await c.get(f"{url}/health")
             trips.append((time.perf_counter() - t0) * 1000)
-    return {"from_mb_s": round(down, 1), "to_mb_s": round(up, 1), "rtt_ms": round(sorted(trips)[len(trips) // 2], 2), "mb": mb}
+    return {"from_mb_s": round(down, 1), "to_mb_s": round(up, 1), "rtt_ms": round(sorted(trips)[len(trips) // 2], 2), "mb": mb, "from": b.get("from")}
 
 @router.get("/budget")
 async def budget_view(request: Request): return budget.view()

@@ -102,16 +102,17 @@ def when(step: dict, opts: dict) -> bool:
     v = str(opts.get(w["opt"], ""))
     return w["has"] in v.split(",") if "has" in w else v != str(w["isnt"]) if "isnt" in w else v == str(w.get("is"))
 
+FAILURE = re.compile(r"(\berror:|\bError \d+\b|\bfatal( error)?:|undefined reference|No such file or directory|cannot find|CMake Error|ninja: build stopped|Killed signal|out of memory)", re.I)   # what a failing build step says about its cause
+
 async def _run(argv: list, cwd=None, env: dict = None):
     proc = await asyncio.create_subprocess_exec(*map(str, argv), cwd=cwd, env={**os.environ, "HF_HUB_DISABLE_TELEMETRY": "1", **(env or {})}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-    tail, first = collections.deque(maxlen=4), None    # first: the first line that says error, and the two after it
+    tail, said = collections.deque(maxlen=6), []    # said: the lines a compiler, linker or build tool marks as the failure (each in full, up to 30), so the cause is not lost behind a warning that merely contains the word "error"
     async for line in proc.stdout:
-        s = line.decode(errors="replace").rstrip()[:300]
+        s = line.decode(errors="replace").rstrip()
         if s.strip(): tail.append(s.strip())
-        if first is None and re.search(r"\berror\b", s, re.I): first = []
-        if first is not None and len(first) < 3 and s.strip(): first.append(s.strip())
+        if len(said) < 30 and FAILURE.search(s): said.append(s.strip())
         yield {"line": s}
-    if await proc.wait(): raise RuntimeError(f"""exit {proc.returncode}: {" ".join(map(str, argv))[:200]} | {" | ".join([*(first or []), *[x for x in tail if x not in (first or [])]])}""")
+    if await proc.wait(): raise RuntimeError(f"""exit {proc.returncode}: {" ".join(map(str, argv))} | {" | ".join([*said, *[x for x in tail if x not in said]])}""")
 
 async def _system(d: dict):
     """Brings in what the driver needs from the system, if anything is missing and the owner allows it."""
