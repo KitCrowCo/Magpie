@@ -88,7 +88,11 @@ async def _remove(request, name: str):
     journal.event("download.removed", name=name, path=str(dest), by=request.state.key.get("name", ""))
     return {"removed": name}
 
+def _fields() -> list:
+    """The form of a download, asked for each time it is drawn: the place is picked from this node's places as they are now, each shown with its folder, so the choice says where the file lands (typing a name still works)."""
+    return [{"name": "url", "label": "Address of the file", "required": True, "hint": "The file itself, e.g. https://huggingface.co/<owner>/<repository>/resolve/main/<file>.gguf"}, {"name": "location", "label": "Which place", "default": "text_models", "choices": [[n, f"""{n} - {v["path"]}"""] for n, v in settings.locations().items()], "hint": "One of this machine's places (Where it keeps things): text_models for language models (GGUF), image_models, audio_models, or models (the folder holding them all). text_models is the models folder itself on a machine that does not split models by kind."}, {"name": "folder", "label": "Folder inside it", "default": "gguf_local", "hint": "Where the program that will use it looks: gguf_local for GGUF models."}, {"name": "token", "label": "Access token", "type": "password", "hint": "Only for a repository that asks for one. Used for this download and not kept."}]
+
 def setup(ctx):
     ctx.add_asset_kind("download", {"label": "Downloaded file", "about": "A file this machine fetches from an address into one of its places: a model file from a repository, for example. Its name is the file's name there. It continues a download that stopped, replaces nothing, and contacts only the address given.",
-        "fields": [{"name": "url", "label": "Address of the file", "required": True, "hint": "The file itself, e.g. https://huggingface.co/<owner>/<repository>/resolve/main/<file>.gguf"}, {"name": "location", "label": "Which place", "default": "models", "hint": "One of this machine's places (Where it keeps things): models, audio_models, image_models ..."}, {"name": "folder", "label": "Folder inside it", "default": "gguf_local", "hint": "Where the program that will use it looks: gguf_local for GGUF models."}, {"name": "token", "label": "Access token", "type": "password", "hint": "Only for a repository that asks for one. Used for this download and not kept."}],
+        "fields": _fields(), "fields_now": _fields,
         "plain_names": True, "list": _list, "set": _set, "remove": _remove})   # plain_names: the name is the file's own name, taken as written (a manager's form must not reshape it)
