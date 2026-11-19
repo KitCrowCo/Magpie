@@ -95,9 +95,9 @@
     "EMBEDDING_BINDING_HOST": "http://127.0.0.1:{node_port}",
     "LLM_MODEL": "",
     "EMBEDDING_MODEL": "",
-    "MAX_ASYNC_LLM": "1",
+    "MAX_ASYNC_LLM": "4",
     "MAX_GRAPH_NODES": "10000",
-    "MAX_PARALLEL_INSERT": "1",
+    "MAX_PARALLEL_INSERT": "2",
     "OLLAMA_LLM_NUM_CTX": "16384",
     "OLLAMA_LLM_NUM_PREDICT": "6000",
     "LLM_TIMEOUT": "6000",
@@ -315,7 +315,7 @@
     "env": "MAX_ASYNC_LLM",
     "label": "Model requests at the same time",
     "type": "integer",
-    "hint": "This node sets 1. More is faster where the model's machine can take several at once."
+    "hint": "Default 4: as many as a small model's server serves at once (llama.parallel on its node); more wait in the node's queue. Lower it for a large model on a slow machine, where waiting requests may reach the program's timeout."
    },
    "num_ctx": {
     "env": "OLLAMA_LLM_NUM_CTX",
@@ -333,6 +333,12 @@
     "label": "Most graph nodes it gives at once",
     "type": "integer",
     "hint": "This node sets 10000 (the program's own default is 1000): its ceiling on a graph view, whatever number the view asks for. Larger graphs take longer to draw and more memory in the browser."
+   },
+   "max_parallel_insert": {
+    "env": "MAX_PARALLEL_INSERT",
+    "label": "Documents read at the same time",
+    "type": "integer",
+    "hint": "Default 2. Each document's pieces share the model requests above; the program suggests about a third of them."
    }
   }
  },

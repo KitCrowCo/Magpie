@@ -11,7 +11,7 @@
   "llm"
  ],
  "defaults": {
-  "_doc": "embed_archs: GGUF architectures that only embed. roles: the small servers beside the main one - their llama-server arguments, whether they stay up once started (keep: the main model plans around them), and the default model when a request names none.",
+  "_doc": "embed_archs: GGUF architectures that only embed. roles: the small servers beside the main one - their llama-server arguments, whether they stay up once started (keep: the main model plans around them), and the default model when a request names none. parallel: requests one server of a model serves at once (llama-server -np) for a model file of at most parallel_max_gb (GB); each gets its share of the context, never below parallel_min_ctx tokens. Different models get their own servers and can be up side by side as memory allows.",
   "embed_archs": [
    "bert",
    "nomic-bert",
@@ -52,7 +52,10 @@
      "--jinja"
     ]
    }
-  }
+  },
+  "parallel": 4,
+  "parallel_max_gb": 10,
+  "parallel_min_ctx": 4096
  },
  "auto": true,
  "for": [
@@ -114,9 +117,9 @@
     "glslc"
    ],
    "files": [
-      "/usr/include/vulkan/vulkan.h",
-      "/usr/include/spirv/unified1/spirv.hpp"
-    ],
+    "/usr/include/vulkan/vulkan.h",
+    "/usr/include/spirv/unified1/spirv.hpp"
+   ],
    "system": {
     "apt-get": [
      "cmake",

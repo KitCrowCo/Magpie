@@ -101,7 +101,7 @@ def tags_entry(m: dict) -> dict:
     up = m["name"].upper()
     ql, ps = re.search(r"(I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32)", up), re.search(r"(\d+(?:\.\d+)?)B", up)
     a = A["adapter"]
-    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and a.main.model and a.main.model["name"] == m["name"] and a.main.ready()), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
+    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
 
 # --- Crash classification ---
 
@@ -130,10 +130,19 @@ async def smoke_test(c: httpx.AsyncClient) -> dict:
 
 # --- The main server ---
 
+def parallel(model: dict) -> int:
+    """How many requests one server of this model serves at once (llama-server's -np): llama.parallel for a model file of at most llama.parallel_max_gb, else 1. Each request gets its own share of the context, so the plan is made for that many."""
+    return max(1, int(settings.get("llama.parallel", 1))) if model["size"] / 1e9 <= float(settings.get("llama.parallel_max_gb", 10)) else 1
+
+def _scaled(body: dict, n: int) -> dict:
+    """A request's options with the context it asks for multiplied by the parallel requests, so the plan (and the memory it holds) covers all of them."""
+    o = body.get("options") if isinstance(body.get("options"), dict) else {}
+    return {**body, "options": {**o, "num_ctx": int(o["num_ctx"]) * n}} if n > 1 and o.get("num_ctx") else body
+
 class MainServer(Service):
-    """llama-server with the planner, the KV ring and crash learning around it. The scheduler decides when; this knows how."""
-    def __init__(self):
-        super().__init__("llama:main", {"health": "/health", "slots": 1, "stop_timeout_s": 15}, events="llama", owner="llama")
+    """llama-server for one model with the planner, the KV ring and crash learning around it; one per model, so several models can be up at once as memory allows (the scheduler decides when; this knows how). With llama.parallel it serves several requests at once, each with its share of the context; the KV ring (one saved conversation state) is used only when it serves one at a time."""
+    def __init__(self, name: str = "llama:main"):
+        super().__init__(name, {"health": "/health", "slots": 1, "stop_timeout_s": 15}, events="llama", owner="llama")
         self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave = None, {}, [], "default", -1, set(), None
         self.spec["idle_stop_s"] = 0
 
@@ -163,18 +172,21 @@ class MainServer(Service):
         return kind
 
     def budget_plan(self, model: dict, meta: dict, body: dict) -> tuple:
-        """(setup, plan) for this request, planned around what the other services on this node hold."""
+        """(setup, plan) for this request, planned around what the other services on this node hold, for as many requests at once as this model is served with (parallel)."""
         ram, gpu = budget.held_by_others(self.name)
         optim.reserve_external(gpu, ram, "other services on this node")
+        body = _scaled(body, parallel(model))
         s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}, model["name"])
         return s, optim.plan(model["size"], meta, s, model["name"])
 
     def satisfied(self, model: dict, body: dict) -> bool:
         """A running server is reused whenever its configuration sits inside this request's bounds; only a real conflict reloads."""
         if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(extract_loras(body))): return False
+        body = _scaled(body, self.slots)
         return optim.satisfies(self.plan, optim.setup(model_meta_sync(model), {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}, model["name"]))
 
     async def before_stop(self):
+        if self.slots > 1: return   # several conversations at once: no single state to keep
         try: print(f"[KV] {await ring_save(self, self.session)}", flush=True)
         except Exception as e: print(f"[KV] save before stopping failed: {e}", flush=True)
 
@@ -184,17 +196,19 @@ class MainServer(Service):
             s, plan = self.budget_plan(model, meta, body)
             plan["sigc"], plan["want_ctx"] = s["sigc"], s["given"]["ctx"][0]
             p = plan["params"]
+            n = min(parallel(model), max(1, int(p.get("ctx") or 0) // int(settings.get("llama.parallel_min_ctx", 4096)))) if p.get("ctx") else parallel(model)   # never so many that a request's share of the context falls below parallel_min_ctx
+            if n > 1: plan["features"] = {**plan.get("features", {}), "ring_restore": False}
             print("[OPT] plan:", json.dumps({k: plan[k] for k in ("mode", "goals", "experiments", "rules", "params", "bounds", "est", "fits", "notes") if k in plan}), flush=True)
             lora_files = [os.path.join(lora_dir(), l) for l in loras]
             if missing := [l for l in lora_files if not os.path.exists(l)]: raise HTTPException(status_code=404, detail=f"LoRA file(s) not found: {missing}")
             o = body.get("options") if isinstance(body.get("options"), dict) else {}
             if o.get("draft_model") and not os.path.isabs(o["draft_model"]) and os.path.exists(os.path.join(local_dir(), o["draft_model"])): o["draft_model"] = os.path.join(local_dir(), o["draft_model"])
             self.port = int(self.spec.get("port") or os.getenv("INTERNAL_LLAMA_PORT") or services.free_port())
-            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", "1", "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
+            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _mmproj(model["path"])) and os.getenv("LLAMA_MMPROJ", "auto") != "off": cmd += ["--mmproj", mm[0]]
-            self.model, self.loras, self.plan, self.session, self.status, self.closing = model, list(loras), plan, session, "starting", False
-            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default"}
+            self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots = model, list(loras), plan, session, "starting", False, n
+            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "parallel": n}
             print("[LLAMA] cmd:", cmd, "env overrides:", plan["env"], flush=True)
             used_before, self.oom_before = optim.gpu_used_bytes(), _oom_kills()
             self.spawn(cmd, plan["env"])
@@ -292,7 +306,8 @@ class LlamaAdapter(Adapter):
 
     def __init__(self):
         super().__init__("llama")
-        self.main, self.roles = MainServer(), {}
+        self.mains, self.roles = {}, {}   # mains: model path -> its server
+        self.main = MainServer()   # the one used last (the cache routes act on it)
 
     def models(self) -> list: return [{**tags_entry(m), "capabilities": _caps(m), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]
 
@@ -311,10 +326,14 @@ class LlamaAdapter(Adapter):
         m = require_model(self._model_for(job))
         role = self._role(job)
         if role == "main":
-            s, plan = self.main.budget_plan(m, model_meta_sync(m), job.body)
+            sv = self._main_for(m)
+            s, plan = sv.budget_plan(m, model_meta_sync(m), job.body)
             est = plan.get("est") or {}
-            ram = min(float(est.get("ram_gb") or m["size"] / 1e9), budget.can_free(services.REG, self.main.name))
-            return {"service": self.main, "est_gb": float(est.get("ram_gb") or m["size"] / 1e9), "ram_gb": ram, "gpu_gb": float(est.get("gpu_gb") or 0), "label": m["name"], "load": lambda j: self.main.load(m, j.body, extract_session(j.body))}
+            ram = min(float(est.get("ram_gb") or m["size"] / 1e9), budget.can_free(services.REG, sv.name))
+            async def load(j):
+                self.main = sv
+                await sv.load(m, j.body, extract_session(j.body))
+            return {"service": sv, "est_gb": float(est.get("ram_gb") or m["size"] / 1e9), "ram_gb": ram, "gpu_gb": float(est.get("gpu_gb") or 0), "label": m["name"], "load": load}
         sv = self._role_server(role)
         async def load(j):
             sv.meta = {"model": m["name"]}
@@ -323,15 +342,21 @@ class LlamaAdapter(Adapter):
             sv.measure()
         return {"service": sv, "est_gb": m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), "ram_gb": min(m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), budget.can_free(services.REG, sv.name)), "keep": bool(settings.get(f"llama.roles.{role}.keep", True)), "label": m["name"], "load": load}
 
+    def _main_for(self, m: dict) -> MainServer:
+        """The server of this model: the first model has the name llama:main (as before), each other its own (llama:<model>), so different models can be up side by side; the scheduler stops one to make room when memory is short."""
+        if m["path"] not in self.mains: self.mains[m["path"]] = self.main if not self.main.model and not self.mains else MainServer(f"""llama:{re.sub(r"[^A-Za-z0-9._-]", "_", m["name"])[:60]}""")
+        return self.mains[m["path"]]
+
     def _model_for(self, job) -> str: return job.model or settings.get(f"defaults.{job.capability}_model") or settings.get(f"llama.roles.{job.capability}.model") or ""
 
     def fits(self, service, job) -> bool:
         m = find_model(self._model_for(job))
         if not m: return True   # the job fails with its own message when it runs
-        return self.main.satisfied(m, job.body) if service is self.main else service.sig == m["name"]
+        return service.satisfied(m, job.body) if isinstance(service, MainServer) else service.sig == m["name"]
 
     def on_job_end(self, job):
-        if job.service is self.main and self.main.active == 0: self.main.autosave = jobs.spawn(_autosave_after_idle(self.main, self.main.session))
+        sv = job.service
+        if isinstance(sv, MainServer) and sv.active == 0 and sv.slots == 1: sv.autosave = jobs.spawn(_autosave_after_idle(sv, sv.session))
 
     # --- Running ---
 
