@@ -73,6 +73,7 @@
     {"id": "exp_no_op_offload", "experiment": "no_op_offload", "when_all": [], "args": ["--no-op-offload"]},
     {"id": "exp_host_cache_cap", "experiment": "host_cache_cap", "when_all": [], "args": ["--cache-ram", "0", "--ctx-checkpoints", "8"], "fit": {"host_cache_gb": 0.9}},
     {"id": "exp_spec_draft", "experiment": "spec_draft", "when_all": [], "args": ["--spec-type", "draft-simple"]},
+    {"id": "amd_apu_vulkan", "when_all": ["vulkan", "amd", "apu"], "doc": "Any Radeon APU on Mesa/RADV Vulkan (680M, 760M, 780M, 890M ...). RADV needs no gfx-specific kernels, so this matches on vendor + APU alone; the gfx tags come from /sys/class/kfd, which is often absent without ROCm, and without this rule such nodes plan ngl 0 (CPU-only). Budget: device-local carve (gpu_frac) plus the GTT heap (gtt_frac), GTT capped at half of RAM like apu_carve_small until measure() data says otherwise. Raise GTT with the kernel parameters amdgpu.gttsize and ttm.pages_limit.", "fit": {"gpu_frac": 0.92, "gtt_frac": 0.8, "gtt_ram_cap": 0.5}},
     {"id": "gfx1103_vulkan", "when_all": ["vulkan", "gfx1103"], "doc": "Radeon 760M/780M via Mesa/RADV Vulkan. GPU budget from the device-local carve (gpu_frac) plus the GTT/host-visible heap (gtt_frac) - the same split the hip rules (amd_hip + apu_carve_small) give, which the vulkan tag would otherwise lose, leaving ngl 0 (CPU-only). RADV allocations show in the sysfs VRAM+GTT counters, so no unified-measure flag.", "fit": {"gpu_frac": 0.92, "gtt_frac": 0.8, "max_ubatch": 256}}
   ]
 }
