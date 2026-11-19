@@ -58,7 +58,7 @@ async def _list(request) -> list:
     def status(n, rec):
         if n in LIVE: return f"""downloading: {LIVE[n]["got"] / 1e6:.0f} of {LIVE[n]["size"] / 1e6:.0f} MB""" if LIVE[n].get("size") else "starting"
         return rec["error"] if rec.get("error") else "here" if _at(rec, n).exists() else "the file is gone from its place"
-    return [{"name": n, "url": rec["url"], "location": rec["location"], "folder": rec.get("folder", ""), "status": status(n, rec), "bytes": rec.get("bytes", 0), "path": str(_at(rec, n))} for n, rec in _known().items()]
+    return [{"name": n, "url": rec["url"], "location": rec["location"], "folder": rec.get("folder", ""), "status": status(n, rec), "bytes": rec.get("bytes", 0), "path": str(_at(rec, n)), "live": n in LIVE, "got": LIVE.get(n, {}).get("got", 0), "size": LIVE.get(n, {}).get("size", 0)} for n, rec in _known().items()]   # live, got, size: a download under way, for a progress bar
 
 async def _set(request, name: str):
     """Starts a download, or takes one up again that stopped. {"url", "location", "folder", "token"}."""
