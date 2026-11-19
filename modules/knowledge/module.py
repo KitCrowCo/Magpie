@@ -3,7 +3,7 @@ What a group can do is offered as contract capabilities (knowledge_query, knowle
 A health check or a status read while it is stopped answers "stopped" and starts nothing; real work starts it. Groups (instances) are managed from afar: GET /knowledge lists them, PUT /knowledge/<group> adds or changes one (its chat and embedding models, its memory), DELETE /knowledge/<group> removes one - all without a restart. A portal reaches a group through this node's own connection; its knowledge profile names the paths. Its own LLM and embedding calls come back through this node, so they share the queue, the budget and the kill switch with everything else. Each instance's data is under the knowledge location."""
 import re, json, time, base64, shutil, asyncio, hashlib
 import httpx
-from core import settings, services, journal, jobs, drivers, auth, modules, api
+from core import settings, services, journal, jobs, drivers, auth, modules, api, pools
 from core.adapters import Adapter, render, dig
 from core.http import Router, HTTPException, StreamingResponse, json_body
 
@@ -40,6 +40,7 @@ class Instance(Adapter):
             chat, embed = _choice(self.spec, "chat"), _choice(self.spec, "embed")
             if miss := [k for k, c in (("chat", chat), ("embedding", embed)) if not c.get("model")]: raise RuntimeError(f"""{self.name} has no {" and no ".join(miss)} model: choose them in the group's settings""")
             rt["env"].update(LLM_MODEL=f"kimi~{self.inst}~chat", EMBEDDING_MODEL=f"kimi~{self.inst}~embed", EMBEDDING_DIM=str(embed.get("dim") or await _measure_dim(_routed(embed))), **{_PROGRAM()[k]["env"]: str(v) for k, v in (self.spec.get("program") or {}).items() if k in _PROGRAM()})
+            if (pool := _pool_of(chat)): rt["env"].update({e: str(v) for k, e, v in (("max_async", "MAX_ASYNC_LLM", pools.advertised(pool)), ("max_parallel_insert", "MAX_PARALLEL_INSERT", max(2, pools.advertised(pool) // 3))) if k not in (self.spec.get("program") or {})})   # chat from a pool: the program is told the pool's whole capacity so work always waits here, and the node drains it by its classes (core/pools.py); a group's own program setting still wins
             if (vision := _choice(self.spec, "vision")).get("model"): rt["env"].update(VLM_PROCESS_ENABLE="true", VLM_LLM_MODEL=f"kimi~{self.inst}~vision", VLM_LLM_BINDING=rt["env"].get("LLM_BINDING", "ollama"), VLM_LLM_BINDING_HOST=rt["env"].get("LLM_BINDING_HOST", ""))   # pictures in documents described by this model, through the same door as the chat model (LightRAG from 2026.05; an older program ignores these)
             self.service.spec.update(rt)
             if not await self.service.start(rt["cmd"], rt["env"]): raise RuntimeError(f"""{self.name} is not running ({self.service.status}): {" | ".join(self.service.tail(3))}""")
@@ -201,7 +202,7 @@ async def proxy(request, instance: str, path: str = ""):
 GROUP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")   # no dots: a group name is one step of a settings path
 
 def _choice(spec: dict, kind: str) -> dict:
-    """A group's model choice for kind ("chat", "embed", or "vision" - optional, describes pictures in documents): {"source": "" (this node) or one of remote.sources, "model": the name that machine uses, "dim": embedding size when known}."""
+    """A group's model choice for kind ("chat", "embed", or "vision" - optional, describes pictures in documents): {"source": "" (this node) or one of remote.sources, "model": the name that machine uses, "dim": embedding size when known}, where a model of this node's "pool~<name>" is several machines by class (core/pools.py). An embedding pool must hold the same model file on every machine: vectors from different files do not mix."""
     return {"source": "", "model": "", **(spec.get(kind) or {})}
 
 _LACKS: dict = {}   # what _lacks found, and the install it was found in
@@ -223,6 +224,7 @@ def _standing(rest: str) -> str:
     if not (c := _choice(INSTANCES[group].spec, kind)).get("model"): raise HTTPException(status_code=404, detail=f"knowledge group {group} has no {kind} model set")
     return _routed(c)
 
+def _pool_of(c: dict) -> str: return c["model"][len("pool~"):] if not c.get("source") and str(c.get("model", "")).startswith("pool~") else ""   # a choice of this node's pool~<name> (core/pools.py), picked like any model
 def _routed(c: dict) -> str: return f"""{c["source"]}/{c["model"]}""" if c.get("source") else c.get("model", "")   # the name this node routes: a source's models are offered here as <source>/<model> (modules/remote)
 
 async def _measure_dim(model: str) -> int:

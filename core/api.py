@@ -12,7 +12,7 @@ GET  /policy                     PUT /policy, PATCH /settings, POST /policy/roll
 GET  /keys                       POST /keys, DELETE /keys/<id>"""
 import os, time, json, asyncio, signal, secrets
 import httpx
-from core import settings, auth, hardware, budget, services, jobs, journal, modules, drivers, contract, plan
+from core import settings, auth, hardware, budget, services, jobs, journal, modules, drivers, contract, plan, pools
 from core.http import Router, Request, HTTPException, StreamingResponse, json_body, ndjson
 
 router = Router()
@@ -25,12 +25,17 @@ def _opt(body: dict, key: str, default=None):
     o = body.get("options") if isinstance(body.get("options"), dict) else {}
     return o.get(key, body.get(key, default))
 
-ALIASES: dict = {}   # "<prefix>": fn(rest) -> the model name it stands for now. A module registers one so a program it runs can name a model that is chosen elsewhere and may change while it runs (knowledge: "kimi~<group>~chat").
+ALIASES: dict = {"pool": pools.pick}   # pool~<name>: the candidate of a pool to send one request to now (core/pools.py); "<prefix>": fn(rest) -> the model name it stands for now. A module registers one so a program it runs can name a model that is chosen elsewhere and may change while it runs (knowledge: "kimi~<group>~chat").
 
 def unalias(body: dict) -> dict:
-    """The request with a standing name ("<prefix>~<rest>") replaced by the model it names now; any other name unchanged."""
-    p, _, rest = str(body.get("model") or "").partition("~")
-    return {**body, "model": ALIASES[p](rest)} if rest and p in ALIASES else body
+    """The request with a standing name ("<prefix>~<rest>") replaced by what it names now; any other name unchanged. A name may stand for another standing name (a knowledge group's chat model can be a pool), followed up to 4 steps. An alias answers a model name, or {"model", "priority", ...}: fields set on the request (a pool's class as its priority)."""
+    for _ in range(4):
+        p, _, rest = str(body.get("model") or "").partition("~")
+        if not (rest and p in ALIASES): return body
+        try: v = ALIASES[p](rest)
+        except KeyError as e: raise HTTPException(status_code=404, detail=str(e).strip("'\""))
+        body = {**body, **(v if isinstance(v, dict) else {"model": v})}
+    raise HTTPException(status_code=400, detail=f"""model names stand for each other in a loop: {body.get("model")}""")
 
 def make_job(request: Request, capability: str, body: dict, adapter: str = ""):
     """The job for one request; 404 with what would help when nothing here can do it. Nothing is started by this."""
@@ -155,7 +160,7 @@ async def job_cancel(request: Request, job_id: str): return {"cancelled": jobs.c
 # --- Control channel: answers at once, whatever is running ---
 
 def control_status_doc() -> dict:
-    return {"node": settings.NODE_ID, "uptime_s": round(time.time() - STARTED), "requests": jobs.view(), "queued": [j.id for j in jobs.QUEUE], "recent": [{k: v for k, v in d.items() if k not in ("result", "timings")} for d in list(jobs.DONE)[-20:]], "counts": jobs.COUNTS, "services": services.view(), "engines": [{"name": s.name, "alive": s.running()} for s in services.REG.values()], "memory": {**hardware.now(), "ram_total_gb": hardware.facts()["ram_gb"]}, "budget": budget.view()}
+    return {"node": settings.NODE_ID, "uptime_s": round(time.time() - STARTED), "pools": pools.view(), "requests": jobs.view(), "queued": [j.id for j in jobs.QUEUE], "recent": [{k: v for k, v in d.items() if k not in ("result", "timings")} for d in list(jobs.DONE)[-20:]], "counts": jobs.COUNTS, "services": services.view(), "engines": [{"name": s.name, "alive": s.running()} for s in services.REG.values()], "memory": {**hardware.now(), "ram_total_gb": hardware.facts()["ram_gb"]}, "budget": budget.view()}
 
 @router.get("/control/status")
 async def control_status(request: Request): return control_status_doc()
@@ -317,7 +322,7 @@ async def models_list(request):
     extra = {}
     for a in modules.ADAPTERS.values():
         if hasattr(a, "listed"): extra.update(a.listed())
-    return {**extra, "models": modules.models(request.query_params.get("capability", ""), refresh=bool(request.query_params.get("refresh"))) + ([] if request.query_params.get("active") else modules.standby(request.query_params.get("capability", "")))}   # ?active=1: only what is on offer now
+    return {**extra, "models": modules.models(request.query_params.get("capability", ""), refresh=bool(request.query_params.get("refresh"))) + pools.listed(modules.models(), request.query_params.get("capability", "")) + ([] if request.query_params.get("active") else modules.standby(request.query_params.get("capability", "")))}   # ?active=1: only what is on offer now
 
 # --- A program's status and its own controls, by what they are rather than which program ---
 

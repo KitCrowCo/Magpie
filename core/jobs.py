@@ -2,7 +2,7 @@
 A job runs in a task of its own and writes events to a queue the HTTP answer reads from. So a client going away, a cancel and a kill all work the same way, and none of them relies on the engine.
 The scheduler holds requests here instead of in each engine's own queue. It prefers work for what is already loaded, so two models alternating on one node do not reload for every request; after scheduler.max_hold_s the oldest waiting job wins and what stands in its way finishes its running work and is stopped (nothing running is ever cut off, unless scheduler.drain_max_s says so). A job with priority above 0 does not wait for max_hold_s.
 Events: {"type": "text"|"thinking", "text"} {"type": "tool_calls", "calls"} {"type": "progress", ...} {"type": "result", "data"} {"type": "usage", ...} {"type": "done", "reason"} {"type": "error", "message", "status"}."""
-import re, time, uuid, asyncio, collections
+import re, math, time, uuid, asyncio, collections
 from core import settings, budget, services, journal, contract
 
 JOBS: dict = {}                            # id -> a job not yet finished
@@ -169,16 +169,24 @@ async def _load(job: Job, evict: list):
         _LOADING.pop(s.name, None)
         kick()
 
+def _admits(job: Job, s) -> bool:
+    """Work classes (core/pools.py): a background job (priority below 0) runs only while nothing of another class waits for the same service, and only up to scheduler.background_share of its slots (rounded up while above 0; 0 pauses background work - what runs finishes). Other jobs are always admitted."""
+    if job.priority >= 0: return True
+    share = float(settings.get("scheduler.background_share", 1.0))
+    if share <= 0 or any(w.priority >= 0 and w.need["service"] is s for w in QUEUE): return False
+    return sum(1 for j in JOBS.values() if j.holds_slot and j.priority < 0 and j.service is s) < max(1, math.ceil(s.slots * min(1.0, share)))
+
 def _tick():
     """Two passes. First, everything that can run on what is already up runs: that is what keeps two alternating models from reloading per request. Then the jobs left, oldest first, may load - only into memory no running work holds, unless they have waited past max_hold_s (or carry a priority), which closes what stands in the way."""
     hold, now = float(settings.get("scheduler.max_hold_s", 900)), time.time()
     for job in list(QUEUE):
         s = job.need["service"]
-        if s.name not in _LOADING and s.ready() and not s.closing and s.active < s.slots and job.adapter.fits(s, job): _grant(job)
+        if s.name not in _LOADING and s.ready() and not s.closing and s.active < s.slots and job.adapter.fits(s, job) and _admits(job, s): _grant(job)
     for job in list(QUEUE):
         s = job.need["service"]
         if s.name in _LOADING or (s.ready() and not s.closing and job.adapter.fits(s, job)): continue   # being loaded, or the right service with every slot working
-        urgent = job.priority > 0 or now - job.t0 > hold
+        if job.priority < 0 and float(settings.get("scheduler.background_share", 1.0)) <= 0: continue   # background work paused: it loads nothing either
+        urgent = job.priority > 0 or (job.priority == 0 and now - job.t0 > hold)   # background work never makes other work stop, however long it waits
         if s.running() and s.active:                                                                    # the same service in another configuration, still working
             if urgent: s.closing = True
             continue
