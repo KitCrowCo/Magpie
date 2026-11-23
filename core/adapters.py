@@ -158,9 +158,9 @@ class WorkerAdapter(Adapter):
             if not m.get("root") or not (root := settings.location(m["root"])).exists(): continue
             caps = m.get("capabilities") or list(self.capabilities)
             named = lambda p, plain: m.get("prefix", "") + (found[1] if m.get("name") and (found := re.search(m["name"], str(p.relative_to(root)))) else plain)
-            out += [{"name": named(p, str(p.relative_to(root))), "capabilities": caps, "size": p.stat().st_size, "format": p.suffix.lstrip("."), "mtime": p.stat().st_mtime} for g in m.get("glob", []) for p in sorted(root.glob(g)) if p.is_file()]
+            out += [{"name": named(p, str(p.relative_to(root))), "capabilities": caps, "size": p.stat().st_size, "format": p.suffix.lstrip("."), "mtime": p.stat().st_mtime, "paths": [settings.where(p)]} for g in m.get("glob", []) for p in sorted(root.glob(g)) if p.is_file()]   # paths: where its files are (core/api.py /api/model/where); removing or renaming it acts on them
             folders = [d for d in sorted(root.glob("*/")) if m.get("dirs_with") and (d / m["dirs_with"]).exists()] + [d for g in m.get("dirs", []) for d in sorted(root.glob(g)) if d.is_dir()]
-            out += [{"name": named(d, d.name), "capabilities": caps, "size": sum(f.stat().st_size for f in d.rglob("*") if f.is_file()), "format": "folder", "mtime": d.stat().st_mtime} for d in folders]
+            out += [{"name": named(d, d.name), "capabilities": caps, "size": sum(f.stat().st_size for f in d.rglob("*") if f.is_file()), "format": "folder", "mtime": d.stat().st_mtime, "paths": [settings.where(d)]} for d in folders]
         return out
 
 def post_later(service, path: str):

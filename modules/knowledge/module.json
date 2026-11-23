@@ -287,6 +287,25 @@
    }
   },
   "program_settings": {
+   "thinking": {
+    "label": "Thinking of the chat model",
+    "choices": [
+     [
+      "off",
+      "off: reads and extracts without thinking first"
+     ],
+     [
+      "on",
+      "on"
+     ],
+     [
+      "model",
+      "as the model does by default"
+     ]
+    ],
+    "default": "off",
+    "hint": "Kept by this node, not given to the program: every chat request of the group carries it. Off suits ingestion (thinking models like Qwen3.5 spend most of their time and context thinking, and some put the thinking where the program expects its answer). On, or the model's own, for a program that answers questions and gains from it."
+   },
    "chunk_size": {
     "env": "CHUNK_SIZE",
     "label": "Chunk size (tokens)",

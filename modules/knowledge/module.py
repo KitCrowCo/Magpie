@@ -1,6 +1,6 @@
 """modules/knowledge/module.py - knowledge servers behind this node. Each instance of a server (LightRAG today) is reached at /knowledge/<instance>/<path>, for an allowed list of paths only: nothing else of the server is exposed, and it listens on loopback or a private container network.
 What a group can do is offered as contract capabilities (knowledge_query, knowledge_add, knowledge_status, knowledge_documents, knowledge_remove; the group is the "model" a caller names), asked through /run like all other work; how each is asked of the program is this module's capability table (module.json), not code.
-A health check or a status read while it is stopped answers "stopped" and starts nothing; real work starts it. Groups (instances) are managed from afar: GET /knowledge lists them, PUT /knowledge/<group> adds or changes one (its chat and embedding models, its memory), DELETE /knowledge/<group> removes one - all without a restart. A portal reaches a group through this node's own connection; its knowledge profile names the paths. Its own LLM and embedding calls come back through this node, so they share the queue, the budget and the kill switch with everything else. Each instance's data is under the knowledge location."""
+A health check, a status read or the document list while it is stopped answers "stopped" (the list and counts from what the program keeps) and starts nothing; real work starts it. Groups (instances) are managed from afar: GET /knowledge lists them, PUT /knowledge/<group> adds or changes one (its chat and embedding models, its memory), DELETE /knowledge/<group> removes one - all without a restart. A portal reaches a group through this node's own connection; its knowledge profile names the paths. Its own LLM and embedding calls come back through this node, so they share the queue, the budget and the kill switch with everything else. Each instance's data is under the knowledge location."""
 import re, json, time, base64, shutil, asyncio, hashlib
 from collections import Counter
 import httpx
@@ -40,7 +40,7 @@ class Instance(Adapter):
             rt["env"] = {k: v.replace("{instance}", self.inst) for k, v in rt.get("env", {}).items()}
             chat, embed = _choice(self.spec, "chat"), _choice(self.spec, "embed")
             if miss := [k for k, c in (("chat", chat), ("embedding", embed)) if not c.get("model")]: raise RuntimeError(f"""{self.name} has no {" and no ".join(miss)} model: choose them in the group's settings""")
-            rt["env"].update(LLM_MODEL=f"kimi~{self.inst}~chat", EMBEDDING_MODEL=f"kimi~{self.inst}~embed", EMBEDDING_DIM=str(embed.get("dim") or await _measure_dim(_routed(embed))), **{_PROGRAM()[k]["env"]: str(v) for k, v in (self.spec.get("program") or {}).items() if k in _PROGRAM()})
+            rt["env"].update(LLM_MODEL=f"kimi~{self.inst}~chat", EMBEDDING_MODEL=f"kimi~{self.inst}~embed", EMBEDDING_DIM=str(embed.get("dim") or await _measure_dim(_routed(embed))), **{_PROGRAM()[k]["env"]: str(v) for k, v in (self.spec.get("program") or {}).items() if _PROGRAM().get(k, {}).get("env")})
             if (pool := _pool_of(chat)): rt["env"].update({e: str(v) for k, e, v in (("max_async", "MAX_ASYNC_LLM", pools.advertised(pool, "chat")), ("max_parallel_insert", "MAX_PARALLEL_INSERT", max(2, pools.advertised(pool, "chat") // 3))) if k not in (self.spec.get("program") or {})})   # chat from a pool: the program is told the pool's whole capacity so work always waits here, and the node drains it by its classes (core/pools.py); a group's own program setting still wins
             if (epool := _pool_of(embed)) and "EMBEDDING_FUNC_MAX_ASYNC" not in rt["env"]: rt["env"]["EMBEDDING_FUNC_MAX_ASYNC"] = str(max(8, pools.advertised(epool, "embed")))   # embedding from a pool: as many at once as its members take (LightRAG's own default is 8)
             if (vision := _choice(self.spec, "vision")).get("model"): rt["env"].update(VLM_PROCESS_ENABLE="true", VLM_LLM_MODEL=f"kimi~{self.inst}~vision", VLM_LLM_BINDING=rt["env"].get("LLM_BINDING", "ollama"), VLM_LLM_BINDING_HOST=rt["env"].get("LLM_BINDING_HOST", ""))   # pictures in documents described by this model, through the same door as the chat model (LightRAG from 2026.05; an older program ignores these)
@@ -179,6 +179,7 @@ async def proxy(request, instance: str, path: str = ""):
     if not any(p == a or p.startswith(a.rstrip("/") + "/") for a in allowed): raise HTTPException(status_code=403, detail=f"{p} is not among the paths this node exposes (knowledge.allowed in the node settings)")
     if not inst.service.ready():
         if p == "/documents/status_counts": return {"status": "stopped", "busy": False, "status_counts": _counts_kept(inst.inst), "note": "the knowledge server is stopped (it starts with real work): counts read from what it keeps"}
+        if p == "/documents/paginated": return {"status": "stopped", **_docs_kept(inst.inst, await request.json() if (await request.body()).strip() else {})}
         if any(p == r or p.startswith(r + "/") for r in READ_ONLY): return {"status": "stopped", "busy": False, "note": "the knowledge server is stopped; it starts with real work"} if p != "/health" else {"status": "stopped"}
         await _ensure(inst)
     inst.service.active += 1
@@ -225,7 +226,8 @@ def _standing(rest: str, capability: str = "") -> str:
     group, _, kind = rest.rpartition("~")
     if group not in INSTANCES: raise HTTPException(status_code=404, detail=f"no knowledge group {group!r} for the name kimi~{rest}")
     if not (c := _choice(INSTANCES[group].spec, kind)).get("model"): raise HTTPException(status_code=404, detail=f"knowledge group {group} has no {kind} model set")
-    return _routed(c)
+    think = str((INSTANCES[group].spec.get("program") or {}).get("thinking") or _PROGRAM().get("thinking", {}).get("default", "model"))
+    return {"model": _routed(c), **({"think": think == "on"} if kind == "chat" and think in ("on", "off") else {})}   # the group's thinking choice goes with every chat request, whatever the program asks (it cannot say it)
 
 def _pool_of(c: dict) -> str: return c["model"][len("pool~"):] if not c.get("source") and str(c.get("model", "")).startswith("pool~") else ""   # a choice of this node's pool~<name> (core/pools.py), picked like any model
 def _routed(c: dict) -> str: return f"""{c["source"]}/{c["model"]}""" if c.get("source") else c.get("model", "")   # the name this node routes: a source's models are offered here as <source>/<model> (modules/remote)
@@ -237,10 +239,20 @@ async def _measure_dim(model: str) -> int:
     return len(r.json()["embeddings"][0])
 
 def _same(a: dict, b: dict) -> bool: return (a.get("source", ""), a.get("model", "")) == (b.get("source", ""), b.get("model", ""))
-def _counts_kept(name: str) -> dict:
-    """Documents by state as the program last kept them (LightRAG's default JSON store, kv_store_doc_status.json), for while its server is stopped: the same counts it answers when running. {} when it keeps none there."""
+HALTED = "processing (stopped)"   # a document the program was working on when its server stopped: taken up again when it next runs
+def _kept(name: str) -> dict:
+    """The documents as the program last kept them (LightRAG's default JSON store, kv_store_doc_status.json), {id: entry}, for while its server is stopped; one it was working on says so. {} when it keeps none there."""
     files = sorted((settings.location("knowledge") / name / "rag_storage").glob("**/kv_store_doc_status.json"), key=lambda f: f.stat().st_mtime)
-    return dict(Counter(str((d or {}).get("status", "unknown")).lower() for d in json.loads(files[-1].read_text()).values())) if files else {}
+    return {k: {**(d or {}), "status": HALTED if str((d or {}).get("status", "")).lower() == "processing" else str((d or {}).get("status", "unknown")).lower()} for k, d in json.loads(files[-1].read_text()).items()} if files else {}
+
+def _counts_kept(name: str) -> dict: return dict(Counter(d["status"] for d in _kept(name).values()))   # the same counts the program answers when running
+
+def _docs_kept(name: str, body: dict) -> dict:
+    """A page of the documents as the program answers /documents/paginated, from what it keeps: newest first, a status_filter kept to, "pagination" and "status_counts" beside them."""
+    kept, size, page = _kept(name), int(body.get("page_size") or 50), int(body.get("page") or 1)
+    docs = sorted(({"id": k, **d} for k, d in kept.items() if not body.get("status_filter") or d["status"].startswith(str(body["status_filter"]).lower())), key=lambda d: str(d.get("updated_at") or ""), reverse=True)
+    pages = max(1, -(-len(docs) // size))
+    return {"documents": docs[(page - 1) * size:page * size], "pagination": {"page": page, "page_size": size, "total_count": len(docs), "total_pages": pages, "has_next": page < pages, "has_prev": page > 1}, "status_counts": dict(Counter(d["status"] for d in kept.values())), "note": "the knowledge server is stopped (it starts with real work): the list read from what it keeps"}
 
 def _stored(name: str) -> bool: return any((settings.location("knowledge") / name / "rag_storage").glob("*")) if (settings.location("knowledge") / name / "rag_storage").exists() else False
 

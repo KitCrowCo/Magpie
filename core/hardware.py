@@ -12,7 +12,13 @@ def _read(p, default=""):
 
 def _gpus() -> list:
     vendors = {"0x1002": "amd", "0x10de": "nvidia", "0x8086": "intel", "0x13b5": "arm", "0x5143": "qualcomm"}
-    return [{"vendor": vendors.get(_read(f"{d}/vendor"), _read(f"{d}/vendor")), "device": _read(f"{d}/device"), "vram_gb": round(int(_read(f"{d}/mem_info_vram_total", "0")) / 1e9, 2), "gtt_gb": round(int(_read(f"{d}/mem_info_gtt_total", "0")) / 1e9, 2), "path": d} for d in sorted(glob.glob("/sys/class/drm/card[0-9]/device")) if _read(f"{d}/vendor")]
+    return [{"vendor": (v := vendors.get(_read(f"{d}/vendor"), _read(f"{d}/vendor"))), "device": _read(f"{d}/device"), "vram_gb": round(int(_read(f"{d}/mem_info_vram_total", "0")) / 1e9, 2), "gtt_gb": round(int(_read(f"{d}/mem_info_gtt_total", "0")) / 1e9, 2), "integrated": _integrated(d, v), "path": d} for d in sorted(glob.glob("/sys/class/drm/card[0-9]/device")) if _read(f"{d}/vendor")]
+
+def _integrated(d: str, vendor: str):
+    """Whether a GPU shares the system's memory (an iGPU or APU): its "VRAM" is a carve-out of RAM and GTT is more RAM it may map. A judgement from what the driver shows, not a fact it states: amdgpu shows a VRAM vendor only for memory chips of the card's own (dGPU); Intel graphics on the i915 driver without local memory are integrated. None when it cannot tell."""
+    if vendor == "amd" and os.path.exists(f"{d}/mem_info_vram_total"): return not os.path.exists(f"{d}/mem_info_vram_vendor")
+    if vendor == "intel": return not os.path.exists(f"{d}/mem_info_vram_total")
+    return None
 
 def facts(refresh: bool = False) -> dict:
     if _FACTS and not refresh: return _FACTS
@@ -143,11 +149,12 @@ def _disk_read_gb_s(path) -> float:
         return n / 1e9 / (time.perf_counter() - t0)
     finally: os.close(fd)
 
-def speed(refresh: bool = False) -> dict:
+def speed(refresh: bool = False, during: dict = None) -> dict:
+    """The machine's speed test: processor (SHA-256 hashing, MB/s of data hashed - a rough measure of a core's integer speed, not of the arithmetic models use), memory (copy rate), the models place's disk. Kept until the hardware changes; "during": what else ran while it measured."""
     p, sig = settings.STATE / "speed.json", hashlib.sha256(json.dumps({k: facts()[k] for k in ("cpu", "threads", "ram_gb", "arch")}).encode()).hexdigest()[:12]
     old = json.loads(p.read_text()) if p.exists() else {}
     if old.get("sig") == sig and not refresh: return old
-    out = {"sig": sig, "t": round(time.time()), "cpu_mb_s_1": round(_cpu_mb_s(), 1), "cpu_mb_s_all": round(_threads_mb_s(facts()["threads"]), 1), "mem_gb_s_1": round(_mem_gb_s(), 1), "mem_gb_s": round(_mem_gb_s(min(facts()["threads"], 8)), 1), "disk_read_gb_s": (d := _disk_read_gb_s(settings.location("models"))) and round(d, 2)}
+    out = {"sig": sig, "t": round(time.time()), "cpu_mb_s_1": round(_cpu_mb_s(), 1), "cpu_mb_s_all": round(_threads_mb_s(facts()["threads"]), 1), "mem_gb_s_1": round(_mem_gb_s(), 1), "mem_gb_s": round(_mem_gb_s(min(facts()["threads"], 8)), 1), "disk_read_gb_s": (d := _disk_read_gb_s(settings.location("models"))) and round(d, 2), **({"during": during} if during else {})}
     p.write_text(json.dumps(out, indent=1))
     return out
 

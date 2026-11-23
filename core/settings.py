@@ -84,6 +84,13 @@ def locations() -> dict:
 
 def location(name: str) -> Path: return Path(locations()[name]["path"])
 
+def where(path) -> dict:
+    """A file or folder as {"location", "path"}: under the most particular place holding it (text_models over models), the name a program on any machine reads it by. {} when no place holds it."""
+    p, best = Path(path).resolve(), None
+    for n, v in locations().items():
+        if p.is_relative_to(root := Path(v["path"]).resolve()) and (not best or len(root.parts) > len(best[1].parts)): best = (n, root)
+    return {"location": best[0], "path": p.relative_to(best[1]).as_posix()} if best else {}
+
 def get(path: str, default=None):
     """A dotted path through the merged settings: get("scheduler.max_hold_s", 900)."""
     node = _MERGED

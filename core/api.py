@@ -10,7 +10,8 @@ GET  /services, /services/<name>/log   POST /services/<name>/<start|stop|kill|re
 GET  /modules, /modules/<name>   POST /modules/<name>/<install|activate|deactivate>   DELETE /modules/<name>
 GET  /policy                     PUT /policy, PATCH /settings, POST /policy/rollback
 GET  /keys                       POST /keys, DELETE /keys/<id>"""
-import os, time, json, asyncio, signal, secrets
+import os, re, time, json, shutil, asyncio, signal, secrets
+from pathlib import Path
 import httpx
 from core import settings, auth, hardware, budget, services, jobs, journal, modules, drivers, contract, plan, pools
 from core.http import Router, Request, HTTPException, StreamingResponse, json_body, ndjson
@@ -211,7 +212,7 @@ async def node_restart(request: Request):
     return {"restarting": True, "by": by}
 
 @router.post("/node/speed")
-async def node_speed(request: Request): return await asyncio.to_thread(hardware.speed, True)
+async def node_speed(request: Request): return await asyncio.to_thread(hardware.speed, True, {"jobs": len(jobs.JOBS), "load1": round(os.getloadavg()[0], 2), "threads": hardware.facts()["threads"]})   # what else ran while it measured: a test beside running models reads low
 
 # --- Paths between nodes (a portal measures node to node without either node holding the other's key) ---
 
@@ -323,6 +324,84 @@ async def models_list(request):
     for a in modules.ADAPTERS.values():
         if hasattr(a, "listed"): extra.update(a.listed())
     return {**extra, "models": modules.models(request.query_params.get("capability", ""), refresh=bool(request.query_params.get("refresh"))) + pools.listed(modules.models(), request.query_params.get("capability", "")) + ([] if request.query_params.get("active") else modules.standby(request.query_params.get("capability", "")))}   # ?active=1: only what is on offer now
+
+# --- A model's files: where they are, removing, renaming - whatever program reads it ---
+
+def _entries(name: str) -> list:
+    """Every listing here (active programs and installed ones that are off) of a model of this name that says where its files are."""
+    tag = lambda n: n if ":" in n else f"{n}:latest"
+    return [m for m in modules.models() + modules.standby() if tag(m["name"]) == tag(name) and m.get("paths")]
+
+def _abs(ref: dict) -> Path: return settings.location(ref["location"]) / ref["path"]
+def _size(p: Path) -> int: return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.is_dir() else p.stat().st_size if p.exists() else 0
+
+def _where(name: str) -> dict:
+    if not (es := _entries(name)): raise HTTPException(status_code=404, detail=f"no program here lists a model {name!r} with its files (a model an outside server keeps is moved or removed by that server)")
+    e = es[0]
+    return {"name": e["name"], "program": e.get("adapter") or e.get("standby") or "", "files": [{**r, "size": _size(_abs(r)), "to": (e.get("copy_as") or [])[i] if i < len(e.get("copy_as") or []) else r} for i, r in enumerate(e["paths"])], "remove": e.get("remove") or e["paths"], "rename": e.get("rename") or {}, "unstore": e.get("unstore") or [], "also_listed_by": [x.get("adapter") or x.get("standby") for x in es[1:]]}
+
+@router.get("/api/model/where")
+async def model_where(request):
+    """Where a model's files are, as the program that lists it says: {"name", "program", "files": [{"location", "path", "size", "to": where a copy goes on another machine (the same place and path, unless the program keeps it otherwise: an Ollama store blob becomes gguf_local/<name>.gguf)}], "remove": what removing it deletes, "rename": what renaming it renames}. Places are named by the most particular location (text_models, not models), so the same name means the same folder on every machine."""
+    return _where(request.query_params.get("model", ""))
+
+@router.post("/api/model/remove")
+async def model_remove(request):
+    """{"model", "confirm": true}: the model's files removed the way its program keeps them (a store's manifest and the blobs only it used); a folder emptied by it (gguf_local/<name>/) goes too, never a location itself. Answers what was removed and the bytes freed."""
+    b = await json_body(request)
+    if not b.get("confirm"): raise HTTPException(status_code=400, detail="destructive - send confirm=true")
+    w = _where(str(b.get("model") or ""))
+    gone, freed = await _remove_refs(w["remove"])
+    journal.event("model.remove", model=w["name"], paths=gone, freed=freed)
+    modules.models(refresh=True)
+    return {"removed": gone, "freed_bytes": freed}
+
+async def _remove_refs(refs: list) -> tuple:
+    """Files or folders removed, each only inside its location, with folders it leaves empty; (what went, bytes freed)."""
+    freed, gone = 0, []
+    for r in refs:
+        p, base = _abs(r).resolve(), settings.location(r["location"]).resolve()
+        if p == base or not p.is_relative_to(base): raise HTTPException(status_code=400, detail=f"refusing to remove {r}: not inside its location")
+        if not p.exists(): continue
+        freed += _size(p)
+        await asyncio.to_thread(shutil.rmtree, p) if p.is_dir() else p.unlink()
+        gone.append(r)
+        while (p := p.parent) != base and p.is_dir() and not any(p.iterdir()): p.rmdir()
+    return gone, freed
+
+@router.post("/api/model/unstore")
+async def model_unstore(request):
+    """{"model", "confirm": true}: a model a program keeps in a store of its own (an Ollama store) made plain files its program reads directly (gguf_local/<name>.gguf, a vision projector beside it): each file moved out, or copied where another model of the store still uses it; then its store entry removed as /api/model/remove does. Refused when a file is already where it would go. Ollama itself is not needed: what it kept beside the weights (its chat template, its parameters) is left behind, the file's own template is used."""
+    b = await json_body(request)
+    if not b.get("confirm"): raise HTTPException(status_code=400, detail="moves files - send confirm=true")
+    name = str(b.get("model") or "")
+    if not (e := next((x for x in _entries(name) if x.get("unstore")), None)): raise HTTPException(status_code=409, detail=f"{name} is not kept in a store here: its files are plain already")
+    if taken := [u["to"] for u in e["unstore"] if _abs(u["to"]).exists()]: raise HTTPException(status_code=409, detail=f"already there: {taken} - rename or remove that first")
+    for u in e["unstore"]:
+        _abs(u["to"]).parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(shutil.move if u["from"] in e["remove"] else shutil.copy2, _abs(u["from"]), _abs(u["to"]))   # a blob only this model used moves (instant on one disk); a shared one is copied and stays for the others
+    gone, freed = await _remove_refs(e["remove"])
+    journal.event("model.unstore", model=e["name"], to=[u["to"] for u in e["unstore"]], removed=gone)
+    modules.models(refresh=True)
+    return {"model": e["name"], "now": [u["to"] for u in e["unstore"]], "removed": gone}
+
+@router.post("/api/model/rename")
+async def model_rename(request):
+    """{"model", "to"}: the model is named "to" from now on, by renaming what its program reads it by - its file or folder in place (the extension kept), or an Ollama store's manifest moved to the new tag ("name" or "name:tag"). Refused when a model of that name is here already, or when its files cannot be renamed as one (a model split into several files)."""
+    b = await json_body(request)
+    to, w = str(b.get("to") or "").strip(), _where(str(b.get("model") or ""))
+    if not re.fullmatch(r"[A-Za-z0-9._+-]+(:[A-Za-z0-9._+-]+)?", to) or len(to) > 160: raise HTTPException(status_code=400, detail="a model's new name: letters, digits, . _ + - (and one : for an Ollama tag), at most 160")
+    if not (r := w["rename"]): raise HTTPException(status_code=409, detail=f"""{w["name"]} is split into several files: rename them together with a file manager, or join them first""")
+    if _entries(to): raise HTTPException(status_code=409, detail=f"a model named {to} is here already: pick another name")
+    p = _abs(r)
+    if r["style"] == "ollama_tag": dst = settings.location(r["location"]) / "manifests" / "registry.ollama.ai" / "library" / to.split(":", 1)[0] / (to.split(":", 1)[1] if ":" in to else "latest")
+    else: dst = p.with_name(to if p.is_dir() or ":" in to or to.endswith(p.suffix) else to + p.suffix)
+    if dst.exists(): raise HTTPException(status_code=409, detail=f"{settings.where(dst)} exists already: pick another name")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    p.rename(dst)
+    journal.event("model.rename", model=w["name"], to=to, path=settings.where(dst))
+    modules.models(refresh=True)
+    return {"renamed": w["name"], "to": to, "path": settings.where(dst)}
 
 # --- A program's status and its own controls, by what they are rather than which program ---
 

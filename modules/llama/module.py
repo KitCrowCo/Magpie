@@ -97,11 +97,32 @@ def _caps(m: dict) -> list:
     if meta.get("general.architecture") in embed or meta.get("pooling_type"): return ["embed"]
     return ["chat", "generate", "decide", *(["vision"] if _mmproj(m["path"]) else [])]
 
+def _held(m: dict) -> dict:
+    """Where a model's files are and how they are moved, removed and renamed (core/api.py): "paths" its files; "copy_as" where each goes on another machine (an Ollama store's blob becomes a file of its own in gguf_local, its vision projector beside it: the store's other parts are Ollama's); "unstore" the same moves made on this machine, to leave the store; "remove" what removing it deletes (a store's manifest, and its blobs no other manifest uses); "rename" what is renamed and how (a file, or a store's manifest as an Ollama tag)."""
+    paths = [settings.where(f) for f in m["files"]]
+    if m["source"] != "ollama_store": return {"paths": paths, "rename": {**settings.where(m["files"][0]), "style": "file"} if len(m["files"]) == 1 else {}}
+    used = {d for mp in glob.glob(os.path.join(models_dir(), "manifests", "**", "*"), recursive=True) if os.path.isfile(mp) and mp != m["manifest"] for d in _digests(mp)}   # blobs other manifests still use stay
+    mine = [os.path.join(models_dir(), "blobs", d.replace(":", "-")) for d in _digests(m["manifest"]) if d not in used]
+    name, proj = m["name"].replace(":latest", "").replace(":", "_").replace("/", "_"), _layer(m["manifest"], "application/vnd.ollama.image.projector")
+    srcs, dsts = [m["path"], *([proj] if proj else [])], [os.path.join(local_dir(), name, f"{name}.gguf"), os.path.join(local_dir(), name, f"mmproj-{name}.gguf")] if proj else [os.path.join(local_dir(), f"{name}.gguf")]   # a projector goes beside its model in a folder of their own: that is where this module looks for one
+    return {"paths": [settings.where(f) for f in srcs], "copy_as": [settings.where(d) for d in dsts], "unstore": [{"from": settings.where(f), "to": settings.where(d)} for f, d in zip(srcs, dsts)], "remove": [settings.where(m["manifest"]), *[settings.where(b) for b in mine if os.path.exists(b)]], "rename": {**settings.where(m["manifest"]), "style": "ollama_tag"}}
+
+def _layer(manifest: str, kind: str):
+    """The blob of a store manifest's layer of one media type (the model, its vision projector), or None."""
+    try: d = next((x["digest"] for x in json.loads(Path(manifest).read_text()).get("layers") or [] if x.get("mediaType") == kind), None)
+    except (OSError, ValueError): return None
+    return os.path.join(models_dir(), "blobs", d.replace(":", "-")) if d and os.path.exists(os.path.join(models_dir(), "blobs", d.replace(":", "-"))) else None
+
+def _digests(manifest: str) -> list:
+    try: d = json.loads(Path(manifest).read_text())
+    except (OSError, ValueError): return []
+    return [x["digest"] for x in [d.get("config") or {}, *(d.get("layers") or [])] if x.get("digest")]
+
 def tags_entry(m: dict) -> dict:
     up = m["name"].upper()
     ql, ps = re.search(r"(I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32)", up), re.search(r"(\d+(?:\.\d+)?)B", up)
     a = A["adapter"]
-    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": parallel(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
+    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": parallel(m), **_held(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
 
 # --- Crash classification ---
 
@@ -542,8 +563,7 @@ async def lora_set(request):
 async def model_facts(request):
     """What one model file's header says (architecture, layers, attention and KV heads, experts, trained context, parameters, bits per weight, KV bytes per token): the stated side of the model's figures. Reads the header only."""
     m = require_model(request.query_params.get("model", ""))
-    base = Path(models_dir()).resolve()
-    return {"name": m["name"], "size": m["size"], "source": m["source"], "files": [{"location": "models", "path": Path(f).resolve().relative_to(base).as_posix(), "size": _fsize(f)} for f in m["files"] if Path(f).resolve().is_relative_to(base)], **await model_meta(m)}   # files: where its file(s) are, for a manager that copies or removes it
+    return {"name": m["name"], "size": m["size"], "source": m["source"], "files": [{**settings.where(f), "size": _fsize(f)} for f in m["files"]], **await model_meta(m)}   # files: where its file(s) are, named by the most particular place (core/api.py /api/model/where has the rest: where a copy goes, what removing takes)
 
 @router.get("/api/optimizer/sysinfo")
 async def optimizer_sysinfo(request): return optim.info(bool(request.query_params.get("refresh")))

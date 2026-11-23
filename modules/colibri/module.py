@@ -46,7 +46,7 @@ class ColibriAdapter(Adapter):
 
     def _folders(self) -> list: return sorted(d for d in self.dir.glob("*/") if (d / "config.json").exists()) if self.dir.exists() else []
 
-    def models(self) -> list: return [{"name": d.name, "capabilities": ["chat"], "size": sum(f.stat().st_size for f in d.glob("*.safetensors")), "format": "colibri", "mtime": d.stat().st_mtime, "ctx": self._cfg(d.name)["ctx"]} for d in self._folders()]
+    def models(self) -> list: return [{"name": d.name, "capabilities": ["chat"], "size": sum(f.stat().st_size for f in d.glob("*.safetensors")), "format": "colibri", "mtime": d.stat().st_mtime, "ctx": self._cfg(d.name)["ctx"], "paths": [settings.where(d)], "rename": {**settings.where(d), "style": "file"}} for d in self._folders()]
 
     def _cfg(self, model: str) -> dict:
         """Settings for one model: this module's defaults, then its entry under colibri.models."""
@@ -164,7 +164,7 @@ async def experts_put(request, model: str):
 def standby() -> list:
     """What this module serves, listed while it is off (reads files only)."""
     d = settings.location("models") / "colibri"
-    return [{"name": m.name, "capabilities": ["chat"], "size": sum(f.stat().st_size for f in m.glob("*.safetensors")), "format": "colibri", "mtime": m.stat().st_mtime} for m in sorted(d.glob("*/")) if (m / "config.json").exists()] if d.exists() else []
+    return [{"name": m.name, "capabilities": ["chat"], "size": sum(f.stat().st_size for f in m.glob("*.safetensors")), "format": "colibri", "mtime": m.stat().st_mtime, "paths": [settings.where(m)], "rename": {**settings.where(m), "style": "file"}} for m in sorted(d.glob("*/")) if (m / "config.json").exists()] if d.exists() else []
 
 def setup(ctx):
     A["adapter"] = ColibriAdapter(ctx.cfg())
