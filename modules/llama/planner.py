@@ -265,7 +265,7 @@ def setup(meta: dict, request: dict, name: str = "") -> dict:
     s["sigc"] = _sigc(C, fixed)
     hc = meta.get("head_count"); s["heads"] = max(hc) if isinstance(hc, list) else (hc or 0)
     if not (L and kvt): return {**s, "cands": None, "sig": json.dumps([C, fixed, {n: g[0] for n, g in given.items()}], sort_keys=True, default=str)}
-    trained = meta.get("context_length") or f["ctx_unknown_cap"]
+    trained = (meta.get("context_length") or f["ctx_unknown_cap"]) * max(1, int(request.get("_slots") or 1))   # with several requests at once (-np) each gets its share of the context: the whole may be the trained length times their number
     dom = {"ctx": sorted({*range(f["ctx_min"], trained + 1, f["ctx_step"]), trained, *([given["ctx"][0]] if given["ctx"][0] and given["ctx"][0] <= trained else [])}), "ngl": list(range(L + 2)) if (f["gpu_frac"] or f["gtt_frac"]) else [0], "kv_cache_type": ko,
            "ubatch_size": [u for u in rules["ubatch_candidates"] if u <= f["max_ubatch"]] or [min(rules["ubatch_candidates"])]}
     for n in dom:

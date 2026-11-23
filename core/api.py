@@ -25,21 +25,21 @@ def _opt(body: dict, key: str, default=None):
     o = body.get("options") if isinstance(body.get("options"), dict) else {}
     return o.get(key, body.get(key, default))
 
-ALIASES: dict = {"pool": pools.pick}   # pool~<name>: the candidate of a pool to send one request to now (core/pools.py); "<prefix>": fn(rest) -> the model name it stands for now. A module registers one so a program it runs can name a model that is chosen elsewhere and may change while it runs (knowledge: "kimi~<group>~chat").
+ALIASES: dict = {"pool": pools.pick}   # pool~<name>: the candidate of a pool to send one request to now (core/pools.py); "<prefix>": fn(rest, capability) -> the model name it stands for now, for a request of that capability. A module registers one so a program it runs can name a model that is chosen elsewhere and may change while it runs (knowledge: "kimi~<group>~chat").
 
-def unalias(body: dict) -> dict:
+def unalias(body: dict, capability: str = "") -> dict:
     """The request with a standing name ("<prefix>~<rest>") replaced by what it names now; any other name unchanged. A name may stand for another standing name (a knowledge group's chat model can be a pool), followed up to 4 steps. An alias answers a model name, or {"model", "priority", ...}: fields set on the request (a pool's class as its priority)."""
     for _ in range(4):
         p, _, rest = str(body.get("model") or "").partition("~")
         if not (rest and p in ALIASES): return body
-        try: v = ALIASES[p](rest)
+        try: v = ALIASES[p](rest, capability)
         except KeyError as e: raise HTTPException(status_code=404, detail=str(e).strip("'\""))
         body = {**body, **(v if isinstance(v, dict) else {"model": v})}
     raise HTTPException(status_code=400, detail=f"""model names stand for each other in a loop: {body.get("model")}""")
 
 def make_job(request: Request, capability: str, body: dict, adapter: str = ""):
     """The job for one request; 404 with what would help when nothing here can do it. Nothing is started by this."""
-    body = unalias(body)
+    body = unalias(body, capability)
     model = str(body.get("model") or "")
     a = modules.resolve(capability, model, adapter or str(body.get("adapter") or ""))
     if not a and (off := modules.waking(capability, model)):   # the model's program is installed but off: started for this work, and kept on (deactivate it to stop offering it)

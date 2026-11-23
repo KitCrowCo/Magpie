@@ -315,7 +315,7 @@
     "env": "MAX_ASYNC_LLM",
     "label": "Model requests at the same time",
     "type": "integer",
-    "hint": "Default 4: as many as a small model's server serves at once (llama.parallel on its node); more wait in the node's queue. Lower it for a large model on a slow machine, where waiting requests may reach the program's timeout."
+    "hint": "Leave empty when the chat model is a pool: the program is then told the pool's whole capacity when it starts, and the machines decide how fast it drains. Otherwise default 4: as many as a small model's server serves at once (llama.parallel on its node); more wait in the node's queue. Lower it for a large model on a slow machine, where waiting requests may reach the program's timeout."
    },
    "num_ctx": {
     "env": "OLLAMA_LLM_NUM_CTX",

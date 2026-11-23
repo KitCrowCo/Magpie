@@ -53,7 +53,11 @@
     ]
    }
   },
-  "parallel": 4,
+  "parallel": "auto",
+  "parallel_guess": 4,
+  "parallel_most": 32,
+  "parallel_ctx": 8192,
+  "parallel_memory": 0.7,
   "parallel_max_gb": 10,
   "parallel_min_ctx": 4096
  },
@@ -80,6 +84,38 @@
   "roles.decide.keep": {
    "when": "runtime",
    "hint": "Stay up once started"
+  },
+  "parallel": {
+   "label": "Requests at once per model",
+   "type": "text",
+   "when": "next load",
+   "hint": "\"auto\": as many as fit in memory (each with the context it asks for), up to parallel_most, within parallel_memory of the machine; or a number. Models larger than parallel_max_gb serve one at a time. A resource pool's own number for a model stands above this."
+  },
+  "parallel_most": {
+   "label": "Requests at once, most (auto)",
+   "type": "integer",
+   "when": "next load"
+  },
+  "parallel_ctx": {
+   "label": "Context per request when a request names none (auto)",
+   "type": "integer",
+   "when": "next load"
+  },
+  "parallel_memory": {
+   "label": "Share of memory one model may fill with requests at once (auto)",
+   "type": "number",
+   "when": "next load",
+   "hint": "0.7 leaves 30% for other programs on this machine."
+  },
+  "parallel_max_gb": {
+   "label": "Largest model file served several at once (GB)",
+   "type": "number",
+   "when": "next load"
+  },
+  "parallel_min_ctx": {
+   "label": "Smallest context share per request",
+   "type": "integer",
+   "when": "next load"
   }
  },
  "drivers": [

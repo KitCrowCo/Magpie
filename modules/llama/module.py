@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone
 import httpx
-from core import settings, budget, services, jobs, journal, hardware, drivers
+from core import settings, budget, services, jobs, journal, hardware, drivers, pools
 from core.adapters import Adapter
 from core.http import Router, HTTPException, json_body
 from core.services import Service
@@ -101,7 +101,7 @@ def tags_entry(m: dict) -> dict:
     up = m["name"].upper()
     ql, ps = re.search(r"(I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32)", up), re.search(r"(\d+(?:\.\d+)?)B", up)
     a = A["adapter"]
-    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
+    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": parallel(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
 
 # --- Crash classification ---
 
@@ -130,9 +130,34 @@ async def smoke_test(c: httpx.AsyncClient) -> dict:
 
 # --- The main server ---
 
+AUTO = {}   # model name -> requests at once that fit (llama.parallel "auto"), found when the model was last planned; until then the listing says llama.parallel_guess
+
 def parallel(model: dict) -> int:
-    """How many requests one server of this model serves at once (llama-server's -np): llama.parallel for a model file of at most llama.parallel_max_gb, else 1. Each request gets its own share of the context, so the plan is made for that many."""
-    return max(1, int(settings.get("llama.parallel", 1))) if model["size"] / 1e9 <= float(settings.get("llama.parallel_max_gb", 10)) else 1
+    """How many requests one server of this model serves at once (llama-server's -np): what a pool asks of this model here (core/pools.py wanted), else for a model file of at most llama.parallel_max_gb llama.parallel - a number, or "auto": as many as fit (auto_fit) - else 1. Each request gets its own share of the context, so the plan is made for that many."""
+    if n := pools.wanted(model["name"]): return n
+    if model["size"] / 1e9 > float(settings.get("llama.parallel_max_gb", 10)): return 1
+    v = settings.get("llama.parallel", 1)
+    return AUTO.get(model["name"]) or int(settings.get("llama.parallel_guess", 4)) if str(v).lower() == "auto" else max(1, int(v))
+
+def _per_slot(body: dict) -> int:
+    o = body.get("options") if isinstance(body.get("options"), dict) else {}
+    return int(o.get("num_ctx") or body.get("num_ctx") or settings.get("llama.parallel_ctx", 8192))
+
+def auto_fit(model: dict, meta: dict, body: dict) -> int:
+    """llama.parallel "auto": the most requests at once (up to llama.parallel_most) for which each still gets the context it asks for (else llama.parallel_ctx), planned within llama.parallel_memory of this node's memory (the rest left for other programs). Kept in AUTO for the listing (a pool's slots) and the load."""
+    per, most, frac = _per_slot(body), int(settings.get("llama.parallel_most", 32)), float(settings.get("llama.parallel_memory", 0.7))
+    o = body.get("options") if isinstance(body.get("options"), dict) else {}
+    def planned(n, kv=None):
+        req = {**body, **o, "num_ctx": per * n, "_slots": n, "budget_gb": round(hardware.facts()["ram_gb"] * frac, 1), **({"kv_cache_type": kv} if kv else {})}
+        return optim.plan(model["size"], meta, optim.setup(meta, req, model["name"]), model["name"])
+    kv = o.get("kv_cache_type") or planned(1)["params"].get("kv_cache_type")   # the context precision one request alone gets: more at once never lowers it
+    ok = lambda n: bool((p := planned(n, kv)).get("fits")) and int(p["params"].get("ctx") or 0) >= per * n and p["params"].get("kv_cache_type") == kv
+    lo, hi = 1, max(1, most)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if ok(mid) else (lo, mid - 1)
+    AUTO[model["name"]] = lo
+    return lo
 
 def _scaled(body: dict, n: int) -> dict:
     """A request's options with the context it asks for multiplied by the parallel requests, so the plan (and the memory it holds) covers all of them."""
@@ -175,15 +200,16 @@ class MainServer(Service):
         """(setup, plan) for this request, planned around what the other services on this node hold, for as many requests at once as this model is served with (parallel)."""
         ram, gpu = budget.held_by_others(self.name)
         optim.reserve_external(gpu, ram, "other services on this node")
-        body = _scaled(body, parallel(model))
-        s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}, model["name"])
+        n = parallel(model)
+        body = _scaled(body, n)
+        s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n}, model["name"])
         return s, optim.plan(model["size"], meta, s, model["name"])
 
     def satisfied(self, model: dict, body: dict) -> bool:
         """A running server is reused whenever its configuration sits inside this request's bounds; only a real conflict reloads."""
         if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(extract_loras(body))): return False
         body = _scaled(body, self.slots)
-        return optim.satisfies(self.plan, optim.setup(model_meta_sync(model), {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}, model["name"]))
+        return optim.satisfies(self.plan, optim.setup(model_meta_sync(model), {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": self.slots}, model["name"]))
 
     async def before_stop(self):
         if self.slots > 1: return   # several conversations at once: no single state to keep
@@ -193,6 +219,7 @@ class MainServer(Service):
     async def load(self, model: dict, body: dict, session: str, _replanned: bool = False):
         loras, meta = extract_loras(body), await model_meta(model)
         async with self.lock:
+            if str(settings.get("llama.parallel", 1)).lower() == "auto" and not pools.wanted(model["name"]) and model["size"] / 1e9 <= float(settings.get("llama.parallel_max_gb", 10)): print(f"""[OPT] requests at once that fit for {model["name"]}: {await asyncio.to_thread(auto_fit, model, meta, body)}""", flush=True)
             s, plan = self.budget_plan(model, meta, body)
             plan["sigc"], plan["want_ctx"] = s["sigc"], s["given"]["ctx"][0]
             p = plan["params"]

@@ -2,6 +2,7 @@
 What a group can do is offered as contract capabilities (knowledge_query, knowledge_add, knowledge_status, knowledge_documents, knowledge_remove; the group is the "model" a caller names), asked through /run like all other work; how each is asked of the program is this module's capability table (module.json), not code.
 A health check or a status read while it is stopped answers "stopped" and starts nothing; real work starts it. Groups (instances) are managed from afar: GET /knowledge lists them, PUT /knowledge/<group> adds or changes one (its chat and embedding models, its memory), DELETE /knowledge/<group> removes one - all without a restart. A portal reaches a group through this node's own connection; its knowledge profile names the paths. Its own LLM and embedding calls come back through this node, so they share the queue, the budget and the kill switch with everything else. Each instance's data is under the knowledge location."""
 import re, json, time, base64, shutil, asyncio, hashlib
+from collections import Counter
 import httpx
 from core import settings, services, journal, jobs, drivers, auth, modules, api, pools
 from core.adapters import Adapter, render, dig
@@ -40,7 +41,8 @@ class Instance(Adapter):
             chat, embed = _choice(self.spec, "chat"), _choice(self.spec, "embed")
             if miss := [k for k, c in (("chat", chat), ("embedding", embed)) if not c.get("model")]: raise RuntimeError(f"""{self.name} has no {" and no ".join(miss)} model: choose them in the group's settings""")
             rt["env"].update(LLM_MODEL=f"kimi~{self.inst}~chat", EMBEDDING_MODEL=f"kimi~{self.inst}~embed", EMBEDDING_DIM=str(embed.get("dim") or await _measure_dim(_routed(embed))), **{_PROGRAM()[k]["env"]: str(v) for k, v in (self.spec.get("program") or {}).items() if k in _PROGRAM()})
-            if (pool := _pool_of(chat)): rt["env"].update({e: str(v) for k, e, v in (("max_async", "MAX_ASYNC_LLM", pools.advertised(pool)), ("max_parallel_insert", "MAX_PARALLEL_INSERT", max(2, pools.advertised(pool) // 3))) if k not in (self.spec.get("program") or {})})   # chat from a pool: the program is told the pool's whole capacity so work always waits here, and the node drains it by its classes (core/pools.py); a group's own program setting still wins
+            if (pool := _pool_of(chat)): rt["env"].update({e: str(v) for k, e, v in (("max_async", "MAX_ASYNC_LLM", pools.advertised(pool, "chat")), ("max_parallel_insert", "MAX_PARALLEL_INSERT", max(2, pools.advertised(pool, "chat") // 3))) if k not in (self.spec.get("program") or {})})   # chat from a pool: the program is told the pool's whole capacity so work always waits here, and the node drains it by its classes (core/pools.py); a group's own program setting still wins
+            if (epool := _pool_of(embed)) and "EMBEDDING_FUNC_MAX_ASYNC" not in rt["env"]: rt["env"]["EMBEDDING_FUNC_MAX_ASYNC"] = str(max(8, pools.advertised(epool, "embed")))   # embedding from a pool: as many at once as its members take (LightRAG's own default is 8)
             if (vision := _choice(self.spec, "vision")).get("model"): rt["env"].update(VLM_PROCESS_ENABLE="true", VLM_LLM_MODEL=f"kimi~{self.inst}~vision", VLM_LLM_BINDING=rt["env"].get("LLM_BINDING", "ollama"), VLM_LLM_BINDING_HOST=rt["env"].get("LLM_BINDING_HOST", ""))   # pictures in documents described by this model, through the same door as the chat model (LightRAG from 2026.05; an older program ignores these)
             self.service.spec.update(rt)
             if not await self.service.start(rt["cmd"], rt["env"]): raise RuntimeError(f"""{self.name} is not running ({self.service.status}): {" | ".join(self.service.tail(3))}""")
@@ -176,6 +178,7 @@ async def proxy(request, instance: str, path: str = ""):
     allowed = settings.get("knowledge.allowed", [])
     if not any(p == a or p.startswith(a.rstrip("/") + "/") for a in allowed): raise HTTPException(status_code=403, detail=f"{p} is not among the paths this node exposes (knowledge.allowed in the node settings)")
     if not inst.service.ready():
+        if p == "/documents/status_counts": return {"status": "stopped", "busy": False, "status_counts": _counts_kept(inst.inst), "note": "the knowledge server is stopped (it starts with real work): counts read from what it keeps"}
         if any(p == r or p.startswith(r + "/") for r in READ_ONLY): return {"status": "stopped", "busy": False, "note": "the knowledge server is stopped; it starts with real work"} if p != "/health" else {"status": "stopped"}
         await _ensure(inst)
     inst.service.active += 1
@@ -217,7 +220,7 @@ def _lacks() -> dict:
     _LACKS["is"] = {} if code and any("VLM_PROCESS_ENABLE" in f.read_text(errors="ignore") for f in code.rglob("*.py")) else {"vision": "the installed knowledge program does not describe pictures (LightRAG from 2026.05 does): update the program on this node, then the choice takes effect"}
     return _LACKS["is"]
 
-def _standing(rest: str) -> str:
+def _standing(rest: str, capability: str = "") -> str:
     """What "kimi~<group>~<kind>" names now: the group's current choice for kind, as this node routes it. The knowledge program is given these standing names, so its models are chosen here (and can change) instead of fixed in it at start."""
     group, _, kind = rest.rpartition("~")
     if group not in INSTANCES: raise HTTPException(status_code=404, detail=f"no knowledge group {group!r} for the name kimi~{rest}")
@@ -234,6 +237,11 @@ async def _measure_dim(model: str) -> int:
     return len(r.json()["embeddings"][0])
 
 def _same(a: dict, b: dict) -> bool: return (a.get("source", ""), a.get("model", "")) == (b.get("source", ""), b.get("model", ""))
+def _counts_kept(name: str) -> dict:
+    """Documents by state as the program last kept them (LightRAG's default JSON store, kv_store_doc_status.json), for while its server is stopped: the same counts it answers when running. {} when it keeps none there."""
+    files = sorted((settings.location("knowledge") / name / "rag_storage").glob("**/kv_store_doc_status.json"), key=lambda f: f.stat().st_mtime)
+    return dict(Counter(str((d or {}).get("status", "unknown")).lower() for d in json.loads(files[-1].read_text()).values())) if files else {}
+
 def _stored(name: str) -> bool: return any((settings.location("knowledge") / name / "rag_storage").glob("*")) if (settings.location("knowledge") / name / "rag_storage").exists() else False
 
 def _view(inst) -> dict: return {"name": inst.inst, "status": inst.service.status, "chat": _choice(inst.spec, "chat"), "embed": _choice(inst.spec, "embed"), "vision": _choice(inst.spec, "vision"), "ram_gb": inst.mem.get("ram_gb", 2.0), "notes": inst.spec.get("notes", ""), **(inst.spec.get("program") or {}), "queued": len(inst._queued()), "stored": _stored(inst.inst), "data": str(settings.location("knowledge") / inst.inst)}

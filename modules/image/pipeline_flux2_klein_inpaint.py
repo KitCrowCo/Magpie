@@ -785,45 +785,20 @@ class Flux2KleinInpaintPipeline(DiffusionPipeline, Flux2LoraLoaderMixin):
                 image, image_height, image_width, crops_coords=crops_coords, resize_mode=resize_mode
             )
 
-        # 2.2 Preprocess reference image
-        processed_image_reference = None
-        if image_reference is not None and not (
-            isinstance(image_reference, torch.Tensor) and image_reference.size(1) == self.latent_channels * 4
-        ):
-            if (
-                isinstance(image_reference, list)
-                and isinstance(image_reference[0], torch.Tensor)
-                and image_reference[0].ndim == 4
-            ):
-                image_reference = torch.cat(image_reference, dim=0)
-
-            img_reference = image_reference[0] if isinstance(image_reference, list) else image_reference
-            raw_ref_h, raw_ref_w = self._get_raw_image_size(img_reference)
-
+        # 2.2 Preprocess reference images: each one on its own (its own size, its own place in the sequence), so several references (a character, a pose) stay apart
+        processed_image_reference = []
+        for ref in (image_reference if isinstance(image_reference, list) else [image_reference] if image_reference is not None else []):
+            if isinstance(ref, torch.Tensor) and ref.ndim == 4 and ref.size(1) == self.latent_channels * 4:
+                bn_mean = self.vae.bn.running_mean.view(1, -1, 1, 1).to(ref.device, ref.dtype)
+                bn_std = torch.sqrt(self.vae.bn.running_var.view(1, -1, 1, 1) + self.vae.config.batch_norm_eps).to(ref.device, ref.dtype)
+                processed_image_reference.append((ref - bn_mean) / bn_std)
+                continue
+            raw_ref_h, raw_ref_w = self._get_raw_image_size(ref)
             if raw_ref_h * raw_ref_w > 1024 * 1024:
                 scale = math.sqrt(1024 * 1024 / (raw_ref_h * raw_ref_w))
-                image_reference = self.image_processor.resize(
-                    image_reference, int(raw_ref_h * scale), int(raw_ref_w * scale)
-                )
-                img_reference = image_reference[0] if isinstance(image_reference, list) else image_reference
-                raw_ref_h, raw_ref_w = self._get_raw_image_size(img_reference)
-
-            image_reference_width = (raw_ref_w // multiple_of) * multiple_of
-            image_reference_height = (raw_ref_h // multiple_of) * multiple_of
-
-            processed_image_reference = self.image_processor.preprocess(
-                image_reference,
-                image_reference_height,
-                image_reference_width,
-                resize_mode="crop",
-            )
-        else:
-            if image_reference is not None:
-                bn_mean = self.vae.bn.running_mean.view(1, -1, 1, 1).to(image_reference.device, image_reference.dtype)
-                bn_std = torch.sqrt(self.vae.bn.running_var.view(1, -1, 1, 1) + self.vae.config.batch_norm_eps).to(
-                    image_reference.device, image_reference.dtype
-                )
-                processed_image_reference = (image_reference - bn_mean) / bn_std
+                ref = self.image_processor.resize(ref, int(raw_ref_h * scale), int(raw_ref_w * scale))
+                raw_ref_h, raw_ref_w = self._get_raw_image_size(ref)
+            processed_image_reference.append(self.image_processor.preprocess(ref, (raw_ref_h // multiple_of) * multiple_of, (raw_ref_w // multiple_of) * multiple_of, resize_mode="crop"))
 
         # 3. Define call parameters
         if prompt is not None and isinstance(prompt, str):
@@ -931,9 +906,7 @@ class Flux2KleinInpaintPipeline(DiffusionPipeline, Flux2LoraLoaderMixin):
             latents,
         )
 
-        ref_images = [image_latents_encoded]
-        if processed_image_reference is not None:
-            ref_images.append(processed_image_reference)
+        ref_images = [image_latents_encoded, *processed_image_reference]
 
         condition_image_latents, condition_image_ids = self.prepare_image_latents(
             ref_images,

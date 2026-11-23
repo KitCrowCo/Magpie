@@ -166,6 +166,7 @@ class GenerationRequest(BaseModel):
     image: Optional[str] = None
     mask_image: Optional[str] = None   # data URI OR path relative to OUTPUT_DIR
     reference_image: Optional[str] = None   # data URI OR path relative to OUTPUT_DIR - conditions the repainted area on this picture
+    reference_images: list = []        # more such pictures, after reference_image (a character, then a pose picture): Flux.2 Klein reads them all, in order, and a prompt may name them by order ("the first reference", "the second")
     strength: Optional[float] = 0.75
     width: int = 1600                  # 0 with an init image = taken from it (both 0 = its own size, one 0 = that side from its aspect ratio)
     height: int = 900
@@ -803,9 +804,10 @@ def _generate_flux(request: GenerationRequest) -> dict:
         request.image = request.image_path   # a path inside the outputs folder; _image_in reads it
         logger.info(f"Loaded base image: {request.image_path}")
     init = _image_in(request.image) if request.image else None
+    refs = [_image_in(r) for r in [request.reference_image, *request.reference_images] if r]
     if not (request.width and request.height):
-        if init is None: raise HTTPException(400, "width and height are required without an init image (0 takes them from the init image)")
-        request.width, request.height = _fit_size(request.width, request.height, init)
+        if init is None and not refs: raise HTTPException(400, "width and height are required without an init image or a reference picture (0 takes them from the init image, else from the last reference picture)")
+        request.width, request.height = _fit_size(request.width, request.height, init if init is not None else refs[-1])
     do_cfg = request.guidance_scale > 1.0
     negative_prompt_embeds = None
     if do_cfg:
@@ -823,7 +825,7 @@ def _generate_flux(request: GenerationRequest) -> dict:
         pipe_kwargs.update({"image": init.resize(size), "mask_image": _load_mask_image(request.mask_image or "", *size), "strength": request.strength})
     else:   # txt2img: a black canvas fully repainted
         pipe_kwargs.update({"image": Image.new("RGB", size, (0, 0, 0)), "mask_image": Image.new("L", size, 255), "strength": 1.0})
-    if request.reference_image: pipe_kwargs["image_reference"] = _image_in(request.reference_image)
+    if refs: pipe_kwargs["image_reference"] = refs[0] if len(refs) == 1 else refs
     guards = _offload_guards(request.offload_mode, engine.pipe.transformer, engine.pipe.vae, engine.execution_device())
     print(f"--- TRACE: PIPELINE INFERENCE START (flux) ---", flush=True)
     try:

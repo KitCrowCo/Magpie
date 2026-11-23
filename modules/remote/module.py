@@ -23,7 +23,7 @@ async def _read(name: str, src: dict):
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0), trust_env=False) as c: r = await c.get(f"""{src["url"].rstrip("/")}/api/tags?capability=*""", headers=_headers(src))
         r.raise_for_status()
-        LISTS[name] = {"t": time.time(), "url": src["url"], "error": "", "models": [{"name": f"""{name}/{m["name"]}""", "capabilities": _caps(m), "size": m.get("size", 0), "format": (m.get("details") or {}).get("format", ""), "source": name} for m in r.json().get("models", []) if m.get("adapter") != "remote"]}   # a peer's own remote models are left out: two nodes naming each other would otherwise list each other's lists without end
+        LISTS[name] = {"t": time.time(), "url": src["url"], "error": "", "models": [{"name": f"""{name}/{m["name"]}""", "capabilities": _caps(m), "size": m.get("size", 0), "format": (m.get("details") or {}).get("format", ""), "source": name, **({"slots": m["slots"]} if m.get("slots") else {})} for m in r.json().get("models", []) if m.get("adapter") != "remote"]}   # a peer's own remote models are left out: two nodes naming each other would otherwise list each other's lists without end
     except (httpx.HTTPError, ValueError) as e: LISTS[name] = {**LISTS.get(name, {"models": []}), "t": time.time(), "url": src["url"], "error": f"{type(e).__name__}: {e}"}
 
 async def _refresher():
