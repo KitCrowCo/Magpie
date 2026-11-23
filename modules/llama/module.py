@@ -600,6 +600,20 @@ async def optimizer_last_crash(request): return LAST_CRASH or {"note": "no crash
 @router.get("/api/optimizer/log")
 async def optimizer_log(request): return {"tail": _main().tail(int(request.query_params.get("n", 80)))}
 
+@router.get("/api/optimizer/learned")
+async def optimizer_learned(request):
+    """What the planner learned from failures, per model (GPU and RAM budgets capped by earlier deaths, faults counted per boot, measured corrections), where its rules are, and how many launches the launch log holds. Learned state resets by itself when the machine or the rules change; /api/optimizer/forget resets it by hand."""
+    log = crash_log()
+    return {"learned": {k: v for k, v in optim._db().items() if k != "_sig"}, "rules": str(optim.RULES_PATH), "rules_from": "OPTIMIZER_RULES" if os.getenv("OPTIMIZER_RULES") else "shipped with the module", "launch_log": log, "launches": sum(1 for _ in open(log)) if os.path.exists(log) else 0, "last_crash": LAST_CRASH or {}}
+
+@router.post("/api/optimizer/clear_log")
+async def optimizer_clear_log(request):
+    """{"confirm": true}: the launch and crash log (llama_launches.jsonl) emptied - for entries from before changes that made them misleading. What was learned is kept (forget clears that)."""
+    if not (await json_body(request)).get("confirm"): raise HTTPException(status_code=400, detail="empties the launch log - send confirm=true")
+    n = sum(1 for _ in open(crash_log())) if os.path.exists(crash_log()) else 0
+    open(crash_log(), "w").close()
+    return {"cleared": n}
+
 @router.get("/api/hang_log")
 async def hang_log(request): return {"entries": [json.loads(l) for l in open(crash_log()).readlines()[-30:]]} if os.path.exists(crash_log()) else {"entries": []}
 
