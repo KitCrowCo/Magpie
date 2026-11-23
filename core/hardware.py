@@ -31,12 +31,33 @@ def facts(refresh: bool = False) -> dict:
     mem = {l.split(":")[0]: int(l.split()[1]) * 1024 for l in _read("/proc/meminfo").splitlines() if l.startswith(("MemTotal", "SwapTotal"))}
     gfx = sorted({f"gfx{v // 10000}{(v // 100) % 100:x}{v % 100:x}" for p in glob.glob("/sys/class/kfd/kfd/topology/nodes/*/properties") for l in _read(p).splitlines() if l.startswith("gfx_target_version") and (v := int(l.split()[1]))})
     _FACTS.clear()
-    _FACTS.update({"os": platform.system().lower(), "arch": platform.machine(), "kernel": platform.release(), "cpu": cpu.get("model name") or cpu.get("Hardware") or cpu.get("Model") or platform.processor(), "cores": len(ids) if ids and ids != {("", "")} else os.cpu_count(), "threads": os.cpu_count(),
-                   "cpu_features": sorted(flags & {"avx2", "avx512f", "avx_vnni", "asimd", "neon", "sve", "i8mm"}), "ram_gb": round(mem.get("MemTotal", 0) / 1e9 or _total_gb(), 1), "swap_gb": round(mem.get("SwapTotal", 0) / 1e9, 1), "gpus": _gpus(), "gfx": gfx,
+    _FACTS.update({"os": platform.system().lower(), "arch": platform.machine(), "kernel": platform.release(), "cpu": cpu.get("model name") or cpu.get("Hardware") or cpu.get("Model") or (_win_cpu() if os.name == "nt" else platform.processor()), "cores": len(ids) if ids and ids != {("", "")} else os.cpu_count(), "threads": os.cpu_count(),
+                   "cpu_features": sorted(flags & {"avx2", "avx512f", "avx_vnni", "asimd", "neon", "sve", "i8mm"}), "ram_gb": round(mem.get("MemTotal", 0) / 1e9 or _total_gb(), 1), "swap_gb": round(mem.get("SwapTotal", 0) / 1e9, 1), "gpus": _win_gpus() if os.name == "nt" else _gpus(), "gfx": gfx,
                    "vulkan": bool(glob.glob("/usr/share/vulkan/icd.d/*") or glob.glob("/etc/vulkan/icd.d/*")), "rocm": os.path.exists("/opt/rocm"), "kfd": os.path.exists("/dev/kfd"), "cgroup_mem_limit_gb": _cgroup_limit(), "phone": "com.termux" in os.environ.get("PREFIX", ""), "container": os.path.exists("/.dockerenv"), "python": platform.python_version()})
     return _FACTS
 
-def _total_gb() -> float: return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+def _total_gb() -> float: return _win_mem()[0] if os.name == "nt" else os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+
+# --- Windows (a node there passes work to a local Ollama: no /proc, no /sys) ---
+
+def _win_mem() -> tuple:
+    """(total, available) memory in GB from GlobalMemoryStatusEx."""
+    class M(ctypes.Structure): _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), *((n, ctypes.c_ulonglong) for n in ("total", "avail", "page_total", "page_avail", "virt_total", "virt_avail", "ext"))]
+    m = M()
+    m.len = ctypes.sizeof(M)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    return m.total / 1e9, m.avail / 1e9
+
+def _win_cpu() -> str:
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k: return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
+
+def _win_gpus() -> list:
+    """Graphics adapters as Windows lists them (Win32_VideoController). Its AdapterRAM is a 32-bit figure: above 4 GB it reads 4 GB or less, so a card's own memory is only a lower bound here; Ollama's /api/ps says what a loaded model holds on it."""
+    try: got = json.loads(subprocess.run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,PNPDeviceID | ConvertTo-Json"], capture_output=True, text=True, timeout=20).stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired): return []   # no PowerShell: no adapters listed
+    vendors = {"VEN_1002": "amd", "VEN_10DE": "nvidia", "VEN_8086": "intel", "VEN_5143": "qualcomm"}
+    return [{"vendor": next((v for k, v in vendors.items() if k in str(g.get("PNPDeviceID") or "")), ""), "device": g.get("Name") or "", "vram_gb": round(int(g.get("AdapterRAM") or 0) / 1e9, 2), "gtt_gb": 0, "integrated": None, "name": g.get("Name") or ""} for g in (got if isinstance(got, list) else [got]) if not str(g.get("Name") or "").startswith("Microsoft")]
 
 def _cgroup_limit():
     v = _read("/sys/fs/cgroup/memory.max")
@@ -44,6 +65,7 @@ def _cgroup_limit():
 
 def mem_avail_gb() -> float:
     """Memory a new process can take: the smaller of MemAvailable and, inside a container with a limit (cgroup v2), the limit minus what the container uses (inactive file cache not counted)."""
+    if os.name == "nt": return _win_mem()[1]
     if not os.path.exists("/proc/meminfo"): return _total_gb() * 0.85   # macOS and the like: no cheap live figure
     avail = next((int(l.split()[1]) / 1e6 for l in _read("/proc/meminfo").splitlines() if l.startswith("MemAvailable:")), 0.0)
     cg = Path("/sys/fs/cgroup")

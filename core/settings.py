@@ -1,7 +1,7 @@
 """core/settings.py - where things live, and the layered settings every part reads.
 Layers, weakest first: module defaults (module.json "defaults") < manager rules (written by a managing portal through PUT /policy) < the node owner's node.json. The node owner always wins, and node.json "manager_may" lists which top-level keys a manager may set at all.
 Every manager write keeps the version before it (state/manager/<n>.json), so any change can be rolled back; nothing a manager sets can touch auth. On a node with an empty node.json, everything but auth and bind is the manager's to set."""
-import os, re, json, time, copy
+import os, platform, re, json, time, copy
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent.parent
@@ -10,7 +10,7 @@ DATA = Path(os.getenv("MAGPIE_DATA") or HOME / "data")      # where everything l
 STATE = Path(os.getenv("MAGPIE_STATE") or DATA / "state")   # the node's own records: keys, rules, what is installed. Not movable while running
 NODE_FILE = Path(os.getenv("MAGPIE_NODE_FILE") or HOME / "node.json")
 PORT, HOST = int(os.getenv("SERVER_PORT", 8790)), os.getenv("SERVER_HOST", "0.0.0.0")
-NODE_ID = os.getenv("NODE_ID") or os.uname().nodename
+NODE_ID = os.getenv("NODE_ID") or platform.node()   # the machine's network name (os.uname is not on Windows)
 NEVER_MANAGED = ("auth", "manager_may", "bind")   # the node owner's alone, whatever manager_may says
 _DEFAULTS: dict = {}
 _OWNER: dict = {}

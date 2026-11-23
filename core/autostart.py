@@ -1,19 +1,20 @@
 """core/autostart.py - starting the node with the machine, without a terminal kept open.
 Linux with systemd: a service unit that restarts the node if it exits. Run as a user, it is that user's unit (~/.config/systemd/user) with lingering, so it starts at boot rather than at login; run as root, a system unit. Termux: a Termux:Boot script that runs run.sh. Containers already restart through docker-compose (restart: unless-stopped).
 The unit reads optional KEY=VALUE lines from magpie.env beside magpie.py, for anything otherwise set in a shell (MAGPIE_ADMIN_KEY, NODE_ID...). Nothing here contacts any other machine."""
-import os, pwd, shutil, subprocess
+import os, sys, getpass, shutil, subprocess
 from pathlib import Path
 from core import hardware, settings
 
 HERE, NAME = Path(__file__).resolve().parent.parent, "magpie"
-ROOT = os.geteuid() == 0
-USER = pwd.getpwuid(os.geteuid()).pw_name
+ROOT = os.name != "nt" and os.geteuid() == 0
+USER = getpass.getuser()
 
 # --- Where and how ---
 
 def kind() -> str:
     if hardware.facts()["container"]: return "container"
     if hardware.facts()["phone"]: return "termux"
+    if os.name == "nt": return "windows"
     return "systemd" if shutil.which("systemctl") and Path("/run/systemd/system").exists() else "none"
 
 def _unit_path() -> Path: return Path("/etc/systemd/system" if ROOT else Path.home() / ".config/systemd/user") / f"{NAME}.service"
@@ -50,6 +51,10 @@ def on() -> list:
     k = kind()
     if k == "container": return ["In a container the node restarts with it: docker-compose.yml has restart: unless-stopped."]
     if k == "none": return ["No systemd and not Termux: start ./run.sh from the system's own startup (cron @reboot, an init script)."]
+    if k == "windows":
+        r = subprocess.run(["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", NAME, "/TR", f"""\"{sys.executable}\" \"{HERE / 'magpie.py'}\"""", "/RL", "LIMITED"], capture_output=True, text=True)
+        if r.returncode: raise SystemExit(f"schtasks: {r.stderr.strip() or r.stdout.strip()}")
+        return [f"Task Scheduler task {NAME!r}: starts the node when {USER} logs in (to start before any login, change the task to run whether the user is logged on or not). Logs: {_logs()}", f"Remove it with magpie.py autostart off, or schtasks /Delete /TN {NAME}."]
     p = _unit_path() if k == "systemd" else _boot_path()
     if _theirs(p): raise SystemExit(f"{p} belongs to another Magpie folder; turn it off there first (magpie.py autostart off), or edit it by hand.")
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -69,6 +74,7 @@ def on() -> list:
 def off() -> list:
     """Stops starting with the machine and stops the node. Lingering is left as it is (other user services may rely on it)."""
     k = kind()
+    if k == "windows": return [(r := subprocess.run(["schtasks", "/Delete", "/F", "/TN", NAME], capture_output=True, text=True)).stdout.strip() or r.stderr.strip()]
     p = _unit_path() if k == "systemd" else _boot_path() if k == "termux" else None
     if not p or not p.exists(): return ["Autostart is not on."]
     if _theirs(p): raise SystemExit(f"{p} belongs to another Magpie folder; it is left alone.")
@@ -79,6 +85,7 @@ def off() -> list:
 
 def status() -> list:
     k = kind()
+    if k == "windows": return [subprocess.run(["schtasks", "/Query", "/TN", NAME], capture_output=True, text=True).stdout.strip() or "off (no task)"]
     if k != "systemd": return [f"{k}: " + (f"""{"on" if _boot_path().exists() else "off"} ({_boot_path()})""" if k == "termux" else "see magpie.py autostart on")]
     p = _unit_path()
     if not p.exists(): return [f"off ({p} does not exist)"]

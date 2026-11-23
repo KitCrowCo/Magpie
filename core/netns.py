@@ -1,7 +1,8 @@
 """core/netns.py - the shell around one program: it runs with its own network, where only loopback exists, so the only ways in or out are the ones Magpie made. Runs as a script ahead of the program, standard library only, and also holds the byte pipes every Magpie forwarder uses.
 usage: netns.py <plan json> <program> <args...>   plan: {"sock": Unix socket Magpie reaches the program by, "port": the program's port, "reach": {inner port: Unix socket}, every other thing it may connect to}
 netns.py --probe answers by exit code whether this kernel allows it."""
-import os, sys, json, fcntl, ctypes, signal, socket, struct, asyncio
+import os, sys, json, ctypes, signal, socket, struct, asyncio
+if os.name != "nt": import fcntl   # the child side of containment (Linux); Windows runs no contained programs
 
 CLONE_NEWUSER, CLONE_NEWNET, SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP, PR_SET_PDEATHSIG = 0x10000000, 0x40000000, 0x8913, 0x8914, 0x1, 1
 

@@ -161,7 +161,7 @@ async def job_cancel(request: Request, job_id: str): return {"cancelled": jobs.c
 # --- Control channel: answers at once, whatever is running ---
 
 def control_status_doc() -> dict:
-    return {"node": settings.NODE_ID, "uptime_s": round(time.time() - STARTED), "pools": pools.view(), "requests": jobs.view(), "queued": [j.id for j in jobs.QUEUE], "recent": [{k: v for k, v in d.items() if k not in ("result", "timings")} for d in list(jobs.DONE)[-20:]], "counts": jobs.COUNTS, "services": services.view(), "engines": [{"name": s.name, "alive": s.running()} for s in services.REG.values()], "memory": {**hardware.now(), "ram_total_gb": hardware.facts()["ram_gb"]}, "budget": budget.view()}
+    return {"node": settings.NODE_ID, "uptime_s": round(time.time() - STARTED), "pools": pools.view(), "requests": jobs.view(), "queued": [j.id for j in jobs.QUEUE], "recent": [{k: v for k, v in d.items() if k not in ("result", "timings")} for d in list(jobs.DONE)[-20:]], "counts": jobs.COUNTS, "services": services.view(), "engines": [{"name": s.name, "alive": s.running()} for s in services.REG.values()], "memory": {**hardware.now(), "ram_total_gb": hardware.facts()["ram_gb"]}, "budget": budget.view(), "sources": modules.ADAPTERS["remote"].status() if "remote" in modules.ADAPTERS else {}}   # sources: the servers this node passes work on to (an Ollama), with what each holds loaded
 
 @router.get("/control/status")
 async def control_status(request: Request): return control_status_doc()
@@ -212,7 +212,7 @@ async def node_restart(request: Request):
     return {"restarting": True, "by": by}
 
 @router.post("/node/speed")
-async def node_speed(request: Request): return await asyncio.to_thread(hardware.speed, True, {"jobs": len(jobs.JOBS), "load1": round(os.getloadavg()[0], 2), "threads": hardware.facts()["threads"]})   # what else ran while it measured: a test beside running models reads low
+async def node_speed(request: Request): return await asyncio.to_thread(hardware.speed, True, {"jobs": len(jobs.JOBS), "load1": round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None, "threads": hardware.facts()["threads"]})   # what else ran while it measured: a test beside running models reads low
 
 # --- Paths between nodes (a portal measures node to node without either node holding the other's key) ---
 

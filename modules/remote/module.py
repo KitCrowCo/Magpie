@@ -23,15 +23,22 @@ async def _read(name: str, src: dict):
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0), trust_env=False) as c: r = await c.get(f"""{src["url"].rstrip("/")}/api/tags?capability=*""", headers=_headers(src))
         r.raise_for_status()
-        LISTS[name] = {"t": time.time(), "url": src["url"], "error": "", "models": [{"name": f"""{name}/{m["name"]}""", "capabilities": _caps(m), "size": m.get("size", 0), "format": (m.get("details") or {}).get("format", ""), "source": name, **({"slots": m["slots"]} if m.get("slots") else {})} for m in r.json().get("models", []) if m.get("adapter") != "remote"]}   # a peer's own remote models are left out: two nodes naming each other would otherwise list each other's lists without end
+        LISTS[name] = {**LISTS.get(name, {}), "t": time.time(), "url": src["url"], "error": "", "models": [{"name": f"""{name}/{m["name"]}""", "capabilities": _caps(m), "size": m.get("size", 0), "format": (m.get("details") or {}).get("format", ""), "source": name, **({"slots": m["slots"]} if m.get("slots") else {})} for m in r.json().get("models", []) if m.get("adapter") != "remote"]}   # a peer's own remote models are left out: two nodes naming each other would otherwise list each other's lists without end
     except (httpx.HTTPError, ValueError) as e: LISTS[name] = {**LISTS.get(name, {"models": []}), "t": time.time(), "url": src["url"], "error": f"{type(e).__name__}: {e}"}
 
+async def _state(name: str, src: dict):
+    """What a source holds loaded and which server it is, as it says: Ollama's /api/ps (each model's size, the part on its GPU, context, kept until) and /api/version. A source that has neither (another Magpie's compat port) keeps an empty state."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0), trust_env=False) as c: ps, ver = await asyncio.gather(c.get(f"""{src["url"].rstrip("/")}/api/ps""", headers=_headers(src)), c.get(f"""{src["url"].rstrip("/")}/api/version""", headers=_headers(src)))
+        LISTS.setdefault(name, {"models": []}).update(state_t=time.time(), state_error="", version=ver.json().get("version", "") if ver.status_code == 200 else "", loaded=[{"name": m.get("name"), "size": m.get("size", 0), "vram": m.get("size_vram", 0), "context": m.get("context_length"), "until": m.get("expires_at", ""), "params": (m.get("details") or {}).get("parameter_size", ""), "quant": (m.get("details") or {}).get("quantization_level", "")} for m in (ps.json().get("models") or [])] if ps.status_code == 200 else [])
+    except (httpx.HTTPError, ValueError) as e: LISTS.setdefault(name, {"models": []}).update(state_t=time.time(), state_error=f"{type(e).__name__}: {e}")
+
 async def _refresher():
-    """Reads a new or changed source within seconds, and every source again each refresh_s."""
+    """Reads a new or changed source within seconds, every source's models again each refresh_s, and what each holds loaded each state_s."""
     while True:
-        srcs, every = _sources(), max(10, int(settings.get("remote.refresh_s", 60)))
+        srcs, every, often = _sources(), max(10, int(settings.get("remote.refresh_s", 60))), max(5, int(settings.get("remote.state_s", 10)))
         for n in [n for n in LISTS if n not in srcs or LISTS[n].get("url") != srcs[n]["url"]]: LISTS.pop(n)
-        await asyncio.gather(*(_read(n, s) for n, s in srcs.items() if time.time() - LISTS.get(n, {}).get("t", 0) >= every))
+        await asyncio.gather(*(_read(n, s) for n, s in srcs.items() if time.time() - LISTS.get(n, {}).get("t", 0) >= every), *(_state(n, s) for n, s in srcs.items() if time.time() - LISTS.get(n, {}).get("state_t", 0) >= often))
         await asyncio.sleep(5)
 
 # --- The adapter ---
@@ -41,7 +48,7 @@ class Remote(Adapter):
     owner = "remote"
     def models(self) -> list: return [m for v in LISTS.values() for m in v.get("models", [])]
     def needs_service(self, job) -> bool: return False   # nothing runs here: the source does the work
-    def status(self) -> dict: return {n: {"models": len(v.get("models", [])), "error": v.get("error", ""), "read_s_ago": round(time.time() - v["t"]) if v.get("t") else None} for n, v in LISTS.items()}
+    def status(self) -> dict: return {n: {"url": v.get("url", ""), "models": len(v.get("models", [])), "error": v.get("error", "") or v.get("state_error", ""), "read_s_ago": round(time.time() - v["t"]) if v.get("t") else None, "version": v.get("version", ""), "loaded": v.get("loaded", []), "state_s_ago": round(time.time() - v["state_t"]) if v.get("state_t") else None, "working": sum(1 for j in jobs.view() if j.get("adapter") == "remote" and str(j.get("model") or "").startswith(f"{n}/"))} for n, v in LISTS.items()}   # working: requests this node has sent there now (others that reach it straight are not seen)
 
     async def run(self, job, service):
         name, model = _split(job.body.get("model") or job.model or "")
