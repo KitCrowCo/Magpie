@@ -6,7 +6,7 @@
 # Flow per request: setup() resolves constraints + given values + candidate ranges -> satisfies() decides whether the
 # running server already covers the request -> plan() searches the ranges lexicographically in goal order.
 # Learned state (optimizer_learned.json) is discarded automatically whenever node facts or the rules file change.
-import os, re, json, glob, math, shutil, hashlib, platform, subprocess
+import os, re, json, glob, math, time, shutil, hashlib, platform, subprocess
 from pathlib import Path
 import httpx
 
@@ -153,6 +153,11 @@ def resolve_constraints(rules: dict, request: dict) -> dict:
             if v not in (None, ""): out[n] = _cast(v, sp["type"]); break
     return out
 
+def firm_params(rules: dict, request: dict) -> set:
+    """The params a request decides rather than bounds: request "firm" [names], each a param name (ctx) or one of its request keys (num_ctx). The portal sends it for what a person set; the planner then tunes only the rest."""
+    named = set(_cast(request.get("firm") or [], "list"))
+    return {n for n, sp in rules["params"].items() if n in named or named & set(sp["request_keys"])}
+
 def _given(sp: dict, request: dict):
     for src, v in (("request", next((request[k] for k in sp["request_keys"] if request.get(k) not in (None, "")), None)), ("env", os.getenv(sp["env"])), ("default", sp["default"])):
         if v not in (None, ""): return _cast(v, sp["type"]), src
@@ -178,6 +183,24 @@ def model_tags(meta: dict) -> set:
 def _sig() -> str:
     i = info()
     return hashlib.sha1(json.dumps([i["vram"], i["gtt"], i["mem_total"], i["tags"], i["kernel_cmdline"], RULES_PATH.read_text(), os.getenv("LLAMA_RESET_LEARNED")]).encode()).hexdigest()[:12]
+
+KV_LINE = re.compile(r"KV buffer size\s*=\s*([\d.]+)\s*MiB")   # one per device holding part of the KV cache (llama_kv_cache / llama_kv_cache_unified / older llama_kv_cache_init)
+KV_TOTAL = re.compile(r"(?:KV self size|llama_kv_cache\w*: size)\s*=\s*([\d.]+)\s*MiB")
+
+def measure_kv(plan: dict, name: str, log: str) -> dict:
+    """Compares the KV cache llama-server reported at load (its log since this start) with the planner's KV estimate and keeps one ratio per model (clamped 0.2-2): the formula's error is the model's shape (sliding-window and hybrid layers hold far less than full attention), the same for every KV type, so one load corrects every choice. {"measured_gb", "estimated_gb", "correction"} or {} when the log has no KV size."""
+    est, p = plan.get("est", {}), plan.get("params", {})
+    got = sum(float(x) for x in KV_LINE.findall(log)) or sum(float(x) for x in KV_TOTAL.findall(log)[-1:])
+    if not (got and est.get("kv_gb")): print("[OPT] KV cache: no size in the load log - estimate not checked", flush=True); return {}
+    kv, got = p.get("kv_cache_type") or "f16", got * 1048576 / GB
+    d = _db(); e = d.setdefault(name, {})
+    e["kv_ratio"] = round(max(0.2, min(float(e.get("kv_ratio") or 1.0) * got / est["kv_gb"], 2.0)), 3)
+    e["kv_last"] = {"kv": kv, "ctx": p.get("ctx"), "measured_gb": round(got, 2), "estimated_gb": est["kv_gb"], "correction": e["kv_ratio"], "at": time.strftime("%Y-%m-%d %H:%M")}
+    _save(d)
+    print(f"""[OPT] KV cache measured {got:.2f} GB vs estimated {est["kv_gb"]} GB ({kv}, ctx {p.get("ctx")}) -> KV correction {e["kv_ratio"]}""", flush=True)
+    return d[name]["kv_last"]
+
+def kv_last(name: str) -> dict: return _learned(name).get("kv_last") or {}   # the latest KV size checked against a real load of this model
 
 def _db() -> dict:
     d = _json(LEARNED_PATH)
@@ -262,7 +285,7 @@ def setup(meta: dict, request: dict, name: str = "") -> dict:
         v = given[n][0] if given[n][0] is not None else cfg["set"].get(n)
         fixed[n] = inf["cores"] if v == "physical" else v
     s = {"mode": mode, "C": C, "rules": rules, "given": given, "info": inf, "cfg": cfg, "L": L, "kvt": kvt, "fixed": fixed, "exps": exps, "fallback": fallback}
-    s["sigc"] = _sigc(C, fixed)
+    s["sigc"], s["room_gb"] = _sigc(C, fixed), float(request.get("_ram_room_gb") or 0)   # room: system RAM this server could be given now; kept out of the signatures, so a running server is not reloaded because free memory moved
     hc = meta.get("head_count"); s["heads"] = max(hc) if isinstance(hc, list) else (hc or 0)
     if not (L and kvt): return {**s, "cands": None, "sig": json.dumps([C, fixed, {n: g[0] for n, g in given.items()}], sort_keys=True, default=str)}
     trained = (meta.get("context_length") or f["ctx_unknown_cap"]) * max(1, int(request.get("_slots") or 1))   # with several requests at once (-np) each gets its share of the context: the whole may be the trained length times their number
@@ -272,7 +295,9 @@ def setup(meta: dict, request: dict, name: str = "") -> dict:
         if n in cfg["allow"]: dom[n] = [d for d in dom[n] if d in cfg["allow"][n]] or dom[n]
         dom[n] = [d for d in dom[n] if d not in cfg["deny"].get(n, [])] or dom[n]
     key, explicit = (lambda n, x: ko.index(x) if n == "kv_cache_type" else x), C.get("bounds") or {}
-    s["cands"] = {n: _cands(n, dom[n], *given[n], mode, explicit.get(n), key) for n in dom}
+    s["firm"] = firm_params(rules, request)
+    s["cands"] = {n: [given[n][0]] if n in s["firm"] and given[n][1] == "request" else _cands(n, dom[n], *given[n], mode, explicit.get(n), key) for n in dom}   # a firm value is the asker's decision: used as given, whatever the mode
+    if "ctx" in s["firm"] and given["ctx"][1] == "request" and given["ctx"][0] > trained: s["firm_note"] = f"""context {given["ctx"][0]} is beyond the model's trained {trained // max(1, int(request.get("_slots") or 1))} per request: used as asked"""
     s["sig"] = json.dumps([C, fixed, {n: [c[0], c[-1]] for n, c in s["cands"].items() if n != "ctx"}], sort_keys=True)
     return s
 
@@ -282,7 +307,7 @@ def satisfies(cur: dict, s: dict) -> bool:
     if cur.get("mode") == "OFF" or s["mode"] == "OFF" or c is None: return cur.get("sig") == s["sig"]
     p, g = cur["params"], s["given"]["ctx"][0]
     ngl_ok = p.get("ngl") is None or p.get("ngl") in c["ngl"] or (p.get("ngl") == 99 and s["L"] + 1 in c["ngl"])
-    ctx_ok = g is None or s["mode"] == "ON" or (p.get("ctx") or 0) >= g or cur.get("want_ctx") == g
+    ctx_ok = g is None or (p.get("ctx") or 0) >= g if "ctx" in s.get("firm", ()) else g is None or s["mode"] == "ON" or (p.get("ctx") or 0) >= g or cur.get("want_ctx") == g   # a firm window must really be there; a bound is met by what was planned for it before
     return cur.get("sigc") == s["sigc"] and ngl_ok and ctx_ok and p.get("kv_cache_type") in c["kv_cache_type"] and p.get("ubatch_size") in c["ubatch_size"]
 
 # --- Plan: lexicographic search over the candidate ranges, in goal order ---
@@ -291,7 +316,7 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
     C, rules, given = s["C"], s["rules"], s["given"]
     if s["mode"] == "OFF": return {"mode": "OFF", "model": name, "goals": C["goals"], "experiments": s["exps"], "params": {n: g[0] for n, g in given.items()}, "est": {}, "fits": None, "rules": [], "env": {}, "args": [], "drop": [], "payload": {}, "features": {}, "sig": s["sig"], "notes": ["optimizer OFF - given values used as-is, unset flags left to llama-server defaults"]}
     f, inf, L, kvt, c, cfg = s["cfg"]["fit"], s["info"], s["L"], s["kvt"], s["cands"], s["cfg"]
-    out = {"mode": s["mode"], "model": name, "goals": C["goals"], "experiments": s["exps"], "rules": cfg["ids"], "env": {k: (None if v is None else os.environ.get(k, v)) for k, v in cfg["env"].items()}, "args": cfg["args"], "drop": cfg["drop"], "payload": cfg["payload"], "features": cfg["features"], "sig": s["sig"], "notes": [], "fits": None, "est": {}}
+    out = {"mode": s["mode"], "model": name, "goals": C["goals"], "experiments": s["exps"], "rules": cfg["ids"], "env": {k: (None if v is None else os.environ.get(k, v)) for k, v in cfg["env"].items()}, "args": cfg["args"], "drop": cfg["drop"], "payload": cfg["payload"], "features": cfg["features"], "sig": s["sig"], "notes": [*([f"""set by the request, not tuned: {", ".join(sorted(s["firm"]))}"""] if s.get("firm") else []), *([s["firm_note"]] if s.get("firm_note") else [])], "fits": None, "est": {}}
     if c is None: return {**out, "params": {**{n: g[0] for n, g in given.items()}, **s["fixed"]}, "notes": ["no gguf metadata - nothing optimized, given values used"]}
     share = 1 / max(C["models_expected"], 1)
     vram_b = inf["vram"] * f["gpu_frac"] * share
@@ -301,22 +326,24 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
     if C.get("budget_gb"):
         scale = min(1.0, C["budget_gb"] * GB / max(host_b + vram_b, 1))
         gpu_b, host_b, vram_b = gpu_b * scale, host_b * scale, vram_b * scale
+    if s.get("room_gb") and s["room_gb"] * GB < host_b: host_b = s["room_gb"] * GB; out["notes"].append(f"""system-RAM budget {s["room_gb"]:.1f} GB: what this server could be given now, other stoppable services stopped (the GPU budget is not affected)""")
     learned = _learned(name); bad = learned.get("bad_gpu_gb")
     if bad: gpu_b = min(gpu_b, (bad - f["bad_margin_gb"]) * GB); vram_b = min(vram_b, gpu_b); out["notes"].append(f"GPU budget capped at {gpu_b / GB:.1f} GB by an earlier memory failure - open /api/optimizer/forget to reset")
     bad_ram = learned.get("bad_ram_gb")
     if bad_ram: host_b = min(host_b, (bad_ram - f["bad_margin_gb"]) * GB); out["notes"].append(f"system-RAM budget capped at {host_b / GB:.1f} GB by an earlier OOM kill - open /api/optimizer/forget to reset")
     if s.get("fallback"): out["notes"].append(f"""{fault_steps(name)} GPU fault(s) this boot - fault_ladder applied: {", ".join(s["fallback"])}""")
     wl, kf, pen, slow = model_bytes / (L + 1), rules["kv_factor"], rules["kv_penalty"], f["cpu_layer_slowdown"]
-    fa_set, ratios, ram_ratios, draft = s["fixed"].get("flash_attn") or "auto", learned.get("gpu_ratio", {}), learned.get("ram_ratio", {}), "exp_mtp_spec" in cfg["ids"]
+    fa_set, ratios, ram_ratios, kv_r, draft = s["fixed"].get("flash_attn") or "auto", learned.get("gpu_ratio", {}), learned.get("ram_ratio", {}), float(learned.get("kv_ratio") or 1.0), "exp_mtp_spec" in cfg["ids"]
     out.update(unified=bool(f.get("unified")), draft=draft)
     fa = lambda kv: "off" if fa_set == "off" and kv in rules["full_precision_kv"] else "on"
     def ram(gpu, host, kv): return (host + gpu) * ram_ratios.get(_ratio_key(kv, fa(kv), draft), 1.0) if f.get("unified") else host + max(0, gpu - vram_b)   # system RAM the launch needs
+    kv_gb = lambda ctx, kv: kvt * kf[kv] * ctx * (1 + f.get("draft_kv_frac", 0)) * kv_r   # the KV cache, corrected by what llama-server reported for this model and KV type (measure_kv)
     def cost(ctx, kv, ub, ng):
-        lay, b = wl + kvt / L * kf[kv] * ctx * (1 + f.get("draft_kv_frac", 0)), min(ng, L)
+        lay, b = wl + kv_gb(ctx, kv) / L, min(ng, L)
         comp = (f["compute_base_gb"] + f["compute_per_256_gb"] * ub / 256 + f.get("gpu_extra_gb", 0)) * GB + (s["heads"] * ub * ctx * 4 * f.get("fa_off_factor", 2.0) if fa(kv) == "off" else 0)
         gpu = ((comp if ng else 0) + b * lay + (wl if ng > L else 0)) * ratios.get(_ratio_key(kv, fa(kv), draft), 1.0)
         return gpu, f["host_overhead_gb"] * GB + (L - b) * lay + (0 if ng > L else wl), lay, b
-    best = None
+    best, per = None, {}   # per: the best that fits for each KV type, offered as choices
     for ctx in c["ctx"]:
         for kv in c["kv_cache_type"]:
             for ub in c["ubatch_size"]:
@@ -326,7 +353,9 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
                     gv = {"ctx": ctx, "quality": -pen[kv], "speed": 1e9 / (lay * (b + (L - b) * slow)) * (1 + f["ubatch_bonus"] * math.log2(ub / 128))}
                     k = tuple(gv[g] for g in C["goals"])
                     if best is None or k > best[0]: best = (k, ctx, kv, ub, ng, gpu, host)
+                    if kv not in per or k > per[kv][0]: per[kv] = (k, ctx, kv, ub, ng, gpu, host)
     out["fits"] = best is not None
+    out["choices"] = [{"kv": kv, "ctx": x[1], "ngl": x[4], "of_layers": L, "gpu_gb": round(x[5] / GB, 2), "ram_gb": round(ram(x[5], x[6], kv) / GB, 2), "kv_gb": round(kv_gb(x[1], kv) / GB, 2), "quality_loss": pen[kv], "chosen": best is not None and x[1:5] == best[1:5]} for kv, x in sorted(per.items(), key=lambda i: -rules["kv_order"].index(i[0]))]
     if best is None:
         ctx, kv, ub, ng = c["ctx"][0], c["kv_cache_type"][0], c["ubatch_size"][0], c["ngl"][0]
         gpu, host, _, _ = cost(ctx, kv, ub, ng); best = (None, ctx, kv, ub, ng, gpu, host)
@@ -338,7 +367,7 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
     if "ngl" in cfg["drop"]: out["notes"].append(f"experiment llama_fit: -ngl not passed, llama.cpp fits layers itself (planner would have used {p['ngl']})")
     faults = learned.get("faults", {}).get(fault_key({"params": p, "experiments": s["exps"]}))
     if faults: out["notes"].append(f"{faults} GPU fault(s) recorded earlier with this kv/fa/experiment combination on this node")
-    return {**out, "params": p, "bounds": {n: [x[0], x[-1]] for n, x in c.items()}, "est": {"ctx": ctx, "kv": kv, "ngl": ng, "gpu_gb": round(gpu / GB, 2), "host_gb": round(host / GB, 2), "ram_gb": round(ram(gpu, host, kv) / GB, 2), "gpu_budget_gb": round(gpu_b / GB, 2), "host_budget_gb": round(host_b / GB, 2)}}
+    return {**out, "params": p, "bounds": {n: [x[0], x[-1]] for n, x in c.items()}, "est": {"ctx": ctx, "kv": kv, "ngl": ng, "gpu_gb": round(gpu / GB, 2), "host_gb": round(host / GB, 2), "ram_gb": round(ram(gpu, host, kv) / GB, 2), "gpu_budget_gb": round(gpu_b / GB, 2), "host_budget_gb": round(host_b / GB, 2), "weights_gb": round(model_bytes / GB, 2), "kv_gb": round(kv_gb(ctx, kv) / GB, 2), "kv_checked": "kv_ratio" in learned, "kv_correction": kv_r}}
 
 def cli_args(plan: dict) -> list:
     out, drop = [], set(plan.get("drop", []))

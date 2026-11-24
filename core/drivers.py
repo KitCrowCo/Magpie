@@ -3,9 +3,9 @@
 A driver: {"name", "detect": {"bins", "files"} (present = usable as it is), "requires" (core/hardware.unmet: what no install can fix), "programs": [needed to build], "files": [headers and the like], "system": {manager: [packages that provide those]}, "options": {name: {"default", "hint", "choices"}} (no default = someone must decide before install), "install": [steps], "provides": {name: path}, "env", "credits": {"project", "url", "license"}}.
 Steps: {"pip": [...], "index", "when"} into this module's venv; {"git", "ref", "to", "build": [argv...]}; {"run": argv, "cwd", "when"}; {"each": option, "run": argv}; {"copy": path, "to"}; {"line": text, "file"} (added once); {"fetch": url, "to", "when"}.
 Placeholders: {src} {env} {python} {dir} {jobs} {cpu_level} {gfx} {node_port} {local_key} {opt:name} {loc:name} {bin:name} {link:name}. Changing the machine itself (system packages) needs the owner's yes: setup.allow_system in node.json, the --allow-system flag, or running in a container or on Termux, where the machine is this node's."""
-import collections, os, re, sys, json, time, shutil, asyncio
+import collections, os, re, sys, json, time, shutil, asyncio, subprocess
 from pathlib import Path
-from core import settings, hardware, journal
+from core import settings, hardware, journal, services
 
 def _rec(name: str) -> Path:
     d = settings.STATE / "drivers"
@@ -104,6 +104,13 @@ def when(step: dict, opts: dict) -> bool:
 
 FAILURE = re.compile(r"(\berror:|\bError \d+\b|\bfatal( error)?:|undefined reference|No such file or directory|cannot find|CMake Error|ninja: build stopped|Killed signal|out of memory)", re.I)   # what a failing build step says about its cause
 
+def _git(to: Path) -> list: return ["git", "-c", f"safe.directory={to}"]   # a tree in Magpie's own state folder is trusted whoever owns its files (an earlier install as root or in a container): git's ownership check applies to other folders, and the global git config of whoever runs Magpie is not needed
+
+def _commit(to: Path) -> str:
+    """The source tree's commit and its date, as git tells it."""
+    r = subprocess.run([*_git(to), "log", "-1", "--format=%h %cs"], cwd=to, capture_output=True, text=True)
+    return r.stdout.strip() or f"unknown commit ({r.stderr.strip()[:80]})"
+
 async def _run(argv: list, cwd=None, env: dict = None):
     proc = await asyncio.create_subprocess_exec(*map(str, argv), cwd=cwd, env={**os.environ, "HF_HUB_DISABLE_TELEMETRY": "1", **(env or {})}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     tail, said = collections.deque(maxlen=6), []    # said: the lines a compiler, linker or build tool marks as the failure (each in full, up to 30), so the cause is not lost behind a warning that merely contains the word "error"
@@ -138,9 +145,15 @@ async def _step(step: dict, name: str, d: dict, opts: dict):
     if "git" in step:
         to = settings.STATE / "src" / step["to"]
         to.parent.mkdir(parents=True, exist_ok=True)
+        ref = f(step["ref"]) if step.get("ref") else ""
         if not to.exists():
             yield {"status": f"""fetching {step["git"]}"""}
-            async for p in _run(["git", "clone", "--depth", "1", *(["--branch", f(step["ref"])] if step.get("ref") and step["ref"] != "master" else []), step["git"], to]): yield p
+            async for p in _run(["git", "clone", "--depth", "1", *(["--branch", ref] if ref and ref != "master" else []), step["git"], to]): yield p
+        else:   # installing again brings the kept source tree to the ref (master: the newest), so a rebuild is of current code; local changes in the tree stop it with git's own reason
+            yield {"status": f"""bringing {to.name} to {ref or "the newest"} ({_commit(to)} now)"""}
+            async for p in _run([*_git(to), "fetch", "--depth", "1", "origin", ref or "HEAD"], cwd=to): yield p
+            async for p in _run([*_git(to), "checkout", "--detach", "FETCH_HEAD"], cwd=to): yield p
+        yield {"status": f"""{to.name} at {_commit(to)}"""}
         for b in step.get("build", []):
             yield {"status": " ".join(map(str, f(b)))[:200]}
             async for p in _run(f(b), cwd=to): yield p
@@ -178,10 +191,11 @@ async def install(name: str, spec: dict, wanted: str = "", options: dict = None)
             if when(step, opts):
                 async for p in _step(step, name, d, opts): yield p
         env_dir = settings.STATE / "envs" / name
-        rec = {"driver": d["name"], "options": opts, "provides": fill(d.get("provides", {}), name, d, opts), "env": d.get("env", {}), "python": str(env_dir / "bin" / "python") if env_dir.exists() else sys.executable, "t": round(time.time()), "credits": d.get("credits")}
+        rec = {"driver": d["name"], "options": opts, "provides": fill(d.get("provides", {}), name, d, opts), "env": d.get("env", {}), "python": str(env_dir / "bin" / "python") if env_dir.exists() else sys.executable, "t": round(time.time()), "credits": d.get("credits"), "sources": {s["to"]: _commit(settings.STATE / "src" / s["to"]) for s in d.get("install", []) if "git" in s and when(s, opts)}}
         _rec(name).write_text(json.dumps(rec, indent=1))
         hardware.facts(refresh=True)
         journal.event("module.install", module=name, driver=d["name"], ok=True, options=opts)
+        if old := [s.name for s in services.running() if s.owner == name]: yield {"status": f"""still running the program as it was before: {", ".join(old)} - it starts the new build when it next starts (stop it under Programs running to have that now)"""}
         yield {"status": "success", "driver": d["name"], "done": True}
     except Exception as e:
         journal.event("module.install", module=name, ok=False, error=str(e)[:400])

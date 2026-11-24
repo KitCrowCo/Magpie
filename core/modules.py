@@ -53,7 +53,7 @@ def state_of(name: str) -> str:
 def describe(name: str) -> dict:
     m, st = ALL[name], drivers.state(name)
     d = {"name": name, "label": m["spec"].get("label", name), "state": state_of(name), "provides": m["spec"].get("provides", []), "needs": m["spec"].get("needs", []), "settings": {k: {**v, "value": settings.get(f"{name}.{k}")} for k, v in m["spec"].get("settings", {}).items()}, "error": m["error"], "credits": st.get("credits") or m["spec"].get("credits")}
-    if st: d["installed"] = {k: st.get(k) for k in ("driver", "options", "t")}
+    if st: d["installed"] = {k: st.get(k) for k in ("driver", "options", "t", "sources")}
     if m["spec"].get("drivers"): d["plan"] = drivers.plan(name, m["spec"])
     return d
 

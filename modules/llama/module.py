@@ -1,6 +1,6 @@
 """modules/llama/module.py - llama.cpp as one adapter: chat (vision through a projector file), completion, embeddings and decision models, each on a llama-server of its own that the node's scheduler starts, stops and accounts for.
 The main server is planned per request from the machine and the model (planner.py, optimizer_rules.json) and learns from failures. Its KV state is saved to a ring on disk, its LoRA scales change live. All of its paths under /api/cache, /api/lora and /api/optimizer are kept as they were."""
-import os, re, copy, glob, json, time, shutil, asyncio
+import os, re, copy, glob, json, time, types, shutil, asyncio
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone
@@ -160,9 +160,7 @@ def parallel(model: dict) -> int:
     v = settings.get("llama.parallel", 1)
     return AUTO.get(model["name"]) or int(settings.get("llama.parallel_guess", 4)) if str(v).lower() == "auto" else max(1, int(v))
 
-def _per_slot(body: dict) -> int:
-    o = body.get("options") if isinstance(body.get("options"), dict) else {}
-    return int(o.get("num_ctx") or body.get("num_ctx") or settings.get("llama.parallel_ctx", 8192))
+def _per_slot(body: dict) -> int: return _asked_ctx(body) or int(settings.get("llama.parallel_ctx", 8192))
 
 def auto_fit(model: dict, meta: dict, body: dict) -> int:
     """llama.parallel "auto": the most requests at once (up to llama.parallel_most) for which each still gets the context it asks for (else llama.parallel_ctx), planned within llama.parallel_memory of this node's memory (the rest left for other programs). Kept in AUTO for the listing (a pool's slots) and the load."""
@@ -180,16 +178,31 @@ def auto_fit(model: dict, meta: dict, body: dict) -> int:
     AUTO[model["name"]] = lo
     return lo
 
+def _asked_ctx(body: dict) -> int:
+    """The context a request asked for (options.num_ctx or num_ctx), 0 when it names none."""
+    o = body.get("options") if isinstance(body.get("options"), dict) else {}
+    return int(o.get("num_ctx") or body.get("num_ctx") or 0)
+
 def _scaled(body: dict, n: int) -> dict:
     """A request's options with the context it asks for multiplied by the parallel requests, so the plan (and the memory it holds) covers all of them."""
     o = body.get("options") if isinstance(body.get("options"), dict) else {}
     return {**body, "options": {**o, "num_ctx": int(o["num_ctx"]) * n}} if n > 1 and o.get("num_ctx") else body
 
+def _choice_label(c: dict) -> str: return f"""KV {c["kv"]}: {c["ctx"]} tokens, {min(c["ngl"], c["of_layers"])}/{c["of_layers"]} layers on the GPU - {c["gpu_gb"]} GB GPU, {c["ram_gb"]} GB RAM (KV {c["kv_gb"]} GB){" - chosen" if c["chosen"] else ""}"""   # one way the planner could load a model: the best that fits for this KV type
+def _kv_said(k: dict) -> str: return f"""KV cache checked at the last load: {k["measured_gb"]} GB reported by llama-server against {k["estimated_gb"]} GB estimated ({k["kv"]}, {k["ctx"]} tokens, {k["at"]}) - estimates now corrected by {k["correction"]}""" if k else "KV cache not yet checked against a load of this model: its size is the formula's"
+
+def _since_start(sv: Service, most: int = 4_000_000) -> str:
+    """The service log from its latest start (the "===" line spawn writes) - what llama-server printed while loading."""
+    with open(sv.log, "rb") as f:
+        f.seek(max(0, f.seek(0, 2) - most))
+        t = f.read().decode(errors="replace")
+    return t[t.rfind("\n=== "):]
+
 class MainServer(Service):
     """llama-server for one model with the planner, the KV ring and crash learning around it; one per model, so several models can be up at once as memory allows (the scheduler decides when; this knows how). With llama.parallel it serves several requests at once, each with its share of the context; the KV ring (one saved conversation state) is used only when it serves one at a time."""
     def __init__(self, name: str = "llama:main"):
         super().__init__(name, {"health": "/health", "slots": 1, "stop_timeout_s": 15}, events="llama", owner="llama")
-        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave = None, {}, [], "default", -1, set(), None
+        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check = None, {}, [], "default", -1, set(), None, {}
         self.spec["idle_stop_s"] = 0
 
     def _log_attempt(self, event: str, **extra):
@@ -217,15 +230,24 @@ class MainServer(Service):
         self.status = f"failed ({kind})"
         return kind
 
-    def budget_plan(self, model: dict, meta: dict, body: dict) -> tuple:
-        """(setup, plan) for this request, planned around what the other services on this node hold, for as many requests at once as this model is served with (parallel)."""
+    def budget_plan(self, model: dict, meta: dict, body: dict, n: int = 0) -> tuple:
+        """(setup, plan) for this request, planned around what the other services on this node hold, for n requests at once (default: as many as this model is served with, parallel)."""
         ram, gpu = budget.held_by_others(self.name)
         optim.reserve_external(gpu, ram, "other services on this node")
-        n = parallel(model)
+        n = n or parallel(model)
         body = _scaled(body, n)
-        room = float(body.get("_room_gb") or budget.can_free(services.REG, self.name))   # the most this server could be given now (others stoppable stopped): a context left to the planner is made as large as fits that, not the whole machine, so the estimate never asks for memory the node cannot give
-        s = optim.setup(meta, {"budget_gb": room, **body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n}, model["name"])
+        room = budget.can_free(services.REG, self.name)   # system RAM this server could be given now (others stoppable stopped): bounds the RAM side of the plan only - the GPU's own memory is the planner's
+        s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n, "_ram_room_gb": room}, model["name"])
         return s, optim.plan(model["size"], meta, s, model["name"])
+
+    def slots_plan(self, model: dict, meta: dict, body: dict) -> tuple:
+        """(requests at once, setup, plan) this server starts with for this request - the one answer for loading and for the plan shown before. A firm context (body "firm" naming num_ctx: the portal's decision) is that window for each request, with as many at once as the request's "parallel" (default 1: the run that set it has the server to itself, nothing shares its memory unasked), loaded as asked even when the estimate says it does not fit (the load decides). Otherwise as many at once as parallel allows of which each still gets the window asked for, or parallel_min_ctx."""
+        o = {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}
+        asked, most = _asked_ctx(body), parallel(model)
+        if asked and "ctx" in optim.firm_params(optim.load_rules(), o): return (n := max(1, int(o.get("parallel") or 1))), *self.budget_plan(model, meta, body, n)
+        s, plan = self.budget_plan(model, meta, body, most)
+        p = plan["params"]
+        return (min(most, max(1, int(p.get("ctx") or 0) // max(asked, int(settings.get("llama.parallel_min_ctx", 4096))))) if p.get("ctx") else most), s, plan
 
     def satisfied(self, model: dict, body: dict) -> bool:
         """A running server is reused whenever its configuration sits inside this request's bounds; only a real conflict reloads."""
@@ -242,10 +264,10 @@ class MainServer(Service):
         loras, meta = extract_loras(body), await model_meta(model)
         async with self.lock:
             if str(settings.get("llama.parallel", 1)).lower() == "auto" and not pools.wanted(model["name"]) and model["size"] / 1e9 <= float(settings.get("llama.parallel_max_gb", 10)): print(f"""[OPT] requests at once that fit for {model["name"]}: {await asyncio.to_thread(auto_fit, model, meta, body)}""", flush=True)
-            s, plan = self.budget_plan(model, meta, body)
-            plan["sigc"], plan["want_ctx"] = s["sigc"], s["given"]["ctx"][0]
-            p = plan["params"]
-            n = min(parallel(model), max(1, int(p.get("ctx") or 0) // int(settings.get("llama.parallel_min_ctx", 4096)))) if p.get("ctx") else parallel(model)   # never so many that a request's share of the context falls below parallel_min_ctx
+            n, s, plan = self.slots_plan(model, meta, body)
+            p, asked = plan["params"], _asked_ctx(body)
+            plan["sigc"], plan["want_ctx"] = s["sigc"], asked * n if asked else s["given"]["ctx"][0]   # what satisfied() compares: the request's window times the requests at once this server was started with
+            print(f"""[OPT] {n} request(s) at once, {int(p.get("ctx") or 0) // n} tokens each{f" (asked {asked})" if asked else ""}{"" if plan.get("fits") is not False else " - NOT fitting by the estimate, loaded as asked: the load decides"}""", flush=True)
             if n > 1: plan["features"] = {**plan.get("features", {}), "ring_restore": False}
             print("[OPT] plan:", json.dumps({k: plan[k] for k in ("mode", "goals", "experiments", "rules", "params", "bounds", "est", "fits", "notes") if k in plan}), flush=True)
             lora_files = [os.path.join(lora_dir(), l) for l in loras]
@@ -275,7 +297,7 @@ class MainServer(Service):
                             smoke = await smoke_test(c)
                             print("[OPT] smoke test:", smoke, flush=True)
                             if smoke["ok"] is False: print("[OPT] WARNING degenerate output right after load - suspect flash_attn / kv type / unified memory:", p, plan["env"], flush=True)
-                            if plan["mode"] != "OFF": optim.measure(plan, model["name"], (optim.gpu_used_bytes() - used_before) / 1e9, hardware.rss_gb(self.proc.pid))
+                            if plan["mode"] != "OFF": optim.measure(plan, model["name"], (optim.gpu_used_bytes() - used_before) / 1e9, hardware.rss_gb(self.proc.pid)); self.kv_check = optim.measure_kv(plan, model["name"], _since_start(self))
                             self.status, self.last_use, self.t_up = "up", time.time(), time.time()
                             self.measure((optim.gpu_used_bytes() - used_before) / 1e9)
                             if plan.get("features", {}).get("ring_restore", True):
@@ -390,6 +412,17 @@ class LlamaAdapter(Adapter):
             if not await sv.start(args, optim.node_env(), sig=m["name"]): raise RuntimeError(f"""llama:{role} did not start ({sv.status}): {" | ".join(sv.tail(3))}""")
             sv.measure()
         return {"service": sv, "est_gb": m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), "ram_gb": min(m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), budget.can_free(services.REG, sv.name)), "keep": bool(settings.get(f"llama.roles.{role}.keep", True)), "label": m["name"], "load": load}
+
+    def plan(self, capability: str, model: str, want: dict) -> dict:
+        """What the llama planner would load for this request, without loading: its parts (weights, the KV cache for the context it chose, the rest), where they go (GPU / RAM), the best that fits for each KV type (choices), the last KV size checked against a real load, and the planner's notes. Roles beside the main server keep the default plan."""
+        if self._role(types.SimpleNamespace(capability=capability)) != "main": return super().plan(capability, model, want)
+        m = require_model(self._model_for(types.SimpleNamespace(capability=capability, model=model)))
+        sv = self._main_for(m)
+        n, _, pl = sv.slots_plan(m, model_meta_sync(m), want)
+        e, lease = pl.get("est") or {}, budget.LEASES.get(sv.name) or {}
+        held = sv.running() and lease.get("measured")
+        parts = {"weights": e["weights_gb"], f"""KV cache {e["kv"]} for {e["ctx"]} tokens ({"checked against a load" if e["kv_checked"] else "estimated"})""": e["kv_gb"], "compute buffers and the rest": round(max(0.0, e["gpu_gb"] + e["host_gb"] - e["weights_gb"] - e["kv_gb"]), 2)} if e.get("weights_gb") is not None else {}
+        return {"service": sv.name, "ram_gb": round(lease["ram_gb"] if held else float(e.get("ram_gb") or m["size"] / 1e9), 2), "gpu_gb": round(float(e.get("gpu_gb") or 0), 2), "alone": budget.alone(sv.name, {}), "keep": False, "source": "measured" if held else "estimated", "parts": parts, "chosen": {"ctx": e.get("ctx"), "kv": e.get("kv"), "ngl": e.get("ngl"), "fits_estimate": pl.get("fits"), "at_once": n, "per_request": int(e.get("ctx") or 0) // n}, "choices": [{**c, "label": _choice_label(c)} for c in pl.get("choices", [])], "checked": _kv_said(sv.kv_check or optim.kv_last(m["name"])), "loads_as": f"""{n} request(s) at once, {int(e.get("ctx") or 0) // n} tokens of context each{"" if pl.get("fits") is not False else " - does not fit by the estimate; loaded as asked, the load decides"}""", "notes": pl.get("notes", [])}
 
     def _main_for(self, m: dict) -> MainServer:
         """The server of this model: the first model has the name llama:main (as before), each other its own (llama:<model>), so different models can be up side by side; the scheduler stops one to make room when memory is short."""
