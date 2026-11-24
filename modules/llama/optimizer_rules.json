@@ -27,7 +27,7 @@
   },
   "constraints": {
     "mode": {"type": "str", "env": "LLAMA_OPTIMIZE", "request_keys": ["optimize"], "default": "UPPER"},
-    "goals": {"type": "list", "env": "LLAMA_GOALS", "request_keys": [], "default": ["ctx", "quality", "speed"]},
+    "goals": {"type": "list", "env": "LLAMA_GOALS", "request_keys": ["goals"], "default": ["ctx", "quality", "speed"]},
     "reserve_gb": {"type": "float", "env": "LLAMA_RESERVE_GB", "request_keys": ["reserve_gb"], "default": 3},
     "models_expected": {"type": "int", "env": "LLAMA_MODELS_EXPECTED", "request_keys": [], "default": 1},
     "budget_gb": {"type": "float", "env": "LLAMA_BUDGET_GB", "request_keys": ["budget_gb"], "default": null},

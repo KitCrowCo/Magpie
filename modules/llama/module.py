@@ -223,7 +223,8 @@ class MainServer(Service):
         optim.reserve_external(gpu, ram, "other services on this node")
         n = parallel(model)
         body = _scaled(body, n)
-        s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n}, model["name"])
+        room = float(body.get("_room_gb") or budget.can_free(services.REG, self.name))   # the most this server could be given now (others stoppable stopped): a context left to the planner is made as large as fits that, not the whole machine, so the estimate never asks for memory the node cannot give
+        s = optim.setup(meta, {"budget_gb": room, **body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n}, model["name"])
         return s, optim.plan(model["size"], meta, s, model["name"])
 
     def satisfied(self, model: dict, body: dict) -> bool:

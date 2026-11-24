@@ -1,6 +1,6 @@
 """core/pools.py - one standing name served by several machines (D-12 in claude/data/decisions.md, I-78 in claude/data/issues.md).
 A pool is a node setting, written by the portal from its own pools (Corvid spread_view.py): pools.<name> = {"candidates": [{"source": "" for this node or a remote source's name, "model": the name there, "slots": requests it takes at once (absent: as many as that machine says it serves the model with, its listing's "slots"), "enabled": true}], "class": "interactive" | "normal" | "background", "tags": [...], "portal": the portal's version of the definition (so the portal sees which machines hold its current one)}.
-A program on this node names "pool~<name>" as its model (a knowledge server is given it through its group's standing name). Each request is sent, as it arrives, to a candidate that can do what the request asks (chat, embed, ...) with the fewest requests here per slot, and carries the pool's class as its priority to wherever it runs (a remote candidate's node applies the same class rules to it). So one pool may hold chat and embedding models together (an ingestion pool): a knowledge server given it for both gets each request answered by a member that does that.
+A program on this node names "pool~<name>" as its model (a knowledge server is given it through its group's standing name). Each request is sent, as it arrives, to a candidate that can do what the request asks (chat, embed, ...) where it would finish first (its requests here per slot, times how long one has taken there lately: took_s), and carries the pool's class as its priority to wherever it runs (a remote candidate's node applies the same class rules to it). So one pool may hold chat and embedding models together (an ingestion pool): a knowledge server given it for both gets each request answered by a member that does that.
 A candidate of this node with its own "slots" asks that many requests at once of the model here: wanted() is what its program serves it with (llama: parallel slots), whatever the machine's general rule says.
 Classes: interactive is priority 1, normal 0, background -1. The scheduler (core/jobs.py) runs a background request only while no other request waits for the same program, and only up to scheduler.background_share of that program's slots (0 pauses background work; what is running finishes)."""
 from core import settings, jobs
@@ -20,12 +20,19 @@ def wanted(model: str) -> int: return max((int(c.get("slots") or 0) for p in _po
 def load(model: str) -> int: return sum(1 for j in jobs.JOBS.values() if j.model == model)   # requests here for that model, waiting or running
 
 def pick(name: str, capability: str = "") -> dict:
-    """What "pool~<name>" stands for, for one request of capability now: {"model": of the candidates that do it, the one with the fewest requests per slot (ties: the first listed), "priority": the pool's class}."""
+    """What "pool~<name>" stands for, for one request of capability now: {"model": of the candidates that do it, the one where it would finish first (ties: the first listed), "priority": the pool's class}."""
     p, have = _pools().get(name), _listing()
     if not p or not _live(p): raise KeyError(f"""no pool {name!r} with an enabled candidate on this node (pools: {", ".join(sorted(_pools())) or "none"}) - the portal sends pools to the machines (Settings, Operations, Resource pools)""")
     if not (able := _able(p, capability, have)): raise KeyError(f"""pool {name!r} has no member that does {capability} as this node lists them now: {", ".join(f"{routed(c)} ({', '.join(sorted(_caps(c, have))) or 'not listed here yet'})" for c in _live(p))}""")
-    best = min((load(routed(c)) / slots(c, have), i, routed(c)) for i, c in enumerate(able))
+    took = {routed(c): took_s(routed(c), capability) for c in able}
+    guess = min((t for t in took.values() if t), default=1.0)   # a member not measured yet is taken to be as quick as the quickest: it gets work, and so a measure
+    best = min(((load(routed(c)) // slots(c, have) + 1) * (took[routed(c)] or guess), i, routed(c)) for i, c in enumerate(able))
     return {"model": best[2], "priority": CLASS_PRIORITY.get(p.get("class", "normal"), 0)}
+
+def took_s(model: str, capability: str = "", last: int = 20) -> float:
+    """How long a request of this kind took on this member lately (working time, the wait before it left out; mean of its last served ones), 0 when none has finished yet. A pool sends each request where it would finish first - its queue per slot times this - so a slower machine gets less of a flood instead of an equal share that holds everyone up."""
+    t = [d["seconds"] - (d.get("wait_s") or 0) for d in reversed(jobs.DONE) if d["model"] == model and d["outcome"] == "served" and (not capability or d["kind"] == capability)][:last]
+    return sum(t) / len(t) if t else 0.0
 
 def capacity(name: str, capability: str = "") -> int:
     have = _listing()
