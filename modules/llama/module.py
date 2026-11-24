@@ -483,7 +483,7 @@ class LlamaAdapter(Adapter):
         session = extract_session(body)
         sv.session = session
         if sv.autosave and not sv.autosave.done(): sv.autosave.cancel()
-        extra = {"cache_prompt": bool(opt(body, "cache_prompt", True)), **sv.plan.get("payload", {})}
+        extra, seen = {"cache_prompt": bool(opt(body, "cache_prompt", True)), "timings_per_token": True, **sv.plan.get("payload", {})}, _watch(job, sv)
         gb, ram = sv.plan.get("est", {}).get("gpu_gb", 0), sv.plan.get("est", {}).get("ram_gb", 0)
         features = sv.plan.get("features", {})
         stall = features.get("stall_s") or (INFER_TIMEOUT_S if body.get("stream") is False else None)
@@ -491,7 +491,7 @@ class LlamaAdapter(Adapter):
         for attempt in range(3):
             got = False
             try:
-                gen = oai.chat_events(sv.client(), body, CHAT, extra, stall) if job.capability == "chat" else _generate_events(sv, body, extra, stall)
+                gen = oai.chat_events(sv.client(), body, CHAT, extra, stall, on_raw=seen) if job.capability == "chat" else _generate_events(sv, body, extra, stall, seen)
                 async for ev in gen:
                     if ev["type"] in ("text", "thinking", "tool_calls"): got = True
                     if ev["type"] == "usage": _log_stats(job.capability, name, ev)
@@ -519,12 +519,26 @@ class LlamaAdapter(Adapter):
                 optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
                 raise
 
-async def _generate_events(sv, body: dict, extra: dict, stall):
+def _watch(job, sv):
+    """A reader of llama-server's per-token timings as a request streams (timings_per_token): the request's context in tokens - reused from the cache, read, written - against its share of the server's window, and the KV memory that context takes (the plan's KV estimate per token, corrected by measure_kv). Kept on the job, shown with each request."""
+    e = sv.plan.get("est") or {}
+    per, per_tok = int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots), float(e.get("kv_gb") or 0) / max(1, int(e.get("ctx") or 0))
+    job.record["ctx"] = {"used": 0, "cached": 0, "of": per, "gb": 0.0}
+    def seen(line: str):
+        if '"timings"' not in line: return
+        try: t = json.loads(line[6:]).get("timings") or {}
+        except json.JSONDecodeError: return
+        n = int(t.get("cache_n") or 0) + int(t.get("prompt_n") or 0) + int(t.get("predicted_n") or 0)
+        job.record["ctx"] = {"used": n, "cached": int(t.get("cache_n") or 0), "of": per, "gb": round(n * per_tok, 2)}
+    return seen
+
+async def _generate_events(sv, body: dict, extra: dict, stall, on_raw=None):
     t0, chunks, timings, parser = time.time(), 0, {}, oai.StreamThinkParser()
     o = body.get("options") if isinstance(body.get("options"), dict) else {}
     t = CHAT["options"]
     full = ""
     async for line in oai.lines(sv.client(), "/completion", {"prompt": body.get("prompt", ""), "stream": True, **{t[k]: v for k, v in o.items() if k in t and v is not None}, **extra}, stall):
+        if on_raw: on_raw(line)
         if not line.startswith("data: "): continue
         try: d = json.loads(line[6:].strip())
         except json.JSONDecodeError: continue

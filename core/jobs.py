@@ -34,7 +34,7 @@ class Job:
         self.pieces, self.timings, self.service, self.need, self.cancelled, self.result, self.record, self.granted, self.wait_load, self.background, self.holds_slot = 0, {}, None, None, False, None, {}, asyncio.Event(), None, False, False
         JOBS[self.id] = self
 
-    def public(self) -> dict: return {"id": self.id, "capability": self.capability, "kind": self.capability, "adapter": self.adapter.name, "model": self.model, "session": self.session, "phase": self.phase, "priority": self.priority, "age_s": round(time.time() - self.t0, 1), "service": self.service.name if self.service else None, "timings": self.timings, "progress": self.record.get("progress"), "out_n": self.out_n, **({"live_tps": round(self.out_n / max(time.time() - self.t_first, 0.001), 1)} if self.t_first and self.out_n else {})}
+    def public(self) -> dict: return {"id": self.id, "capability": self.capability, "kind": self.capability, "adapter": self.adapter.name, "model": self.model, "session": self.session, "phase": self.phase, "priority": self.priority, "age_s": round(time.time() - self.t0, 1), "service": self.service.name if self.service else None, "timings": self.timings, "progress": self.record.get("progress"), "out_n": self.out_n, "ctx": self.record.get("ctx"), **({"live_tps": round(self.out_n / max(time.time() - self.t_first, 0.001), 1)} if self.t_first and self.out_n else {})}
 
 # --- Running one job ---
 

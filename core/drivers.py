@@ -104,7 +104,16 @@ def when(step: dict, opts: dict) -> bool:
 
 FAILURE = re.compile(r"(\berror:|\bError \d+\b|\bfatal( error)?:|undefined reference|No such file or directory|cannot find|CMake Error|ninja: build stopped|Killed signal|out of memory)", re.I)   # what a failing build step says about its cause
 
-def _git(to: Path) -> list: return ["git", "-c", f"safe.directory={to}"]   # a tree in Magpie's own state folder is trusted whoever owns its files (an earlier install as root or in a container): git's ownership check applies to other folders, and the global git config of whoever runs Magpie is not needed
+async def _update_tree(to: Path, ref: str):
+    """Brings a kept source tree to the ref (master: the newest), so installing again builds current code. Changed tracked files are set aside as a git stash first (git stash list / pop in the tree brings them back)."""
+    yield {"status": f"""bringing {to.name} to {ref or "the newest"} ({_commit(to)} now)"""}
+    async for p in _run([*_git(to), "fetch", "--depth", "1", "origin", ref or "HEAD"], cwd=to): yield p
+    if subprocess.run([*_git(to), "status", "--porcelain", "--untracked-files=no"], cwd=to, capture_output=True, text=True).stdout.strip():
+        yield {"status": f"""{to.name} has changed files - kept aside as a git stash ("magpie update {time.strftime("%Y-%m-%d %H:%M")}"; git stash list in {to})"""}
+        async for p in _run([*_git(to), "stash", "push", "-m", f"""magpie update {time.strftime("%Y-%m-%d %H:%M")}"""], cwd=to): yield p
+    async for p in _run([*_git(to), "checkout", "--detach", "FETCH_HEAD"], cwd=to): yield p
+
+def _git(to: Path) -> list: return ["git", "-c", f"safe.directory={to}", "-c", "core.fileMode=false"]   # a tree in Magpie's own state folder is trusted whoever owns its files (an earlier install as root or in a container), and file-mode changes from an owner or permission change are not counted as changes; the global git config of whoever runs Magpie is not needed
 
 def _commit(to: Path) -> str:
     """The source tree's commit and its date, as git tells it."""
@@ -146,13 +155,16 @@ async def _step(step: dict, name: str, d: dict, opts: dict):
         to = settings.STATE / "src" / step["to"]
         to.parent.mkdir(parents=True, exist_ok=True)
         ref = f(step["ref"]) if step.get("ref") else ""
+        if to.exists():
+            try:
+                async for p in _update_tree(to, ref): yield p
+            except RuntimeError as e:   # a tree git cannot bring forward (changes it will not set aside, a broken shallow history): kept under another name, never removed, and fetched again whole
+                old = to.with_name(f"""{to.name}.before-{time.strftime("%Y%m%d-%H%M%S")}""")
+                to.rename(old)
+                yield {"status": f"""{to.name} could not be brought forward in place ({str(e)[:240]}) - the old tree is kept as {old} (remove it yourself once the new build runs) and {to.name} is fetched again"""}
         if not to.exists():
             yield {"status": f"""fetching {step["git"]}"""}
             async for p in _run(["git", "clone", "--depth", "1", *(["--branch", ref] if ref and ref != "master" else []), step["git"], to]): yield p
-        else:   # installing again brings the kept source tree to the ref (master: the newest), so a rebuild is of current code; local changes in the tree stop it with git's own reason
-            yield {"status": f"""bringing {to.name} to {ref or "the newest"} ({_commit(to)} now)"""}
-            async for p in _run([*_git(to), "fetch", "--depth", "1", "origin", ref or "HEAD"], cwd=to): yield p
-            async for p in _run([*_git(to), "checkout", "--detach", "FETCH_HEAD"], cwd=to): yield p
         yield {"status": f"""{to.name} at {_commit(to)}"""}
         for b in step.get("build", []):
             yield {"status": " ".join(map(str, f(b)))[:200]}
