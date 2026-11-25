@@ -1,6 +1,6 @@
 """modules/llama/module.py - llama.cpp as one adapter: chat (vision through a projector file), completion, embeddings and decision models, each on a llama-server of its own that the node's scheduler starts, stops and accounts for.
 The main server is planned per request from the machine and the model (planner.py, optimizer_rules.json) and learns from failures. Its KV state is saved to a ring on disk, its LoRA scales change live. All of its paths under /api/cache, /api/lora and /api/optimizer are kept as they were."""
-import os, re, copy, glob, json, time, types, shutil, asyncio
+import os, re, copy, glob, json, time, types, shutil, signal, asyncio
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone
@@ -26,6 +26,8 @@ def crash_log() -> str: return str(settings.location("logs") / "llama_launches.j
 def trajectory_log() -> str: return str(settings.location("logs") / "draft_trajectories.jsonl")
 FILE_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S", 22: "IQ3_XS", 23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL", 26: "IQ3_S", 27: "IQ3_M", 28: "IQ2_S", 29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0", 37: "TQ2_0", 38: "MXFP4"}   # llama.h LLAMA_FTYPE ids as recalled; unknown ids show as the number, and bpw (measured) is authoritative either way
 LAST_CRASH, LAST_RESTORE, SPEED = {}, {}, {}   # SPEED: {"model", "ms"}: the main model's last milliseconds per generated token
+def _crash_file() -> Path: return settings.STATE / "llama_last_crash.json"   # the last crash, kept across restarts of the node
+def last_crash() -> dict: return LAST_CRASH or (json.loads(_crash_file().read_text()) if _crash_file().exists() else {})
 A: dict = {"adapter": None}
 
 def _now(): return datetime.now(timezone.utc).isoformat()
@@ -139,7 +141,32 @@ def classify_exit(tail: list, returncode: int = 0, oom_killed: bool = False) -> 
     t = "\n".join(tail).lower()
     if any(k in t for k in ("out of memory", "failed to allocate", "unable to allocate", "std::bad_alloc", "alloc_buffer", "outofdevicememory", "out_of_device_memory", "erroroutofhostmemory")): return "memory"   # the last three: Vulkan's own names for it (vk::OutOfDeviceMemoryError, VK_ERROR_OUT_OF_DEVICE_MEMORY)
     if any(k in t for k in ("rocm error", "invalid device function", "hiperror", "illegal memory access", "hsa_status", "gpu hang", "hw exception")): return "gpu_fault"
-    return "killed" if returncode == -9 else "unknown"
+    if "unknown model architecture" in t or "unknown architecture" in t: return "unsupported"   # this build of llama.cpp does not know the model yet: a newer build may
+    return {-9: "killed", 137: "killed", -15: "stopped", 143: "stopped", -11: "crashed", 139: "crashed", -6: "aborted", 134: "aborted", -4: "illegal_instruction", 132: "illegal_instruction"}.get(returncode, "unknown")   # 128 + signal: the code a shell wrapper (a contained program) reports for a signal   # by how the process ended, when its output names no reason
+EXIT_HINT = {"node_stopping": "the node was shutting down (a restart or an update) and stopped it while it loaded - not a fault of the model; it loads again when next asked", "killed": "killed from outside (SIGKILL) without an out-of-memory record: the node stopping it, a person, or a supervisor", "unsupported": "this llama.cpp build does not know the model's architecture: Update its programs (Settings > Machines) brings llama.cpp to its newest; some new models need a build that is not merged yet", "crashed": "llama-server crashed (segmentation fault) without saying why: often a model this build reads wrongly, or the GPU driver", "aborted": "llama-server stopped itself (an assertion): the lines before it usually name the check", "illegal_instruction": "the build uses processor instructions this machine lacks: install again on this machine"}
+
+async def _settle(most_s: float = 30.0) -> float:
+    """Waits until the system's free RAM stops rising (a killed process gives its memory back over seconds), at most most_s; answers the free RAM then."""
+    a, t0 = hardware.mem_avail_gb(), time.time()
+    while time.time() - t0 < most_s:
+        await asyncio.sleep(1.0)
+        if abs((b := hardware.mem_avail_gb()) - a) < 0.2: return b
+        a = b
+    return a
+
+def _held_now() -> str:
+    """Who holds this machine's memory now: each program this node runs (its lease), and the rest of the machine (the operating system, other programs, a process still freeing its memory)."""
+    run = [(s.name, (budget.LEASES.get(s.name) or {}).get("ram_gb", 0.0)) for s in services.running()]
+    rest = hardware.facts()["ram_gb"] - hardware.mem_avail_gb() - sum(g for _, g in run)
+    return ", ".join([*(f"{n} {g:.1f} GB" for n, g in run if g), f"outside this node's programs {max(0.0, rest):.1f} GB"])
+
+def _too_far_over(plan: dict) -> str:
+    """A start the estimate puts far beyond what the machine has (more than llama.overcommit_gb, default 1, over its system-RAM budget) is not made: on a machine whose GPU memory is system RAM such a load stalls the whole machine instead of failing. Within that margin the estimate only warns and the load decides. Answers the reason with what holds the memory, or ""."""
+    e, margin = plan.get("est") or {}, float(settings.get("llama.overcommit_gb", 1))
+    if plan.get("fits") is not False or not e.get("ram_gb") or e["ram_gb"] - e.get("host_budget_gb", 0) <= margin: return ""
+    return f"""not started: {plan.get("model")} at context {e.get("ctx")} needs about {e["ram_gb"]} GB of system RAM ({e.get("gpu_gb")} GB on the GPU) and this machine can give it {e.get("host_budget_gb")} GB now (GPU {e.get("gpu_budget_gb")} GB). Holding memory: {_held_now()}. A load this far over can stall the whole machine. Free memory (stop what holds it), lower the context window, or raise llama.overcommit_gb in node.json to try anyway."""
+
+def _exit_said(proc, tail: list) -> str: return f"""exit {proc.returncode}{" (" + signal.Signals(-proc.returncode).name + ")" if proc.returncode is not None and proc.returncode < 0 and -proc.returncode in signal.valid_signals() else ""}; its last lines: {" | ".join(l.strip() for l in tail[-3:] if l.strip()) or "none"}"""   # how it ended and what it said last, so the reason is shown where the failure is
 
 async def smoke_test(c: httpx.AsyncClient) -> dict:
     """Generates a few tokens right after load; a degenerate answer (almost no distinct characters) flags a bad flag combination before a real request hits it."""
@@ -218,15 +245,17 @@ class MainServer(Service):
 
     def note_exit(self, name: str, gb: float, kind: str = "") -> str:
         """Records why llama-server died. memory lowers the planner's GPU budget, memory_host its system-RAM budget; a kernel fault is counted per config and per boot; killed and unknown are only logged."""
-        tail, proc = self.tail(40), self.proc
-        kind = kind or classify_exit(tail, proc.returncode, self.oom_before >= 0 and _oom_kills() > self.oom_before)
+        tail, proc = self.tail(120), self.proc
+        kind = kind or ("node_stopping" if services.STOPPING["now"] else classify_exit(tail, proc.returncode, self.oom_before >= 0 and _oom_kills() > self.oom_before))
         LAST_CRASH.clear()
-        LAST_CRASH.update({"t": _now(), "model": name, "returncode": proc.returncode, "kind": kind, "params": self.plan.get("params"), "est": self.plan.get("est"), "experiments": self.plan.get("experiments"), "env": self.plan.get("env"), "tail": tail})
+        LAST_CRASH.update({"t": _now(), "model": name, "returncode": proc.returncode, "kind": kind, "hint": EXIT_HINT.get(kind, ""), "mode": self.plan.get("mode"), "params": self.plan.get("params"), "est": self.plan.get("est"), "notes": self.plan.get("notes"), "experiments": self.plan.get("experiments"), "env": self.plan.get("env"), "tail": tail})
         print(f"[OPT] llama-server exited rc={proc.returncode} classified={kind} - details at /api/optimizer/last_crash", flush=True)
         self._log_attempt("crash", kind_=kind, returncode=proc.returncode)
-        if kind == "memory": optim.mark(name, "bad", gb)
+        if kind == "memory" and (learned := optim.measure_compute(self.plan, name, _since_start(self))): LAST_CRASH["learned"] = {"compute": learned}
+        elif kind == "memory": optim.mark(name, "bad", gb)   # a compute buffer refused is learned at its real size; only an unexplained memory death lowers the GPU budget
         elif kind == "memory_host": optim.mark(name, "bad_host", gb, ram_gb=self.plan.get("est", {}).get("ram_gb", 0))
         elif kind in ("gpu_fault", "stall"): optim.mark(name, "fault", gb, optim.fault_key(self.plan))
+        _crash_file().write_text(json.dumps(LAST_CRASH, indent=1))   # after what was learned from it is added
         self.status = f"failed ({kind})"
         return kind
 
@@ -237,7 +266,7 @@ class MainServer(Service):
         n = n or parallel(model)
         body = _scaled(body, n)
         room = budget.can_free(services.REG, self.name)   # system RAM this server could be given now (others stoppable stopped): bounds the RAM side of the plan only - the GPU's own memory is the planner's
-        optim.gpu_room(None if (free := optim.gpu_free_gb()) is None else free + ((budget.LEASES.get(self.name) or {}).get("gpu_gb", 0.0) if self.alive() else 0.0))   # the GPU side bounded by what the GPU has free now, plus what this server holds itself (freed when it reloads)
+        optim.gpu_room(None if (free := optim.gpu_free_gb(room)) is None else free + ((budget.LEASES.get(self.name) or {}).get("gpu_gb", 0.0) if self.alive() else 0.0))   # the GPU side bounded by what the GPU has free now, plus what this server holds itself (freed when it reloads)
         s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n, "_ram_room_gb": room}, model["name"])
         return s, optim.plan(model["size"], meta, s, model["name"])
 
@@ -271,6 +300,7 @@ class MainServer(Service):
             print(f"""[OPT] {n} request(s) at once, {int(p.get("ctx") or 0) // n} tokens each{f" (asked {asked})" if asked else ""}{"" if plan.get("fits") is not False else " - NOT fitting by the estimate, loaded as asked: the load decides"}""", flush=True)
             if n > 1: plan["features"] = {**plan.get("features", {}), "ring_restore": False}
             print("[OPT] plan:", json.dumps({k: plan[k] for k in ("mode", "goals", "experiments", "rules", "params", "bounds", "est", "fits", "notes") if k in plan}), flush=True)
+            if (over := _too_far_over(plan)): raise HTTPException(status_code=507, detail=over)
             lora_files = [os.path.join(lora_dir(), l) for l in loras]
             if missing := [l for l in lora_files if not os.path.exists(l)]: raise HTTPException(status_code=404, detail=f"LoRA file(s) not found: {missing}")
             o = body.get("options") if isinstance(body.get("options"), dict) else {}
@@ -292,13 +322,16 @@ class MainServer(Service):
                         await asyncio.sleep(0.5)
                         kind = self.note_exit(model["name"], plan.get("est", {}).get("gpu_gb", 0))
                         if kind in ("memory", "memory_host") and not _replanned: replan = True; break   # the budget just learned from this death changes the next plan: one automatic retry
-                        raise HTTPException(status_code=500, detail=f"llama-server exited during startup ({kind}) - see /api/optimizer/last_crash")
+                        raise HTTPException(status_code=500, detail=f"""llama-server exited during startup ({kind}{": " + EXIT_HINT[kind] if kind in EXIT_HINT else ""}) - {_exit_said(self.proc, self.tail(40))} - full output at /api/optimizer/last_crash""")
                     try:
                         if (await c.get("/health")).status_code == 200:
                             smoke = await smoke_test(c)
                             print("[OPT] smoke test:", smoke, flush=True)
                             if smoke["ok"] is False: print("[OPT] WARNING degenerate output right after load - suspect flash_attn / kv type / unified memory:", p, plan["env"], flush=True)
-                            if plan["mode"] != "OFF": optim.measure(plan, model["name"], (optim.gpu_used_bytes() - used_before) / 1e9, hardware.rss_gb(self.proc.pid)); self.kv_check = optim.measure_kv(plan, model["name"], _since_start(self))
+                            if plan["mode"] != "OFF":
+                                optim.measure(plan, model["name"], (optim.gpu_used_bytes() - used_before) / 1e9, hardware.rss_gb(self.proc.pid))
+                                self.kv_check = optim.measure_kv(plan, model["name"], _since_start(self))
+                                optim.measure_compute(plan, model["name"], _since_start(self))
                             self.status, self.last_use, self.t_up = "up", time.time(), time.time()
                             self.measure((optim.gpu_used_bytes() - used_before) / 1e9)
                             if plan.get("features", {}).get("ring_restore", True):
@@ -312,7 +345,7 @@ class MainServer(Service):
             if not replan:
                 await self.kill("no answer during startup")
                 raise HTTPException(status_code=500, detail="llama-server timed out during startup")
-        print("[OPT] startup died from memory exhaustion - replanning once under the budget just learned", flush=True)
+        print(f"""[OPT] startup died from memory exhaustion - waiting for its memory to come back, then replanning once under the budget just learned (RAM free {await _settle():.1f} GB)""", flush=True)
         await self.load(model, body, session, _replanned=True)
 
     def on_exit(self):
@@ -370,7 +403,7 @@ async def _autosave_after_idle(sv: MainServer, session: str):
 
 # --- The adapter ---
 
-CHAT = {"options": {"num_predict": "n_predict", "temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p", "repeat_penalty": "repeat_penalty", "presence_penalty": "presence_penalty", "frequency_penalty": "frequency_penalty", "seed": "seed", "stop": "stop"}, "think": {"field": "chat_template_kwargs.enable_thinking", "map": {"false": False, "off": False, "none": False, "": False, "0": False}, "else": True}, "tools": "native"}
+CHAT = {"options": {"num_predict": "n_predict", "temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p", "repeat_penalty": "repeat_penalty", "presence_penalty": "presence_penalty", "frequency_penalty": "frequency_penalty", "seed": "seed", "stop": "stop"}, "think": {"field": "chat_template_kwargs.enable_thinking", "map": {"false": False, "off": False, "none": False, "": False, "0": False}, "else": True}, "effort_field": "chat_template_kwargs.reasoning_effort", "tools": "native"}
 
 class LlamaAdapter(Adapter):
     journal_family = "llama"
@@ -383,7 +416,7 @@ class LlamaAdapter(Adapter):
 
     def models(self) -> list: return [{**tags_entry(m), "capabilities": _caps(m), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]
 
-    def status(self) -> dict: return {"server_bin": server_bin(), "main_speed": SPEED, "last_crash": {k: LAST_CRASH.get(k) for k in ("t", "model", "kind")} if LAST_CRASH else None}
+    def status(self) -> dict: return {"server_bin": server_bin(), "main_speed": SPEED, "last_crash": {k: last_crash().get(k) for k in ("t", "model", "kind")} if last_crash() else None}
 
     # --- Which server a job needs ---
 
@@ -644,7 +677,7 @@ async def optimizer_clear_ring(request):
     return {"status": "success", "removed": n}
 
 @router.get("/api/optimizer/last_crash")
-async def optimizer_last_crash(request): return LAST_CRASH or {"note": "no crash recorded since this node started"}
+async def optimizer_last_crash(request): return last_crash() or {"note": "no crash recorded on this node"}
 
 @router.get("/api/optimizer/log")
 async def optimizer_log(request): return {"tail": _main().tail(int(request.query_params.get("n", 80)))}
@@ -653,7 +686,7 @@ async def optimizer_log(request): return {"tail": _main().tail(int(request.query
 async def optimizer_learned(request):
     """What the planner learned from failures, per model (GPU and RAM budgets capped by earlier deaths, faults counted per boot, measured corrections), where its rules are, and how many launches the launch log holds. Learned state resets by itself when the machine or the rules change; /api/optimizer/forget resets it by hand."""
     log = crash_log()
-    return {"learned": {k: v for k, v in optim._db().items() if k != "_sig"}, "rules": str(optim.RULES_PATH), "rules_from": "OPTIMIZER_RULES" if os.getenv("OPTIMIZER_RULES") else "shipped with the module", "launch_log": log, "launches": sum(1 for _ in open(log)) if os.path.exists(log) else 0, "last_crash": LAST_CRASH or {}}
+    return {"learned": {k: v for k, v in optim._db().items() if k != "_sig"}, "rules": str(optim.RULES_PATH), "rules_from": "OPTIMIZER_RULES" if os.getenv("OPTIMIZER_RULES") else "shipped with the module", "launch_log": log, "launches": sum(1 for _ in open(log)) if os.path.exists(log) else 0, "last_crash": last_crash()}
 
 @router.post("/api/optimizer/clear_log")
 async def optimizer_clear_log(request):

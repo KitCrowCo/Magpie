@@ -77,10 +77,15 @@ async def _set(request, name: str):
     return {"name": name, "set": True, "to": str(_at(rec, name))}
 
 async def _remove(request, name: str):
-    """?confirm=1: the download is stopped if under way, and the file it brought (and its unfinished part) deleted. Only what this module brought."""
+    """?confirm=1: the download is stopped if under way, and the file it brought (and its unfinished part) deleted. Only what this module brought. ?forget=1 instead: only the record goes (the list line); the file stays where it is, as any other model file."""
     if not request.query_params.get("confirm"): raise HTTPException(status_code=400, detail="send ?confirm=1")
     known = _known()
     if name not in known: raise HTTPException(status_code=404, detail=f"no download named {name}")
+    if request.query_params.get("forget"):
+        if name in LIVE: raise HTTPException(status_code=409, detail=f"{name} is still being downloaded: stop it (which deletes its part) or let it finish, then forget it")
+        _keep({k: v for k, v in _known().items() if k != name})
+        journal.event("download.forgotten", name=name, path=str(_at(known[name], name)), by=request.state.key.get("name", ""))
+        return {"forgotten": name, "file_kept": str(_at(known[name], name))}
     if name in LIVE: LIVE[name]["task"].cancel()
     dest = _at(known[name], name)
     for f in (dest, dest.with_name(dest.name + ".part")): f.unlink(missing_ok=True)

@@ -3,7 +3,7 @@ A capability not listed passes through as it is and shows as uncontracted under 
 from core.http import HTTPException
 
 CONTRACT = {
- "chat": {"stream": True, "request": ["model", "messages"], "optional": ["tools", "think", "options", "stream"]},
+ "chat": {"stream": True, "request": ["model", "messages"], "optional": ["tools", "think", "reasoning_effort", "options", "stream"]},   # reasoning_effort: a level (none ... max) for models whose chat template takes one
  "generate": {"stream": True, "request": ["model", "prompt"], "optional": ["options", "stream"]},
  "embed": {"request": ["model", "input"], "result": ["embeddings"]},
  "rerank": {"request": ["query", "documents"], "optional": ["model", "top_n"], "result": ["results"]},

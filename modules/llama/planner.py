@@ -85,12 +85,12 @@ def info(refresh: bool = False) -> dict:
     if refresh or not _INFO: _INFO = _probe(load_rules())
     return _INFO
 
-def gpu_free_gb():
-    """GPU memory free now on amdgpu cards: VRAM not in use plus GTT not in use, GTT taken no larger than the kernel's TTM page limit. None where the counters are missing (another vendor, Windows, a Mac): the plan then keeps its own GPU budget."""
+def gpu_free_gb(ram_avail_gb: float = None):
+    """GPU memory free now on amdgpu cards: VRAM not in use plus GTT not in use, GTT taken no larger than the kernel's TTM page limit and - GTT being ordinary system RAM the GPU may map - no larger than the RAM free now (ram_avail_gb), so the GPU side and the RAM side of a plan are not both promised the same free memory. None where the counters are missing (another vendor, Windows, a Mac): the plan then keeps its own GPU budget."""
     cards = [d for d in glob.glob("/sys/class/drm/card[0-9]/device") if _read(f"{d}/vendor") == "0x1002" and os.path.exists(f"{d}/mem_info_gtt_total")]
     if not cards: return None
     ttm = int(_read("/sys/module/ttm/parameters/pages_limit", "0") or 0) * 4096
-    return round(sum(int(_read(f"{d}/mem_info_vram_total", "0")) - int(_read(f"{d}/mem_info_vram_used", "0")) + max(0, min(int(_read(f"{d}/mem_info_gtt_total", "0")), ttm or 1 << 62) - int(_read(f"{d}/mem_info_gtt_used", "0"))) for d in cards) / GB, 2)
+    return round(sum(int(_read(f"{d}/mem_info_vram_total", "0")) - int(_read(f"{d}/mem_info_vram_used", "0")) + min(max(0, min(int(_read(f"{d}/mem_info_gtt_total", "0")), ttm or 1 << 62) - int(_read(f"{d}/mem_info_gtt_used", "0"))), 1 << 62 if ram_avail_gb is None else max(0.0, ram_avail_gb) * GB) for d in cards) / GB, 2)
 def gpu_room(gb): GPU_ROOM.update(gb=gb)
 
 def gpu_used_bytes() -> int:
@@ -209,11 +209,34 @@ def measure_kv(plan: dict, name: str, log: str) -> dict:
     print(f"""[OPT] KV cache measured {got:.2f} GB vs estimated {est["kv_gb"]} GB ({kv}, ctx {p.get("ctx")}) -> KV correction {e["kv_ratio"]}""", flush=True)
     return d[name]["kv_last"]
 
+COMPUTE_FAIL = re.compile(r"failed to allocate (\w+) buffer of size (\d+)")   # ggml_gallocr: a compute buffer the device could not give (bytes)
+COMPUTE_LINE = re.compile(r"(\w+) compute buffer size\s*=\s*([\d.]+)\s*MiB")   # llama_context, one per device after a load
+
+def measure_compute(plan: dict, name: str, log: str) -> dict:
+    """The compute buffer llama-server really asked for on its GPU (from a failed allocation, else from the sizes it reported after loading), kept per model as bytes per (ubatch x context) above the fixed part. The fixed formula assumes flash attention; where it is off (refused for the model or the backend, or set off), the attention scores grow with ubatch x context and the buffer can be ten times larger. The planner then counts the larger of the two. {"measured_gb", "per_token_pair", "ctx", "ubatch", "failed"} or {} when the log has neither."""
+    p, said = plan.get("params", {}), {k: int(v[-1]) for k in ("n_ctx", "n_ubatch") if (v := re.findall(rf"\b{k}\s*=\s*(\d+)", log))}
+    ctx, ub = said.get("n_ctx") or int(p.get("ctx") or 0), said.get("n_ubatch") or int(p.get("ubatch_size") or 0)   # what llama-server reports it used wins over the plan (a param the plan left to llama.cpp, or one llama.cpp changed)
+    fail = [int(b) for dev, b in COMPUTE_FAIL.findall(log) if "cpu" not in dev.lower() and "host" not in dev.lower()]
+    got = fail[-1] if fail else sum(float(x) * 1048576 for dev, x in COMPUTE_LINE.findall(log) if "cpu" not in dev.lower() and "host" not in dev.lower())
+    if not (got and ctx and ub):
+        if fail or got: print(f"""[OPT] compute buffer of {got / GB:.2f} GB seen, but the context or ubatch it was for is not known (log or plan) - not learned""", flush=True)
+        return {}
+    d = _db(); e = d.setdefault(name, {})
+    e["compute_k"] = round(max(0.0, got - (FIT_BASE_GB + FIT_PER_256_GB * ub / 256) * GB) / (ctx * ub), 4)   # only what grows beyond the fixed formula: a load that matched the formula learns nothing
+    e["compute_last"] = {"measured_gb": round(got / GB, 2), "per_token_pair": e["compute_k"], "ctx": ctx, "ubatch": ub, "failed": bool(fail), "at": time.strftime("%Y-%m-%d %H:%M")}
+    _save(d)
+    print(f"""[OPT] compute buffer {"asked for (and refused)" if fail else "measured"}: {got / GB:.2f} GB at ctx {ctx}, ubatch {ub} -> counted from now on for this model""", flush=True)
+    return e["compute_last"]
+FIT_BASE_GB, FIT_PER_256_GB = 1.0, 0.5   # the fixed formula's parts (the base rule's compute_base_gb and compute_per_256_gb), taken off a measurement
+
 def kv_last(name: str) -> dict: return _learned(name).get("kv_last") or {}   # the latest KV size checked against a real load of this model
 
 def _db() -> dict:
     d = _json(LEARNED_PATH)
-    if d.get("_sig") != _sig(): d = {"_sig": _sig()}; LEARNED_PATH.write_text(json.dumps(d, indent=2))
+    if d.get("_sig") != _sig():
+        if len(d) > 1: print(f"""[OPT] the machine or the rules changed: what was learned for {", ".join(k for k in d if not k.startswith("_"))} starts over (kept under _before)""", flush=True)
+        d = {"_sig": _sig(), **({"_before": {"at": time.strftime("%Y-%m-%d %H:%M"), "learned": {k: v for k, v in d.items() if not k.startswith("_")}}} if len(d) > 1 else {})}
+        LEARNED_PATH.write_text(json.dumps(d, indent=2))
     return d
 
 def _save(d: dict): LEARNED_PATH.write_text(json.dumps(d, indent=2))
@@ -344,13 +367,15 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
     if s.get("fallback"): out["notes"].append(f"""{fault_steps(name)} GPU fault(s) this boot - fault_ladder applied: {", ".join(s["fallback"])}""")
     wl, kf, pen, slow = model_bytes / (L + 1), rules["kv_factor"], rules["kv_penalty"], f["cpu_layer_slowdown"]
     fa_set, ratios, ram_ratios, kv_r, draft = s["fixed"].get("flash_attn") or "auto", learned.get("gpu_ratio", {}), learned.get("ram_ratio", {}), float(learned.get("kv_ratio") or 1.0), "exp_mtp_spec" in cfg["ids"]
+    comp_k = float(learned.get("compute_k") or 0.0)
+    if comp_k: out["notes"].append(f"""compute buffer counted from a real load of this model ({learned.get("compute_last", {}).get("measured_gb")} GB at ctx {learned.get("compute_last", {}).get("ctx")}, ubatch {learned.get("compute_last", {}).get("ubatch")}): it grows with context x ubatch here - open /api/optimizer/forget to reset""")
     out.update(unified=bool(f.get("unified")), draft=draft)
     fa = lambda kv: "off" if fa_set == "off" and kv in rules["full_precision_kv"] else "on"
     def ram(gpu, host, kv): return (host + gpu) * ram_ratios.get(_ratio_key(kv, fa(kv), draft), 1.0) if f.get("unified") else host + max(0, gpu - vram_b)   # system RAM the launch needs
     kv_gb = lambda ctx, kv: kvt * kf[kv] * ctx * (1 + f.get("draft_kv_frac", 0)) * kv_r   # the KV cache, corrected by what llama-server reported for this model and KV type (measure_kv)
     def cost(ctx, kv, ub, ng):
         lay, b = wl + kv_gb(ctx, kv) / L, min(ng, L)
-        comp = (f["compute_base_gb"] + f["compute_per_256_gb"] * ub / 256 + f.get("gpu_extra_gb", 0)) * GB + (s["heads"] * ub * ctx * 4 * f.get("fa_off_factor", 2.0) if fa(kv) == "off" else 0)
+        comp = max((f["compute_base_gb"] + f["compute_per_256_gb"] * ub / 256 + f.get("gpu_extra_gb", 0)) * GB + (s["heads"] * ub * ctx * 4 * f.get("fa_off_factor", 2.0) if fa(kv) == "off" else 0), (f["compute_base_gb"] + f["compute_per_256_gb"] * ub / 256 + f.get("gpu_extra_gb", 0)) * GB + comp_k * ub * ctx)   # the formula, or what a real load of this model showed (measure_compute), whichever is larger
         gpu = ((comp if ng else 0) + b * lay + (wl if ng > L else 0)) * ratios.get(_ratio_key(kv, fa(kv), draft), 1.0)
         return gpu, f["host_overhead_gb"] * GB + (L - b) * lay + (0 if ng > L else wl), lay, b
     best, per = None, {}   # per: the best that fits for each KV type, offered as choices
@@ -366,9 +391,10 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
                     if kv not in per or k > per[kv][0]: per[kv] = (k, ctx, kv, ub, ng, gpu, host)
     out["fits"] = best is not None
     out["choices"] = [{"kv": kv, "ctx": x[1], "ngl": x[4], "of_layers": L, "gpu_gb": round(x[5] / GB, 2), "ram_gb": round(ram(x[5], x[6], kv) / GB, 2), "kv_gb": round(kv_gb(x[1], kv) / GB, 2), "quality_loss": pen[kv], "chosen": best is not None and x[1:5] == best[1:5]} for kv, x in sorted(per.items(), key=lambda i: -rules["kv_order"].index(i[0]))]
-    if best is None:
-        ctx, kv, ub, ng = c["ctx"][0], c["kv_cache_type"][0], c["ubatch_size"][0], c["ngl"][0]
-        gpu, host, _, _ = cost(ctx, kv, ub, ng); best = (None, ctx, kv, ub, ng, gpu, host)
+    if best is None:   # the candidate that overshoots the budgets least (not the first: all layers on the CPU overshoots RAM the most on a machine short of RAM)
+        over = lambda t: max(0.0, t[4] - gpu_b) + max(0.0, ram(t[4], t[5], t[1]) - host_b)   # t: (ctx, kv, ub, ngl, gpu bytes, host bytes)
+        ctx, kv, ub, ng, gpu, host = min(((ctx, kv, ub, ng, *cost(ctx, kv, ub, ng)[:2]) for ctx in c["ctx"][:1] for kv in c["kv_cache_type"] for ub in c["ubatch_size"][:1] for ng in c["ngl"]), key=lambda t: (over(t), -t[3]))
+        best = (None, ctx, kv, ub, ng, gpu, host)
         out["notes"].append("WARNING: nothing fits the estimated budgets - lowest-memory candidate used; the estimate is unverified, the real load decides")
     _, ctx, kv, ub, ng, gpu, host = best
     p = {**{n: g[0] for n, g in given.items()}, **s["fixed"], "ctx": ctx, "ngl": 99 if ng > L else ng, "kv_cache_type": kv, "ubatch_size": ub}

@@ -1,6 +1,6 @@
 """core/hardware.py - what this machine is and how fast it is, for anything from a phone to a mini PC. Knows nothing about AI.
 facts(): probed once and kept. now(): memory, load and heat as of this moment. speed(): short measurements, run only on request and cached against the hardware. unmet(requires): why a module cannot run here, each with what would resolve it."""
-import ctypes, os, glob, json, time, shutil, hashlib, platform, threading, subprocess
+import ctypes, os, re, glob, json, time, shutil, hashlib, platform, threading, subprocess
 from pathlib import Path
 from core import settings
 
@@ -81,6 +81,28 @@ def _temp_c():
 
 VIRTUAL = ("lo", "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "tailscale", "zt")   # interface names that are not a physical lane between machines
 
+def _ethtool(name: str) -> dict:
+    """How a wired link was negotiated, from ethtool (no root needed): the fastest mode this end supports and offers, the fastest the other end offered, whether auto-negotiation is on, and Energy-Efficient Ethernet. A link slower than both ends offer points at the driver or firmware; one that matches what this end offers, below what it supports, points at a setting here; one that matches the other end's offer points at the switch port or cable. {} where ethtool is missing or says nothing."""
+    try: t = subprocess.run(["ethtool", name], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired): return {}
+    got, key = {}, None
+    for l in t.splitlines():
+        k, sep, v = l.strip().partition(":")
+        if sep and not k.endswith("base"): key, got[k] = k, v.strip()
+        elif key: got[key] += " " + l.strip()   # a mode list continues on the next lines
+    top = lambda k: max((int(x) for x in re.findall(r"(\d+)base", got.get(k, ""))), default=None)
+    try: eee = next((l.split(":", 1)[1].strip() for l in subprocess.run(["ethtool", "--show-eee", name], capture_output=True, text=True, timeout=5).stdout.splitlines() if "EEE status" in l), None)
+    except (OSError, subprocess.TimeoutExpired): eee = None
+    return {k: v for k, v in {"supported_max": top("Supported link modes"), "offered_max": top("Advertised link modes"), "partner_max": top("Link partner advertised link modes"), "autoneg": got.get("Auto-negotiation"), "eee": eee}.items() if v is not None}
+
+def _nm_link(name: str) -> dict:
+    """A NetworkManager profile's own link settings for this interface (speed, duplex, auto-negotiate), when it sets them: a profile can hold a link to 10 Mbit whatever cable or port is used. {} without NetworkManager."""
+    try:
+        conn = subprocess.run(["nmcli", "-t", "-g", "GENERAL.CONNECTION", "device", "show", name], capture_output=True, text=True, timeout=5).stdout.strip()
+        vals = subprocess.run(["nmcli", "-t", "-g", "802-3-ethernet.speed,802-3-ethernet.duplex,802-3-ethernet.auto-negotiate", "connection", "show", conn], capture_output=True, text=True, timeout=5).stdout.splitlines() if conn else []
+    except (OSError, subprocess.TimeoutExpired): return {}
+    return {k: v for k, v in zip(("nm_profile_speed", "nm_profile_duplex", "nm_profile_autoneg"), [x.strip() for x in vals]) if v and v not in ("0", "--")} | ({"nm_profile": conn} if conn else {})
+
 def net() -> list:
     """This machine's network interfaces as lanes to other machines: name, kind, link speed (Mbit/s, as the driver negotiated it), duplex, state, MTU, its IPv4 addresses (with prefix length, so a portal can tell which addresses share a network), the driver, whether it carries the default route, the queue it sends through (a shaping queue such as tbf or htb limits what leaves), and error and drop counts since boot. A link that negotiated 10 or 100 Mbit, half duplex, or errors that keep growing are the usual causes of a slow path. Linux only; elsewhere empty."""
     out, addrs = [], {}
@@ -96,7 +118,7 @@ def net() -> list:
         drv = (d / "device" / "driver").resolve().name if (d / "device" / "driver").exists() else None
         kind = "wifi" if (d / "wireless").exists() or (d / "phy80211").exists() else "thunderbolt" if drv == "thunderbolt-net" else "usb" if "usb" in str((d / "device").resolve()) else "ethernet" if (d / "device").exists() else "other"
         sp = r("speed")   # reading it on a link that is down fails or gives -1
-        out.append({"name": d.name, "kind": kind, "speed_mbit": int(sp) if sp.lstrip("-").isdigit() and int(sp) > 0 else None, "duplex": r("duplex") or None, "state": r("operstate"), "mtu": int(r("mtu") or 0) or None, "addrs": addrs.get(d.name, []), "driver": drv, "qdisc": qd.get(d.name), "default_route": d.name in via, **{k: int(r(f"statistics/{k}") or 0) for k in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped")}})
+        out.append({"name": d.name, "kind": kind, "speed_mbit": int(sp) if sp.lstrip("-").isdigit() and int(sp) > 0 else None, "duplex": r("duplex") or None, "state": r("operstate"), "mtu": int(r("mtu") or 0) or None, "addrs": addrs.get(d.name, []), "driver": drv, "qdisc": qd.get(d.name), "default_route": d.name in via, **{k: int(r(f"statistics/{k}") or 0) for k in ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped")}, **({**_ethtool(d.name), **_nm_link(d.name)} if kind == "ethernet" and r("operstate") == "up" else {})})
     return out
 
 def power_w() -> dict:

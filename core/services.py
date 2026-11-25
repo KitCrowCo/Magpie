@@ -15,6 +15,7 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 def get(name: str): return REG.get(name)
+STOPPING = {"now": False}   # set when the node itself is shutting down: a program that ends then was stopped by the node, not failed
 
 # --- Processes left from an earlier run ---
 # Each program is started in its own process group, so it outlives a node that is killed (a supervisor's hard stop, a crash) and goes on holding memory - GPU memory included - that no one accounts for. Every start is recorded (pid and program); when the node starts, a recorded process still running that program is one of these and is ended. "services.end_leftovers": false in node.json leaves them running (they are then only named in the log).

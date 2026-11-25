@@ -71,6 +71,7 @@ async def lifespan(app):
     await channels.start()
     if not contain.available(): print("[NETWORK] this kernel cannot contain programs: they run with this machine's network, and /network says so", flush=True)
     yield
+    services.STOPPING["now"] = True
     sched.cancel()
     jobs.cancel_all()
     for s in services.running(): await s.stop("node shutting down")

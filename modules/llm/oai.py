@@ -87,6 +87,7 @@ def payload(body: dict, spec: dict, extra: dict = None) -> dict:
         t = spec["think"]
         v = t.get("map", {}).get(str(body["think"]).lower(), t.get("else", body["think"]))
         if v is not None: _set(p, t["field"], v)
+    if body.get("reasoning_effort") and spec.get("effort_field"): _set(p, spec["effort_field"], str(body["reasoning_effort"]))   # a model whose chat template takes a reasoning level (Inkling 2, gpt-oss); templates that do not read it ignore it
     if body.get("tools"):
         if spec.get("tools", "native") == "native": p.update({"tools": body["tools"], **({"tool_choice": body["tool_choice"]} if body.get("tool_choice") else {})})
         else: p["messages"] = tooltext.inject(p["messages"], body["tools"])

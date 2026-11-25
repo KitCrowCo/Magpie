@@ -2,7 +2,7 @@
 import os, re, time, json, uuid
 from pathlib import Path
 import httpx
-from core import jobs, services, modules, api, journal, files as store
+from core import jobs, services, modules, api, journal, settings, files as store
 from core.http import Router, HTTPException, HTMLResponse, json_body, ndjson, sse
 
 router = Router()
@@ -64,6 +64,11 @@ def _tag(m: dict) -> dict:
         hit = next((x for x in llama.scan_models() if x["name"] == m["name"]), None)
         if hit: return {**llama.tags_entry(hit), "capabilities": m["capabilities"], "adapter": "llama"}
     return {"name": m["name"], "model": m["name"], "modified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(m.get("mtime", 0))), "size": m.get("size", 0), "source": m["adapter"], "adapter": m["adapter"], "capabilities": m["capabilities"], "loaded": bool(a and (s := services.get(f"""{m["adapter"]}:{m["name"]}""")) and s.ready()), "details": {"format": m.get("format", ""), "ctx": m.get("ctx")}}
+
+@router.get("/api/version", scope="open")
+async def ol_version(request):
+    """The Ollama API version this compatibility layer answers as (clients check it before using the API); node.json "compat.ollama_version" overrides it."""
+    return {"version": str(settings.get("compat.ollama_version", "0.6.0")), "server": "magpie"}
 
 @router.get("/api/tags")
 async def ol_tags(request):
