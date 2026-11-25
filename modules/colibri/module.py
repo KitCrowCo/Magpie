@@ -1,7 +1,7 @@
-"""modules/colibri/module.py - colibri as an adapter: any checkpoint folder under colibri.dir is a model on this node's one list, and asking for it is all a client ever does. The served id colibri insists on, its memory budget flag, its slots and its environment are this module's business.
+"""modules/colibri/module.py - colibri as an adapter: any checkpoint folder under colibri.dir is a model on this node's one list, and asking for it is all a client ever does. What a folder can do is read from its files (_caps): a language model (config.json) chats, with vision when it carries a vision part; a picture pipeline (model_index.json, Qwen-Image) paints (image_generate, colibri's /v1/images/generations, the picture kept in outputs); colibri.models.<folder>.capabilities says otherwise for one folder. The served id colibri insists on, its memory budget flag, its slots and its environment are this module's business.
 Requests wait in the node's queue, never in colibri's, so a queue timeout inside colibri cannot fire and a queued request can be cancelled. A listing reads the folder and never starts anything.
 The expert map: /experts/<model> reads the heat colibri has learned (.coli_usage), and takes a portal's placement for this node, turned into the same file format for PIN, so a pool-wide plan reaches this engine as an ordinary start setting."""
-import os, json, subprocess
+import os, json, time, base64, subprocess
 from pathlib import Path
 from core import settings, budget, services, journal, drivers
 from core.adapters import Adapter
@@ -30,10 +30,24 @@ def write_pins(path: Path, pairs: list, heat: dict):
     rows = sorted({(int(l), int(e)) for l, e in pairs})
     path.write_text("".join(f"""{l} {e} {heat.get(l, {}).get(e, 0) + 1}\n""" for l, e in rows))
 
+# --- What a folder is ---
+
+def _is_model(d: Path) -> bool: return (d / "config.json").exists() or (d / "model_index.json").exists()   # a language model, or a picture pipeline (Qwen-Image keeps no config.json at its root)
+
+def _caps(d: Path) -> list:
+    """What a model folder can be asked to do: its own setting (colibri.models.<folder>.capabilities) when given; a picture pipeline paints; a language model chats, and sees pictures when its config has a vision part or a projector sits beside it."""
+    if own := (settings.get(f"colibri.models.{d.name}", {}) or {}).get("capabilities"): return list(own)
+    if (d / "model_index.json").exists() and not (d / "config.json").exists(): return ["image_generate"]
+    try: cfg = json.loads((d / "config.json").read_text())
+    except (OSError, ValueError): cfg = {}
+    return ["chat", *(["vision"] if cfg.get("vision_config") or any(d.glob("*mmproj*")) else [])]
+
+def _listed(d: Path, **more) -> dict: return {"name": d.name, "capabilities": _caps(d), "size": sum(f.stat().st_size for f in d.rglob("*.safetensors")) + sum(f.stat().st_size for f in d.rglob("*.gguf")), "format": "colibri", "mtime": d.stat().st_mtime, "paths": [settings.where(d)], "rename": {**settings.where(d), "style": "file"}, **more}
+
 # --- The adapter ---
 
 class ColibriAdapter(Adapter):
-    capabilities = {"chat": {"streams": True}}
+    capabilities = {"chat": {"streams": True}, "image_generate": {}}
 
     def __init__(self, cfg):
         super().__init__("colibri", cfg)
@@ -44,9 +58,9 @@ class ColibriAdapter(Adapter):
     @property
     def dir(self) -> Path: return settings.location("models") / "colibri"
 
-    def _folders(self) -> list: return sorted(d for d in self.dir.glob("*/") if (d / "config.json").exists()) if self.dir.exists() else []
+    def _folders(self) -> list: return sorted(d for d in self.dir.glob("*/") if _is_model(d)) if self.dir.exists() else []
 
-    def models(self) -> list: return [{"name": d.name, "capabilities": ["chat"], "size": sum(f.stat().st_size for f in d.glob("*.safetensors")), "format": "colibri", "mtime": d.stat().st_mtime, "ctx": self._cfg(d.name)["ctx"], "paths": [settings.where(d)], "rename": {**settings.where(d), "style": "file"}} for d in self._folders()]
+    def models(self) -> list: return [_listed(d, ctx=self._cfg(d.name)["ctx"]) for d in self._folders()]
 
     def _cfg(self, model: str) -> dict:
         """Settings for one model: this module's defaults, then its entry under colibri.models."""
@@ -76,7 +90,7 @@ class ColibriAdapter(Adapter):
         return (t["dense_bytes"] + t["runtime_bytes"]) / 1e9, (p["model"].get("per_cap_bytes") or 0) / 1e9, (p["tiers"]["vram"]["budget_bytes"] / 1e9 if p["memory"].get("unified") else 0.0)
 
     def plan(self, capability: str, model: str, want: dict) -> dict:
-        if not (self.dir / model / "config.json").exists(): raise LookupError(f"no colibri model folder {model!r} under {self.dir}")
+        if not _is_model(self.dir / model): raise LookupError(f"no colibri model folder {model!r} under {self.dir}")
         c, room = self._cfg(model), float(want.get("_room_gb") or 0)
         ctx, ram = int(want.get("ctx") or c.get("ctx", 32768)), want.get("ram_gb") or c.get("ram_gb")
         out = {"service": self._service(model).name, "ram_gb": round(float(ram) if ram else budget.can_free(services.REG, alone=bool(c.get("alone", True))), 1), "gpu_gb": 0.0, "alone": bool(c.get("alone", True)), "keep": False, "settings": {"ctx": ctx, "ram_gb": ram or "auto", "kv_slots": c.get("kv_slots", 1)}}
@@ -102,7 +116,7 @@ class ColibriAdapter(Adapter):
 
     def need(self, job) -> dict:
         model = job.model
-        if not (self.dir / model / "config.json").exists(): raise HTTPException(status_code=404, detail=f"no colibri model folder {model!r} under {self.dir}")
+        if not _is_model(self.dir / model): raise HTTPException(status_code=404, detail=f"no colibri model folder {model!r} under {self.dir}")
         c, sv = self._cfg(model), self._service(model)
         ram = self._ram(c)
         async def load(j):
@@ -130,6 +144,10 @@ class ColibriAdapter(Adapter):
             yield {"type": "done", "reason": "stop"}
             return
         c = self._cfg(job.model)
+        if job.capability == "image_generate":
+            yield {"type": "result", "data": await self._paint(sv, job, c)}
+            yield {"type": "done", "reason": "stop"}
+            return
         spec = c["chat"]
         body = {**job.body, "_served_model": sv.meta.get("served_id", job.model), "options": {**spec.get("defaults", {}), **(job.body.get("options") or {})}}
         if "think" not in body and spec.get("think"): body["think"] = False
@@ -137,6 +155,20 @@ class ColibriAdapter(Adapter):
             if ev["type"] == "done":
                 job.record["full"], job.record["calls"] = ev.pop("_full", None), ev.pop("_calls", None)
             yield ev
+
+    async def _paint(self, sv, job, c: dict) -> dict:
+        """One picture from colibri's /v1/images/generations (OpenAI images shape, b64_json only), kept as a PNG in outputs/colibri/: {"file_name" (inside outputs), "seed", "width", "height", "steps", "timings"}. A picture to start from (image) is refused: this pipeline paints from words only."""
+        b = job.body
+        if b.get("image"): raise HTTPException(status_code=422, detail=f"{job.model} paints from words only: changing a picture needs another painter")
+        side = lambda v: max(256, min(2048, round(int(v) / 32) * 32))   # colibri takes sides that are multiples of 32, 256 to 2048
+        req = {"model": sv.meta.get("served_id", job.model), "prompt": b["prompt"], "n": 1, "response_format": "b64_json", **({"size": f"""{side(b["width"])}x{side(b["height"])}"""} if b.get("width") and b.get("height") else {}), **({"steps": int(b["steps"])} if b.get("steps") else {}), **({"seed": int(b["seed"]) % 4294967296} if b.get("seed") not in (None, "", -1) else {})}
+        r = await sv.client(float(c.get("read_timeout_s", 360000))).post("/v1/images/generations", json=req)
+        if r.status_code != 200: raise HTTPException(status_code=502 if r.status_code != 503 else 503, detail=f"colibri answered {r.status_code}: {r.text}")
+        got, meta = r.json()["data"][0], r.json().get("colibri") or {}
+        rel = f"""colibri/{time.strftime("%Y%m%d-%H%M%S")}-{meta.get("seed", "x")}.png"""
+        (settings.location("outputs") / rel).parent.mkdir(parents=True, exist_ok=True)
+        (settings.location("outputs") / rel).write_bytes(base64.b64decode(got["b64_json"]))
+        return {"file_name": rel, **{k: meta[k] for k in ("seed", "width", "height", "steps", "timings") if k in meta}}
 
 # --- Routes ---
 
@@ -151,7 +183,7 @@ async def experts_get(request, model: str):
 async def experts_put(request, model: str):
     """{"pairs": [[layer, expert], ...], "source"}: the experts this node should keep resident. Applies at the engine's next start (nothing is interrupted); null clears it."""
     a, b = A["adapter"], await json_body(request)
-    if not (a.dir / model / "config.json").exists(): raise HTTPException(status_code=404, detail=f"no colibri model folder {model!r}")
+    if not _is_model(a.dir / model): raise HTTPException(status_code=404, detail=f"no colibri model folder {model!r}")
     d, pin = a.exp_dir / f"{model}.json", a.exp_dir / f"{model}.pin"
     if b.get("pairs") is None:
         d.unlink(missing_ok=True); pin.unlink(missing_ok=True)
@@ -164,7 +196,7 @@ async def experts_put(request, model: str):
 def standby() -> list:
     """What this module serves, listed while it is off (reads files only)."""
     d = settings.location("models") / "colibri"
-    return [{"name": m.name, "capabilities": ["chat"], "size": sum(f.stat().st_size for f in m.glob("*.safetensors")), "format": "colibri", "mtime": m.stat().st_mtime, "paths": [settings.where(m)], "rename": {**settings.where(m), "style": "file"}} for m in sorted(d.glob("*/")) if (m / "config.json").exists()] if d.exists() else []
+    return [_listed(m) for m in sorted(d.glob("*/")) if _is_model(m)] if d.exists() else []
 
 def setup(ctx):
     A["adapter"] = ColibriAdapter(ctx.cfg())

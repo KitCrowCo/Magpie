@@ -1,8 +1,9 @@
 {
  "name": "colibri",
- "label": "colibri: large MoE models with experts streamed from disk",
+ "label": "colibri: large MoE models with experts streamed from disk, and its picture pipeline (Qwen-Image)",
  "provides": [
-  "chat"
+  "chat",
+  "image_generate"
  ],
  "needs": [
   "llm"
@@ -130,6 +131,21 @@
    "min": 0,
    "label": "Pinned experts (GB)",
    "hint": "memory for experts a placement plan keeps resident"
+  },
+  "capabilities": {
+   "when": "now",
+   "type": "list",
+   "per": "asset",
+   "label": "What it can be asked to do",
+   "hint": "empty: read from its files (a language model chats, with vision when its config has a vision part or a projector is beside it; a picture pipeline with model_index.json paints, image_generate). Set to say otherwise, e.g. [\"chat\", \"vision\"]"
+  },
+  "cmd": {
+   "when": "runtime",
+   "type": "list",
+   "per": "asset",
+   "label": "Command that starts it",
+   "advanced": true,
+   "hint": "the module's own when empty. Placeholders: {model_path} {port} {ram_gb} {kv_slots} {ctx}. A model whose serve takes other flags (a picture pipeline, say) gets its own here"
   }
  },
  "drivers": [
