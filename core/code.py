@@ -19,12 +19,14 @@ def _kept_dir() -> Path: return settings.STATE / "code"
 def _is_code(rel: Path) -> bool: return not (set(rel.parts[:-1]) & set(CODE_SKIP["dirs"]) or rel.name in CODE_SKIP["names"] or rel.suffix in CODE_SKIP["suffixes"] or rel.parts[0] in CODE_SKIP["dirs"])
 
 def files(root: Path = settings.HOME) -> dict:
-    """{relative path: sha256} of every code file under root."""
+    """{relative path: sha256} of every code file under root. Folders that are never code (CODE_SKIP dirs: data with its source trees and environments, caches) are not entered at all, so the answer stays quick however much the node keeps beside its code."""
     out = {}
-    for f in sorted(root.rglob("*")):
-        rel = f.relative_to(root)
-        if f.is_file() and _is_code(rel) and not f.is_symlink(): out[rel.as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
-    return out
+    for d, dirs, names in os.walk(root):
+        dirs[:] = sorted(x for x in dirs if x not in CODE_SKIP["dirs"] and not (Path(d) / x).is_symlink())
+        for n in sorted(names):
+            rel = (Path(d) / n).relative_to(root)
+            if _is_code(rel) and not (Path(d) / n).is_symlink(): out[rel.as_posix()] = hashlib.sha256((Path(d) / n).read_bytes()).hexdigest()
+    return dict(sorted(out.items()))
 
 def fingerprint(fs: dict) -> str: return hashlib.sha256("\n".join(f"{p} {h}" for p, h in sorted(fs.items())).encode()).hexdigest()[:16]
 

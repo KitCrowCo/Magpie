@@ -137,7 +137,7 @@ def classify_exit(tail: list, returncode: int = 0, oom_killed: bool = False) -> 
     """tail must be the current launch only. An OOM kill is system-RAM exhaustion (memory_host); a SIGKILL with no OOM record is reported as killed, cause unknown."""
     if oom_killed: return "memory_host"
     t = "\n".join(tail).lower()
-    if any(k in t for k in ("out of memory", "failed to allocate", "unable to allocate", "std::bad_alloc", "alloc_buffer")): return "memory"
+    if any(k in t for k in ("out of memory", "failed to allocate", "unable to allocate", "std::bad_alloc", "alloc_buffer", "outofdevicememory", "out_of_device_memory", "erroroutofhostmemory")): return "memory"   # the last three: Vulkan's own names for it (vk::OutOfDeviceMemoryError, VK_ERROR_OUT_OF_DEVICE_MEMORY)
     if any(k in t for k in ("rocm error", "invalid device function", "hiperror", "illegal memory access", "hsa_status", "gpu hang", "hw exception")): return "gpu_fault"
     return "killed" if returncode == -9 else "unknown"
 
@@ -237,6 +237,7 @@ class MainServer(Service):
         n = n or parallel(model)
         body = _scaled(body, n)
         room = budget.can_free(services.REG, self.name)   # system RAM this server could be given now (others stoppable stopped): bounds the RAM side of the plan only - the GPU's own memory is the planner's
+        optim.gpu_room(None if (free := optim.gpu_free_gb()) is None else free + ((budget.LEASES.get(self.name) or {}).get("gpu_gb", 0.0) if self.alive() else 0.0))   # the GPU side bounded by what the GPU has free now, plus what this server holds itself (freed when it reloads)
         s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n, "_ram_room_gb": room}, model["name"])
         return s, optim.plan(model["size"], meta, s, model["name"])
 

@@ -19,6 +19,7 @@ MANAGER: dict = {}
 _INFO: dict = {}
 _MODELS: list = []
 EXTERNAL: dict = {"gpu_gb": 0.0, "ram_gb": 0.0, "why": ""}   # memory held by other processes this supervisor started (aux slots), taken off every plan's budgets
+GPU_ROOM: dict = {"gb": None}   # what the GPU could be given now for the server being planned (gpu_free_gb plus what that server itself holds); None: not known here (no amdgpu memory counters)
 
 def reserve_external(gpu_gb: float, ram_gb: float, why: str): EXTERNAL.update(gpu_gb=gpu_gb, ram_gb=ram_gb, why=why)
 
@@ -83,6 +84,14 @@ def info(refresh: bool = False) -> dict:
     global _INFO
     if refresh or not _INFO: _INFO = _probe(load_rules())
     return _INFO
+
+def gpu_free_gb():
+    """GPU memory free now on amdgpu cards: VRAM not in use plus GTT not in use, GTT taken no larger than the kernel's TTM page limit. None where the counters are missing (another vendor, Windows, a Mac): the plan then keeps its own GPU budget."""
+    cards = [d for d in glob.glob("/sys/class/drm/card[0-9]/device") if _read(f"{d}/vendor") == "0x1002" and os.path.exists(f"{d}/mem_info_gtt_total")]
+    if not cards: return None
+    ttm = int(_read("/sys/module/ttm/parameters/pages_limit", "0") or 0) * 4096
+    return round(sum(int(_read(f"{d}/mem_info_vram_total", "0")) - int(_read(f"{d}/mem_info_vram_used", "0")) + max(0, min(int(_read(f"{d}/mem_info_gtt_total", "0")), ttm or 1 << 62) - int(_read(f"{d}/mem_info_gtt_used", "0"))) for d in cards) / GB, 2)
+def gpu_room(gb): GPU_ROOM.update(gb=gb)
 
 def gpu_used_bytes() -> int:
     """VRAM + GTT currently in use on amdgpu cards (0 elsewhere). Sampled before/after a load to measure what the load really took."""
@@ -326,6 +335,7 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
     if C.get("budget_gb"):
         scale = min(1.0, C["budget_gb"] * GB / max(host_b + vram_b, 1))
         gpu_b, host_b, vram_b = gpu_b * scale, host_b * scale, vram_b * scale
+    if not f.get("unified") and GPU_ROOM["gb"] is not None and GPU_ROOM["gb"] * GB < gpu_b: gpu_b = max(0.0, GPU_ROOM["gb"] * GB); vram_b = min(vram_b, gpu_b); out["notes"].append(f"""GPU budget {GPU_ROOM["gb"]:.1f} GB: what the GPU has free now (memory held outside this node's accounts counts too - another program, or a llama-server an earlier run left)""")
     if s.get("room_gb") and s["room_gb"] * GB < host_b: host_b = s["room_gb"] * GB; out["notes"].append(f"""system-RAM budget {s["room_gb"]:.1f} GB: what this server could be given now, other stoppable services stopped (the GPU budget is not affected)""")
     learned = _learned(name); bad = learned.get("bad_gpu_gb")
     if bad: gpu_b = min(gpu_b, (bad - f["bad_margin_gb"]) * GB); vram_b = min(vram_b, gpu_b); out["notes"].append(f"GPU budget capped at {gpu_b / GB:.1f} GB by an earlier memory failure - open /api/optimizer/forget to reset")

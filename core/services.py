@@ -1,7 +1,7 @@
 """core/services.py - every process this node runs for someone is a Service: one state machine, one way to stop it, one log, one kill switch that needs no cooperation from the program inside.
 A process runs in its own process group, so a kill takes its children too, and in a network of its own (core/contain.py), so nothing reaches it, and it reaches nothing, except through Magpie.
 Looking at a service never starts it. Only the scheduler (core/jobs.py) starts one for work, or an admin through POST /services/<name>/start."""
-import os, time, signal, socket, asyncio, threading, subprocess, collections
+import os, json, time, signal, socket, asyncio, threading, subprocess, collections
 from pathlib import Path
 import httpx
 from core import settings, budget, journal, hardware, contain
@@ -15,6 +15,30 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 def get(name: str): return REG.get(name)
+
+# --- Processes left from an earlier run ---
+# Each program is started in its own process group, so it outlives a node that is killed (a supervisor's hard stop, a crash) and goes on holding memory - GPU memory included - that no one accounts for. Every start is recorded (pid and program); when the node starts, a recorded process still running that program is one of these and is ended. "services.end_leftovers": false in node.json leaves them running (they are then only named in the log).
+
+def _pids_file() -> Path: return settings.STATE / "service_pids.json"
+def _pids() -> dict: return json.loads(_pids_file().read_text()) if _pids_file().exists() else {}
+def _note_pid(name: str, pid: int, exe: str): _pids_file().write_text(json.dumps({**_pids(), name: {"pid": pid, "exe": exe, "t": round(time.time())}}, indent=1))
+
+def _cmdline(pid: int) -> str: return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace") if Path(f"/proc/{pid}/cmdline").exists() else ""
+
+def leftovers() -> list:
+    """[(service name, pid, program)] recorded by an earlier run and still running that program. Linux only (read from /proc); elsewhere none are found."""
+    return [(n, r["pid"], r["exe"]) for n, r in _pids().items() if r.get("exe") and r["exe"] in _cmdline(int(r["pid"]))]
+
+def end_leftovers() -> list:
+    """Ends (with their process groups) the processes an earlier run of this node left running, unless the owner said not to; answers what was found. The record is emptied either way: this run records its own."""
+    found = leftovers()
+    if found and settings.get("services.end_leftovers", True) is not False:
+        for n, pid, exe in found:
+            try: os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+    for n, pid, exe in found: journal.event("service.leftover", service=n, pid=pid, program=exe, ended=settings.get("services.end_leftovers", True) is not False)
+    _pids_file().write_text("{}")
+    return found
 def running() -> list: return [s for s in REG.values() if s.running()]
 def view() -> list: return [s.info() for s in REG.values()]
 
@@ -91,8 +115,9 @@ class Service:
         """Starts the process in a group of its own; env entries set to None are removed."""
         self.tail_buf.clear()
         with open(self.log, "a") as f: f.write(f"""\n=== {time.strftime("%Y-%m-%dT%H:%M:%S")} {" ".join(map(str, cmd))}\n""")
-        cmd, env, self.sock = contain.wrap(self.name, self.port, cmd, env)
+        exe, (cmd, env, self.sock) = str(cmd[0]), contain.wrap(self.name, self.port, cmd, env)
         self.proc = subprocess.Popen(cmd, env={k: v for k, v in {**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})}.items() if v is not None}, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1, start_new_session=True)
+        _note_pid(self.name, self.proc.pid, exe)   # found and ended at the next start if this node is killed before it stops the program
         threading.Thread(target=self._pump, args=(self.proc.stdout,), daemon=True).start()
         self.starts += 1
 

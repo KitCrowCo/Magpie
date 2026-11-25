@@ -58,6 +58,7 @@ async def lifespan(app):
     journal.start()
     journal.event("node.start", node=settings.NODE_ID, config=str(settings.NODE_FILE))
     print(f"""[NODE] {settings.NODE_ID}: {hardware.facts()["cpu"]}, {hardware.facts()["ram_gb"]} GB, {hardware.facts()["arch"]}""", flush=True)
+    if left := services.end_leftovers(): print(f"""[NODE] programs left running by an earlier run of this node ({", ".join(f"{n} pid {pid}" for n, pid, _ in left)}) - {"ended: they held memory nothing here accounted for" if settings.get("services.end_leftovers", True) is not False else "left running (services.end_leftovers is false): their memory is not counted in any plan"}""", flush=True)
     modules.discover()
     modules._APP["app"] = app
     for name in modules.wanted():
