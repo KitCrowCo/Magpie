@@ -44,6 +44,7 @@ def _unb64(s: str) -> bytes:
 def speakable(text: str) -> str:
     """Strips what a voice should not read aloud: thinking blocks, code fences, markdown markers, link targets."""
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = re.sub(r"</?lang\b[^>]*>", "", text)   # language tags of a spoken answer (the portal picks the voice from them)
     text = re.sub(r"```.*?```", " (code omitted) ", text, flags=re.S)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"[*_#`>|]+", "", text)
@@ -57,19 +58,19 @@ def stt_model(name: str):
         except ImportError: raise HTTPException(status_code=501, detail="this node has no speech-to-text (faster-whisper is not installed in this container) - point Speech-to-Text at the CPU speech node")
         WHISPER_DIR.mkdir(parents=True, exist_ok=True)
         t0 = time.time()
-        _STT[name] = WhisperModel(name, device=STT_DEVICE, compute_type=STT_COMPUTE, download_root=str(WHISPER_DIR), cpu_threads=STT_THREADS)
+        _STT[name] = WhisperModel(str(WHISPER_DIR / name) if (WHISPER_DIR / name / "model.bin").exists() else name, device=STT_DEVICE, compute_type=STT_COMPUTE, download_root=str(WHISPER_DIR), cpu_threads=STT_THREADS)
         print(f"[STT] loaded {name} ({STT_DEVICE}/{STT_COMPUTE}) in {time.time() - t0:.1f}s", flush=True)
     return _STT[name]
 
-def _transcribe_sync(audio: bytes, model: str, language, vad: bool, prompt) -> dict:
+def _transcribe_sync(audio: bytes, model: str, language, vad: bool, prompt, beam: int = 5) -> dict:
     t0 = time.time()
-    segs, info = stt_model(model).transcribe(io.BytesIO(audio), language=language or None, vad_filter=vad, initial_prompt=prompt or None, beam_size=5)
+    segs, info = stt_model(model).transcribe(io.BytesIO(audio), language=language or None, vad_filter=vad, initial_prompt=prompt or None, beam_size=beam)
     segs = [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip(), "no_speech_prob": round(s.no_speech_prob, 3), "avg_logprob": round(s.avg_logprob, 3)} for s in segs]
     el = time.time() - t0
     return {"text": " ".join(s["text"] for s in segs).strip(), "segments": segs, "language": info.language, "language_probability": round(info.language_probability, 3), "duration_s": round(info.duration, 2), "elapsed_s": round(el, 2), "rtf": round(el / info.duration, 3) if info.duration else None, "model": model}
 
-async def transcribe(audio: bytes, model: str = "", language=None, vad: bool = True, prompt=None) -> dict:
-    async with _stt_lock: return await asyncio.to_thread(_transcribe_sync, audio, model or STT_MODEL, language, vad, prompt)
+async def transcribe(audio: bytes, model: str = "", language=None, vad: bool = True, prompt=None, beam: int = 5) -> dict:
+    async with _stt_lock: return await asyncio.to_thread(_transcribe_sync, audio, model or STT_MODEL, language, vad, prompt, beam)
 
 # --- TTS ---
 # A voice id is "<engine>:<name>". A bare name is a Piper voice, so ids saved before engines existed keep working.
@@ -218,9 +219,9 @@ async def health(): return {"status": "ok", "stt_model": STT_MODEL, "stt_loaded"
 
 @app.post("/api/transcribe")
 async def api_transcribe(request: Request):
-    """body: {audio_b64 (any ffmpeg-decodable format: webm/ogg/mp4/wav/mp3), language?, model?, vad_filter?, initial_prompt?}"""
+    """body: {audio_b64 (any ffmpeg-decodable format: webm/ogg/mp4/wav/mp3), language?, model? (a recognizer name, or a folder of one under whisper/ holding model.bin), vad_filter?, initial_prompt?, beam_size? (1 is quickest: a wake-word check)}"""
     b = await request.json()
-    return await transcribe(_unb64(b.get("audio_b64", "")), b.get("model", ""), b.get("language"), bool(b.get("vad_filter", True)), b.get("initial_prompt"))
+    return await transcribe(_unb64(b.get("audio_b64", "")), b.get("model", ""), b.get("language"), bool(b.get("vad_filter", True)), b.get("initial_prompt"), int(b.get("beam_size") or 5))
 
 @app.post("/api/speak")
 async def api_speak(request: Request):

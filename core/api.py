@@ -208,6 +208,7 @@ async def node_restart(request: Request):
     by = supervised()
     if not by: raise HTTPException(status_code=409, detail="this node was started by hand: nothing would start it again - use ./run.sh or magpie.py autostart on")
     journal.event("node.restart", by=by)
+    asyncio.get_running_loop().call_later(0.5, jobs.cancel_all)   # work under way answers its clients as cancelled, so no open answer holds the old process
     asyncio.get_running_loop().call_later(1.0, os.kill, os.getpid(), signal.SIGTERM)
     return {"restarting": True, "by": by}
 

@@ -74,7 +74,7 @@ async def lifespan(app):
     services.STOPPING["now"] = True
     sched.cancel()
     jobs.cancel_all()
-    for s in services.running(): await s.stop("node shutting down")
+    await asyncio.gather(*(s.stop("node shutting down") for s in services.running()))   # together: each saves its state and gets its own stop_timeout_s, so the node is gone after the slowest, not the sum
     journal.event("node.stop", node=settings.NODE_ID)
     journal.stop()
 
@@ -129,6 +129,6 @@ def main():
     if a.cmd == "setup":
         auth.load()
         return asyncio.run(setup(a))
-    uvicorn.run(app, **_bind())
+    uvicorn.run(app, timeout_graceful_shutdown=float(settings.get("node.stop_grace_s", 20)), **_bind())   # answers still open that long after a stop are cut off: a stream held by a client that went away does not keep the old process (and its memory) alive
 
 if __name__ == "__main__": sys.exit(main())

@@ -1,12 +1,12 @@
 """core/code.py - Magpie's own code, as a managing portal sees and changes it.
 GET  /node/code           what this node's code is: a sha256 per file and one fingerprint over them, the rule that says which files are code (so a portal can apply the same rule to its copy), the earlier versions kept, and what would start the node again.
-PUT  /node/code           {"files": {path: base64}, "remove": [path], "from": a label}: the changed files of a newer copy. Applied to a copy of the code first, which must compile and import; only then is the code changed. Every file replaced or removed is kept first (state/code/<time>/), and the node is started again where something supervises it.
+PUT  /node/code           {"files": {path: base64}, "remove": [path], "from": a label, "work": "finish" (default: work under way ends first, up to "wait_s") or "stop" (ended at once)}: the changed files of a newer copy. Applied to a copy of the code first, which must compile and import; only then is the code changed. Every file replaced or removed is kept first (state/code/<time>/), and the node is started again where something supervises it.
 POST /node/code/rollback  the last kept version back, the same way.
 What is code: every file under the node's folder except what is the machine's own or made here (CODE_SKIP: data, environments, the owner's node.json and magpie.env, keys, caches). Nothing outside the node's folder is ever written. Admin only (the routes name no scope)."""
 import os, sys, json, time, base64, shutil, signal, asyncio, hashlib, subprocess
 from pathlib import Path
 from starlette.exceptions import HTTPException
-from core import settings, journal
+from core import settings, journal, jobs
 from core.http import Router, json_body
 
 router = Router()
@@ -84,15 +84,31 @@ def _requirements(changed: bool) -> str:
     r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", "-r", str(settings.HOME / "requirements.txt")], capture_output=True, text=True, timeout=1800)
     return ("requirements: " + ("installed" if not r.returncode else "pip failed: " + (r.stderr or r.stdout).strip()[-600:]))
 
-def _restart_later(by: str):
-    if by: asyncio.get_running_loop().call_later(1.5, os.kill, os.getpid(), signal.SIGTERM)
+RESTART: dict = {}   # a start-again asked for by an update or a rollback, until the node ends: {"by", "work" ("finish" | "stop"), "since", "until"} - said by GET /node/code, so a manager waiting for the node can tell "still finishing its work" from "gone"
+
+def _restart_later(by: str, work: str = "finish", wait_s: float = 600.0):
+    """The node started again by what supervises it (by), once the answer has gone out. Work under way (jobs: a chat, an ingestion, a picture): with work "finish" it is let end first, up to wait_s, and what is still running then is ended; with "stop" it is ended at once (its clients get a cancel). Ended work answers its client, so no open answer holds the old process."""
+    if not by: return
+    RESTART.update(by=by, work=work, since=time.time(), until=time.time() + (wait_s if work == "finish" else 0.0))
+    jobs.spawn(_restart(work, wait_s))
+
+async def _restart(work: str, wait_s: float):
+    await asyncio.sleep(1.5)   # the answer of the update reaches the manager first
+    t0 = time.time()
+    while work == "finish" and jobs.busy() and time.time() - t0 < wait_s: await asyncio.sleep(2.0)
+    if jobs.busy(): print(f"""[CODE] starting again: {len(jobs.JOBS)} job(s) still under way are ended ({"they did not finish within " + str(int(wait_s)) + " s" if work == "finish" else "asked to stop them"})""", flush=True)
+    jobs.cancel_all()
+    await asyncio.sleep(0.5)   # the cancelled jobs answer their clients
+    os.kill(os.getpid(), signal.SIGTERM)
+
+def _work(b: dict) -> tuple: return ("stop" if b.get("work") == "stop" else "finish", float(b.get("wait_s") or settings.get("code.finish_wait_s", 600)))   # how an update treats work under way: "finish" (default) or "stop", and how long finishing may take
 
 # --- Routes ---
 
 @router.get("/node/code")
 async def code_view(request):
     fs = await asyncio.to_thread(files)
-    return {"fingerprint": fingerprint(fs), "files": fs, "home": str(settings.HOME), "skip": CODE_SKIP, "kept": _kept(), "kept_bytes": sum(f.stat().st_size for f in _kept_dir().rglob("*") if f.is_file()) if _kept_dir().exists() else 0, "keep": _keep(), "supervised": _supervised(), "python": sys.version.split()[0]}
+    return {"fingerprint": fingerprint(fs), "files": fs, "home": str(settings.HOME), "skip": CODE_SKIP, "kept": _kept(), "kept_bytes": sum(f.stat().st_size for f in _kept_dir().rglob("*") if f.is_file()) if _kept_dir().exists() else 0, "keep": _keep(), "supervised": _supervised(), "python": sys.version.split()[0], "restart": {**RESTART, "jobs": len(jobs.JOBS)} if RESTART else None}
 
 @router.put("/node/code")
 async def code_put(request):
@@ -108,13 +124,13 @@ async def code_put(request):
     pip = await asyncio.to_thread(_requirements, "requirements.txt" in changes)
     by = _supervised()
     journal.event("node.code", id=rec["id"], before=rec["before"], after=rec["after"], replaced=len(rec["replaced"]), added=len(rec["added"]), removed=len(rec["removed"]), by=by)
-    _restart_later(by)
+    _restart_later(by, *_work(b))
     return {**rec, "requirements": pip, "restarting": bool(by), "by": by, "note": "" if by else "this node was started by hand: start it again for the new code to run"}
 
 @router.post("/node/code/rollback")
 async def code_rollback(request):
     """The last kept version back: replaced and removed files restored, files the update added removed. The kept version is used up (the next rollback goes one further back)."""
-    kept = _kept()
+    b, kept = await json_body(request), _kept()
     if not kept: raise HTTPException(status_code=404, detail="no earlier version is kept here")
     rec, d = kept[0], _kept_dir() / kept[0]["id"]
     for rel in rec["added"]: _safe(rel).unlink(missing_ok=True)
@@ -123,5 +139,5 @@ async def code_rollback(request):
     pip = await asyncio.to_thread(_requirements, "requirements.txt" in rec["replaced"])
     by = _supervised()
     journal.event("node.code.rollback", id=rec["id"], to=rec["before"], by=by)
-    _restart_later(by)
+    _restart_later(by, *_work(b))
     return {"back_to": rec["before"], "fingerprint": fingerprint(await asyncio.to_thread(files)), "requirements": pip, "restarting": bool(by), "by": by}

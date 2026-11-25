@@ -232,6 +232,25 @@
       "capabilities": [
        "speech_to_text"
       ]
+     },
+     {
+      "root": "audio_models",
+      "glob": [
+       "speaker/*.onnx"
+      ],
+      "capabilities": [
+       "speaker_embed"
+      ]
+     },
+     {
+      "root": "audio_models",
+      "dirs": [
+       "whisper/faster-whisper-*"
+      ],
+      "name": "(faster-whisper-.+)$",
+      "capabilities": [
+       "speech_to_text"
+      ]
      }
     ],
     "info": {
