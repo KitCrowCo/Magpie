@@ -116,6 +116,14 @@
    "label": "Smallest context share per request",
    "type": "integer",
    "when": "next load"
+  },
+  "overcommit_gb": {
+   "label": "How far over the system-RAM budget a start may be estimated (GB)",
+   "type": "number",
+   "default": 1,
+   "min": 0,
+   "when": "next load",
+   "hint": "A start estimated more than this over what the machine can give is refused with who holds the memory: on a machine whose GPU memory is system RAM such a load stalls the whole machine instead of failing. Within it the estimate only warns and the load decides."
   }
  },
  "drivers": [

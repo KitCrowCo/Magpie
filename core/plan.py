@@ -3,7 +3,7 @@ make(): for one capability and model - what it needs (its adapter's plan), what 
 knobs(): every adjustable value as one typed list, from each module's own declaration ("settings" in its module.json) and the node's own (CORE). A knob nobody set is on auto: the node decides, and says what auto comes to when it can.
 A portal draws both with one generic panel and holds no program's setting names: an adapter adds a knob, or a way, by adding data."""
 import types
-from core import settings, budget, services, modules, hardware
+from core import settings, budget, services, modules, hardware, pools
 
 CORE = {   # the node's own knobs, in the same shape a module declares its settings
     "scheduler.alone": {"type": "list", "label": "Run alone", "when": "now", "hint": "service names (globs, e.g. colibri:*) that run by themselves: everything else on this node stops while one is up, and it stops when other work needs the node"},
@@ -41,6 +41,11 @@ def _alone_set(a, model: str, service: str) -> dict:
 
 def make(capability: str, model: str = "", want: dict = None, adapter: str = "") -> dict:
     """{"fits": "yes" | "yes_if" | "no", "needs", "have", "ways", "will"}. LookupError when nothing here does this."""
+    if model.startswith("pool~"):   # a pool: the plan of the member a request of this kind would go to now (core/pools.py pick)
+        try: member = pools.pick(model[5:], capability)["model"]
+        except KeyError as e: raise LookupError(e.args[0])
+        inner = make(capability, member, want, adapter)
+        return {**inner, "pool": model[5:], "member": member, "will": f"""Pool {model[5:]}: a request of this kind would go to {member} now (each goes where it would finish first). {inner.get("will", "")}"""}
     a = modules.resolve(capability, model, adapter)
     if not a and (off := modules.waking(capability, model) or next((m["standby"] for m in modules.standby(capability) if m["name"] == model), "")):
         on = settings.get("modules.activate_on_call", True)

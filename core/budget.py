@@ -31,8 +31,8 @@ def alone(name: str, need: dict) -> bool:
     return bool(need.get("alone")) or any(fnmatch.fnmatch(name, p) for p in settings.get("scheduler.alone", []) or [])
 
 def can_free(services: dict, name: str = "", alone: bool = False) -> float:
-    """The most this service could be given: free now, plus what everything stoppable holds (everything, when it runs alone), plus what it holds itself. An estimate is capped at this, so a rough number never refuses a load the real load decides."""
-    return round(free_gb() + sum(LEASES.get(s.name, {}).get("ram_gb", 0.0) for s in services.values() if s.running() and (alone or s.name == name or not LEASES.get(s.name, {}).get("keep"))) - 0.05, 2)
+    """The most this service could be given: free now, plus what everything stoppable holds (everything, when it runs alone), plus what it holds or is about to take itself. Its own lease counts whether or not it runs yet: the scheduler leases a service's memory before loading it, and free_gb takes a lease not yet measured off what is free - without adding it back, a service would be planned around its own reservation. An estimate is capped at this, so a rough number never refuses a load the real load decides."""
+    return round(free_gb() + (LEASES.get(name) or {}).get("ram_gb", 0.0) + sum(LEASES.get(s.name, {}).get("ram_gb", 0.0) for s in services.values() if s.name != name and s.running() and (alone or not LEASES.get(s.name, {}).get("keep"))) - 0.05, 2)
 
 def fits(need_gb: float, services: dict, exclude: str = "", alone: bool = False) -> dict:
     """{"fits": bool, "evict": [idle service names to stop, oldest use first], "busy": [names that would also have to go but are working or starting]}. A kept service is never chosen for its memory. alone: every other running service has to go, kept or not; a running service that itself runs alone always has to go. A need of 0 or less asks for no memory."""

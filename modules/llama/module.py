@@ -91,13 +91,21 @@ def model_meta_sync(m: dict) -> dict:
 
 async def model_meta(m: dict) -> dict: return await asyncio.to_thread(model_meta_sync, m)
 
-def _mmproj(path: str) -> list: return sorted(glob.glob(os.path.join(os.path.dirname(path), "*mmproj*.gguf"))) if os.path.dirname(path) != local_dir().rstrip("/") else []   # a vision projector in the model's own folder enables image input
+_PREC = re.compile(r"[-_.](?:ud-)?(?:i?q\d\w*|bf16|f16|f32|fp16|mxfp4\w*)$", re.I)   # a quantization or precision at the end of a file name
+def _base(name: str) -> str: return _PREC.sub("", re.sub(r"(?i)mmproj[-_.]?|[-_.]?mmproj", "", Path(name).stem)).lower()   # a model or projector file's name without "mmproj" and its precision: what a model and its projector share
+
+def _mmproj(m: dict) -> list:
+    """The vision projector of a model, which enables image input: an Ollama store model's projector layer; any projector in a model's own folder; in the shared gguf_local folder, a projector whose name, without "mmproj" and its precision, is the model's own (mmproj-Qwen3-VL-8B-F16.gguf for Qwen3-VL-8B-Q4_K_M.gguf)."""
+    if m.get("manifest"): return [p] if (p := _layer(m["manifest"], "application/vnd.ollama.image.projector")) else []
+    d = os.path.dirname(m["path"])
+    if d != local_dir().rstrip("/"): return sorted(glob.glob(os.path.join(d, "*mmproj*.gguf")))
+    return [p for p in sorted(glob.glob(os.path.join(d, "*mmproj*.gguf"))) if _base(p) and _base(p) == _base(re.sub(r"-\d+-of-\d+\.gguf$", ".gguf", m["path"]))]
 
 def _caps(m: dict) -> list:
     """What a model file can be asked to do, from its header: an embedding architecture embeds, everything else chats; a projector beside it adds vision."""
     meta, embed = model_meta_sync(m), settings.get("llama.embed_archs", [])
     if meta.get("general.architecture") in embed or meta.get("pooling_type"): return ["embed"]
-    return ["chat", "generate", "decide", *(["vision"] if _mmproj(m["path"]) else [])]
+    return ["chat", "generate", "decide", *(["vision"] if _mmproj(m) else [])]
 
 def _held(m: dict) -> dict:
     """Where a model's files are and how they are moved, removed and renamed (core/api.py): "paths" its files; "copy_as" where each goes on another machine (an Ollama store's blob becomes a file of its own in gguf_local, its vision projector beside it: the store's other parts are Ollama's); "unstore" the same moves made on this machine, to leave the store; "remove" what removing it deletes (a store's manifest, and its blobs no other manifest uses); "rename" what is renamed and how (a file, or a store's manifest as an Ollama tag)."""
@@ -154,17 +162,18 @@ async def _settle(most_s: float = 30.0) -> float:
         a = b
     return a
 
-def _held_now() -> str:
+def _held_now(own: str = "") -> str:
     """Who holds this machine's memory now: each program this node runs (its lease), and the rest of the machine (the operating system, other programs, a process still freeing its memory)."""
     run = [(s.name, (budget.LEASES.get(s.name) or {}).get("ram_gb", 0.0)) for s in services.running()]
     rest = hardware.facts()["ram_gb"] - hardware.mem_avail_gb() - sum(g for _, g in run)
-    return ", ".join([*(f"{n} {g:.1f} GB" for n, g in run if g), f"outside this node's programs {max(0.0, rest):.1f} GB"])
+    coming = [(n, l["ram_gb"]) for n, l in budget.LEASES.items() if not l["measured"] and n != own and n not in {s.name for s in services.running()}]   # reserved by programs being started, not yet using it
+    return ", ".join([*(f"{n} {g:.1f} GB" for n, g in run if g), *(f"{n} {g:.1f} GB reserved while it starts" for n, g in coming if g), f"outside this node's programs {max(0.0, rest):.1f} GB", f"kept for the system {budget.reserve_gb():.1f} GB (resources.reserve_gb)"])
 
-def _too_far_over(plan: dict) -> str:
+def _too_far_over(plan: dict, own: str = "") -> str:
     """A start the estimate puts far beyond what the machine has (more than llama.overcommit_gb, default 1, over its system-RAM budget) is not made: on a machine whose GPU memory is system RAM such a load stalls the whole machine instead of failing. Within that margin the estimate only warns and the load decides. Answers the reason with what holds the memory, or ""."""
     e, margin = plan.get("est") or {}, float(settings.get("llama.overcommit_gb", 1))
     if plan.get("fits") is not False or not e.get("ram_gb") or e["ram_gb"] - e.get("host_budget_gb", 0) <= margin: return ""
-    return f"""not started: {plan.get("model")} at context {e.get("ctx")} needs about {e["ram_gb"]} GB of system RAM ({e.get("gpu_gb")} GB on the GPU) and this machine can give it {e.get("host_budget_gb")} GB now (GPU {e.get("gpu_budget_gb")} GB). Holding memory: {_held_now()}. A load this far over can stall the whole machine. Free memory (stop what holds it), lower the context window, or raise llama.overcommit_gb in node.json to try anyway."""
+    return f"""not started: {plan.get("model")} at context {e.get("ctx")} needs about {e["ram_gb"]} GB of system RAM ({e.get("gpu_gb")} GB on the GPU) and this machine can give it {e.get("host_budget_gb")} GB now (GPU {e.get("gpu_budget_gb")} GB). Holding memory: {_held_now(own)}. A load this far over can stall the whole machine. Free memory (stop what holds it), lower the context window, or raise llama.overcommit_gb in node.json to try anyway."""
 
 def _exit_said(proc, tail: list) -> str: return f"""exit {proc.returncode}{" (" + signal.Signals(-proc.returncode).name + ")" if proc.returncode is not None and proc.returncode < 0 and -proc.returncode in signal.valid_signals() else ""}; its last lines: {" | ".join(l.strip() for l in tail[-3:] if l.strip()) or "none"}"""   # how it ended and what it said last, so the reason is shown where the failure is
 
@@ -300,7 +309,7 @@ class MainServer(Service):
             print(f"""[OPT] {n} request(s) at once, {int(p.get("ctx") or 0) // n} tokens each{f" (asked {asked})" if asked else ""}{"" if plan.get("fits") is not False else " - NOT fitting by the estimate, loaded as asked: the load decides"}""", flush=True)
             if n > 1: plan["features"] = {**plan.get("features", {}), "ring_restore": False}
             print("[OPT] plan:", json.dumps({k: plan[k] for k in ("mode", "goals", "experiments", "rules", "params", "bounds", "est", "fits", "notes") if k in plan}), flush=True)
-            if (over := _too_far_over(plan)): raise HTTPException(status_code=507, detail=over)
+            if (over := _too_far_over(plan, self.name)): raise HTTPException(status_code=507, detail=over)
             lora_files = [os.path.join(lora_dir(), l) for l in loras]
             if missing := [l for l in lora_files if not os.path.exists(l)]: raise HTTPException(status_code=404, detail=f"LoRA file(s) not found: {missing}")
             o = body.get("options") if isinstance(body.get("options"), dict) else {}
@@ -308,7 +317,7 @@ class MainServer(Service):
             self.port = int(self.spec.get("port") or os.getenv("INTERNAL_LLAMA_PORT") or services.free_port())
             cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
             for lf in lora_files: cmd += ["--lora", lf]
-            if (mm := _mmproj(model["path"])) and os.getenv("LLAMA_MMPROJ", "auto") != "off": cmd += ["--mmproj", mm[0]]
+            if (mm := _mmproj(model)) and os.getenv("LLAMA_MMPROJ", "auto") != "off": cmd += ["--mmproj", mm[0]]
             self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots = model, list(loras), plan, session, "starting", False, n
             self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "parallel": n}
             print("[LLAMA] cmd:", cmd, "env overrides:", plan["env"], flush=True)
