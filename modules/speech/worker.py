@@ -14,6 +14,8 @@ import httpx, uvicorn
 
 MODELS_DIR = Path(os.getenv("SPEECH_MODELS_DIR", "/models"))
 WHISPER_DIR, VOICES_DIR = MODELS_DIR / "whisper", MODELS_DIR / "piper"
+WAKE_DIR = MODELS_DIR / "wakeword"   # openWakeWord: its two shared feature models (melspectrogram.onnx, embedding_model.onnx) and one .onnx per wake word (the pre-trained ones fetched at install; trained ones dropped in)
+WAKE_SHARED = {"melspectrogram", "embedding_model", "silero_vad"}   # files in WAKE_DIR that are not wake words
 STT_MODEL = os.getenv("STT_MODEL", "small")              # tiny / base / small / medium / large-v3 / distil-* or a local CTranslate2 dir
 STT_DEVICE = os.getenv("STT_DEVICE", "cpu")
 STT_COMPUTE = os.getenv("STT_COMPUTE_TYPE", "int8")     # int8 is the fast CPU path; float32 for max accuracy
@@ -130,14 +132,27 @@ def _kokoro():
     return _ENGINES["kokoro"]
 
 _G2P: dict = {}   # Kokoro language -> misaki G2P, for the languages espeak-ng phonemizes badly
+G2P_OF = {"cmn": ("misaki.zh", "ZHG2P", "misaki[zh]"), "ja": ("misaki.ja", "JAG2P", "misaki[ja]")}   # Kokoro's Chinese and Japanese voices were trained on misaki's phonemes (pinyin tones for Mandarin); espeak-ng's are barely understandable for them
+KOKORO_ZH_VERSION = os.getenv("KOKORO_ZH_G2P_VERSION", "")   # "1.1" for the kokoro v1.1-zh model; empty for v1.0
+
+def _g2p(lang: str):
+    """The misaki phonemizer for a Kokoro language, made once; None where espeak-ng is used (every other language, and Japanese when misaki[ja] is not installed - it needs pyopenjtalk)."""
+    if lang not in G2P_OF: return None
+    if lang not in _G2P:
+        mod, cls, pkg = G2P_OF[lang]
+        try: _G2P[lang] = getattr(__import__(mod, fromlist=[cls]), cls)(**({"version": KOKORO_ZH_VERSION} if lang == "cmn" and KOKORO_ZH_VERSION else {}))
+        except ImportError:
+            if lang == "cmn": raise HTTPException(status_code=503, detail=f"Kokoro's Chinese voices need {pkg} (pip install '{pkg}' in the speech program, or Install again): espeak-ng's Mandarin is barely understandable")
+            _G2P[lang] = None
+    return _G2P[lang]
 
 def _kokoro_wav(name: str, text: str, length_scale) -> bytes:
     k = _kokoro()
     if name not in k.get_voices(): raise HTTPException(status_code=404, detail=f"""kokoro voice {name!r} not in {KOKORO_VOICES} - available: {", ".join(k.get_voices())}""")
     lang = KOKORO_LANGS.get(name[:1], "en-us")
     try:
-        # Kokoro handles Japanese/Mandarin text directly; no G2P needed for languages where G2P is still needed, add them back later
-        samples, sr = k.create(text, voice=name, speed=_speed(length_scale), lang=lang)
+        if (g := _g2p(lang)): samples, sr = k.create((lambda r: r[0] if isinstance(r, tuple) else r)(g(text)), voice=name, speed=_speed(length_scale), lang=lang, is_phonemes=True)
+        else: samples, sr = k.create(text, voice=name, speed=_speed(length_scale), lang=lang)
     except ValueError as e: raise HTTPException(status_code=400, detail=f"kokoro: {e}")
     return _wav(samples, sr)
 
@@ -233,6 +248,49 @@ async def api_speak(request: Request):
 
 @app.get("/api/voices")
 async def api_voices(): return {"default": default_voice(), "engines": sorted(TTS_ENGINES), "installed": installed_voices(), "how_to_add": {"piper": "one-off download from huggingface.co/rhasspy/piper-voices into piper/", "kokoro": "kokoro-v1.0.onnx + voices-v1.0.bin in kokoro/ (54 voices, ids listed in installed)", "espeak": "Tagalog via eSpeak-ng system binary (included in docker). Naturally lower quality than Piper/Kokoro but fully offline and free.", "clone": "clones/<name>/ref.wav (<= 12 s) + ref.txt (its exact words)"}}
+
+# --- Wake words (openWakeWord: a few MB of ONNX per word, milliseconds per second of sound on a CPU) ---
+
+_WAKE: dict = {}   # sorted tuple of wake words -> their openWakeWord model, made once
+_wake_lock = asyncio.Lock()
+
+def wake_words() -> list: return sorted(p.stem for p in WAKE_DIR.glob("*.onnx") if p.stem not in WAKE_SHARED) if WAKE_DIR.exists() else []
+
+def _wake_model(names: tuple):
+    if names not in _WAKE:
+        try: from openwakeword.model import Model
+        except ImportError: raise HTTPException(status_code=503, detail="wake words need openwakeword: Install again the speech program with wake words in its options")
+        miss = [n for n in names if not (WAKE_DIR / f"{n}.onnx").exists()]
+        if miss: raise HTTPException(status_code=404, detail=f"""no wake word {", ".join(miss)} in {WAKE_DIR} - there: {", ".join(wake_words()) or "none (Install again fetches the pre-trained ones)"}""")
+        _WAKE[names] = Model(wakeword_models=[str(WAKE_DIR / f"{n}.onnx") for n in names], inference_framework="onnx", melspec_model_path=str(WAKE_DIR / "melspectrogram.onnx"), embedding_model_path=str(WAKE_DIR / "embedding_model.onnx"))
+    return _WAKE[names]
+
+def _pcm16k(audio: bytes):
+    """Any WAV as 16 kHz mono int16, with half a second of silence each side (the word detector looks at about 1.5 s around each moment)."""
+    import numpy as np, soundfile as sf
+    x, sr = sf.read(io.BytesIO(audio), dtype="float32", always_2d=True)
+    x = x.mean(axis=1)
+    if sr != 16000: x = np.interp(np.arange(0, len(x) * 16000 / sr) * sr / 16000, np.arange(len(x)), x)
+    pad = np.zeros(8000, dtype=np.float32)
+    return (np.clip(np.concatenate([pad, x, pad]), -1, 1) * 32767).astype(np.int16)
+
+def _wake_sync(audio: bytes, names: tuple, threshold: float) -> dict:
+    t0, m, pcm, best = time.time(), _wake_model(names), _pcm16k(audio), {}
+    m.reset()
+    for i in range(0, len(pcm) - 1279, 1280):   # 80 ms frames, as openWakeWord takes them
+        for k, v in m.predict(pcm[i:i + 1280]).items(): best[k] = max(best.get(k, 0.0), float(v))
+    return {"scores": {k: round(v, 3) for k, v in best.items()}, "woken": sorted(k for k, v in best.items() if v >= threshold), "threshold": threshold, "seconds": round(len(pcm) / 16000 - 1, 2), "ms": round((time.time() - t0) * 1000)}
+
+@app.post("/api/wake")
+async def api_wake(request: Request):
+    """body: {audio_b64 (WAV), words? (wake word names; empty: every one here), threshold? (0-1, default 0.5)}: each word's best score over the recording and those at or over the threshold."""
+    b = await request.json()
+    names = tuple(sorted(b.get("words") or b.get("model") and [b["model"]] or wake_words()))
+    if not names: raise HTTPException(status_code=404, detail=f"no wake words in {WAKE_DIR}: Install again the speech program with wake words in its options")
+    async with _wake_lock: return await asyncio.to_thread(_wake_sync, _unb64(b.get("audio_b64", "")), names, float(b.get("threshold") or 0.5))
+
+@app.get("/api/wake")
+async def api_wake_list(): return {"words": wake_words(), "dir": str(WAKE_DIR), "how_to_add": "a trained openWakeWord model (<word>.onnx) dropped into this folder; the pre-trained ones (alexa, hey_jarvis, hey_mycroft, hey_rhasspy ...) are fetched at install"}
 
 @app.get("/api/languages")
 async def api_languages():

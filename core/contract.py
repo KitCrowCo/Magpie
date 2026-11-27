@@ -10,6 +10,7 @@ CONTRACT = {
  "decide": {"request": ["model", "input", "choices"], "optional": ["system"], "result": ["choice"]},
  "speech_to_text": {"request": ["audio_b64"], "optional": ["language", "model", "vad_filter", "initial_prompt", "beam_size"], "result": ["text"]},
  "text_to_speech": {"request": ["text"], "optional": ["voice", "length_scale", "language"], "result": ["audio_b64", "format"]},   # language: the code of the text's language, for a voice that speaks several (a program whose voices each speak one ignores it)
+ "wake_detect": {"request": ["audio_b64"], "optional": ["words", "threshold", "model"], "result": ["scores", "woken"]},   # openWakeWord: each wake word's best score over a recording
  "speaker_embed": {"request": ["audio_b64"], "result": ["embedding"]},
  "text_encode": {"request": ["prompt"], "optional": ["job_id", "max_sequence_length", "hard_truncate", "force_recompute", "include_negative"], "result": ["job_id"]},
  "image_generate": {"request": ["prompt"], "result": ["file_name"]},

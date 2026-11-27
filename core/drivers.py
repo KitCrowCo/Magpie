@@ -2,7 +2,7 @@
 "Best" means: runs well here, with the fewest added dependencies. A program already on the machine is a driver that needs nothing. Open standards come first (Vulkan, CPU, Metal on a Mac); a driver for anything else is one more data block in a module.json, by whoever wants it.
 A driver: {"name", "detect": {"bins", "files"} (present = usable as it is), "requires" (core/hardware.unmet: what no install can fix), "programs": [needed to build], "files": [headers and the like], "system": {manager: [packages that provide those]}, "options": {name: {"default", "hint", "choices"}} (no default = someone must decide before install), "install": [steps], "provides": {name: path}, "env", "credits": {"project", "url", "license"}}.
 Steps: {"pip": [...], "index", "when"} into this module's venv; {"git", "ref", "to", "build": [argv...]}; {"run": argv, "cwd", "when"}; {"each": option, "run": argv}; {"copy": path, "to"}; {"line": text, "file"} (added once); {"fetch": url, "to", "when"}.
-Placeholders: {src} {env} {python} {dir} {jobs} {cpu_level} {gfx} {node_port} {local_key} {opt:name} {loc:name} {bin:name} {link:name}. Changing the machine itself (system packages) needs the owner's yes: setup.allow_system in node.json, the --allow-system flag, or running in a container or on Termux, where the machine is this node's."""
+Placeholders: {src} {env} {python} {dir} {jobs} {cpu_level} {gfx} {node_port} {local_key} {opt:name} {loc:name} {bin:name} {link:name}. Changing the machine itself (system packages) needs the owner's yes: setup.allow_system in node.json, the --allow-system flag, running in a container or on Termux (where the machine is this node's), or an install asked by an admin key with "system": {"allow": true} - a portal admin manages the machines for their owner. Such an install may carry the machine's administrator (sudo) password, given to sudo on its standard input for that install and never kept or logged."""
 import collections, os, re, sys, json, time, shutil, asyncio, subprocess
 from pathlib import Path
 from core import settings, hardware, journal, services
@@ -120,8 +120,13 @@ def _commit(to: Path) -> str:
     r = subprocess.run([*_git(to), "log", "-1", "--format=%h %cs"], cwd=to, capture_output=True, text=True)
     return r.stdout.strip() or f"unknown commit ({r.stderr.strip()[:80]})"
 
-async def _run(argv: list, cwd=None, env: dict = None):
-    proc = await asyncio.create_subprocess_exec(*map(str, argv), cwd=cwd, env={**os.environ, "HF_HUB_DISABLE_TELEMETRY": "1", **(env or {})}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+async def _run(argv: list, cwd=None, env: dict = None, stdin: str = None):
+    """argv run with its output as progress lines; stdin (a password for sudo -S) is written once and closed, never shown."""
+    proc = await asyncio.create_subprocess_exec(*map(str, argv), cwd=cwd, env={**os.environ, "HF_HUB_DISABLE_TELEMETRY": "1", **(env or {})}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL)
+    if stdin is not None:
+        proc.stdin.write(stdin.encode() + b"\n")
+        await proc.stdin.drain()
+        proc.stdin.close()
     tail, said = collections.deque(maxlen=6), []    # said: the lines a compiler, linker or build tool marks as the failure (each in full, up to 30), so the cause is not lost behind a warning that merely contains the word "error"
     async for line in proc.stdout:
         s = line.decode(errors="replace").rstrip()
@@ -130,16 +135,21 @@ async def _run(argv: list, cwd=None, env: dict = None):
         yield {"line": s}
     if await proc.wait(): raise RuntimeError(f"""exit {proc.returncode}: {" ".join(map(str, argv))} | {" | ".join([*said, *[x for x in tail if x not in said]])}""")
 
-async def _system(d: dict):
-    """Brings in what the driver needs from the system, if anything is missing and the owner allows it."""
-    miss = missing(d)
+async def _system(d: dict, system: dict = None):
+    """Brings in what the driver needs from the system, if anything is missing and the owner allows it (system_allowed, or this install's "allow" from an admin). With a "password", sudo reads it (-S); without, sudo must not need one (-n), and saying so is the error."""
+    miss, system = missing(d), system or {}
     if not miss: return
     m, pkgs = manager(), (d.get("system") or {}).get(manager(), [])
-    if not system_allowed(): raise RuntimeError(f"""needs {miss}: run {m} install {" ".join(pkgs)} (or allow it: setup.allow_system in node.json)""")
-    sudo = [] if m == "pkg" or m == "brew" or os.geteuid() == 0 else ["sudo", "-n"]
-    if m == "apt-get":
-        async for p in _run([*sudo, m, "update", "-q"]): yield p
-    async for p in _run([*sudo, m, *({"pacman": ["-S", "--noconfirm"], "apk": ["add"]}.get(m, ["install", "-y"] if m != "brew" else ["install"])), *pkgs], env={"DEBIAN_FRONTEND": "noninteractive"}): yield p
+    if not (system_allowed() or system.get("allow")): raise RuntimeError(f"""needs {miss}: {m} would install {" ".join(pkgs)}. Allow it for this install (the portal's install form: Let it install system packages, with the machine's administrator password if it asks for one), allow it always (setup.allow_system in node.json), or run {m} install {" ".join(pkgs)} on the machine yourself""")
+    pw = str(system.get("password") or "") or None
+    sudo = [] if m == "pkg" or m == "brew" or os.geteuid() == 0 else ["sudo", "-S", "-p", ""] if pw else ["sudo", "-n"]
+    try:
+        if m == "apt-get":
+            async for p in _run([*sudo, m, "update", "-q"], stdin=pw if sudo else None): yield p
+        async for p in _run([*sudo, m, *({"pacman": ["-S", "--noconfirm"], "apk": ["add"]}.get(m, ["install", "-y"] if m != "brew" else ["install"])), *pkgs], env={"DEBIAN_FRONTEND": "noninteractive"}, stdin=pw if sudo else None): yield p
+    except RuntimeError as e:
+        if "password is required" in str(e) or "incorrect password" in str(e).lower() or "sorry, try again" in str(e).lower(): raise RuntimeError(f"""installing {" ".join(pkgs)} needs the machine's administrator (sudo) password{" - the one given was not accepted" if pw else ""}: give it in the install form (used for this install only, never kept)""")
+        raise
     if still := missing(d): raise RuntimeError(f"still missing after installing {pkgs}: {still}")
 
 async def _step(step: dict, name: str, d: dict, opts: dict):
@@ -187,7 +197,7 @@ async def _step(step: dict, name: str, d: dict, opts: dict):
         yield {"status": f"""fetching {step["fetch"]}"""}
         async for p in files.pull_file(f(step["fetch"]), Path(f(step["to"]))): yield p
 
-async def install(name: str, spec: dict, wanted: str = "", options: dict = None):
+async def install(name: str, spec: dict, wanted: str = "", options: dict = None, system: dict = None):
     """Installs a driver for this module and records it. Yields progress lines, ending with status success or error. Nothing is recorded until every step worked, so a failed install leaves the module as it was."""
     d = choose(spec, wanted)
     try:
@@ -198,7 +208,7 @@ async def install(name: str, spec: dict, wanted: str = "", options: dict = None)
         if und := [k for k in d.get("options", {}) if k not in opts]: raise RuntimeError(f"needs a decision before install: {und}")
         opts = {k: fill(v, name, d, {}) if isinstance(v, str) else v for k, v in opts.items()}
         yield {"status": f"""driver {d["name"]} for {name}""", "options": opts}
-        async for p in _system(d): yield p
+        async for p in _system(d, system): yield p
         for step in d.get("install", []):
             if when(step, opts):
                 async for p in _step(step, name, d, opts): yield p

@@ -110,7 +110,7 @@ def _caps(m: dict) -> list:
 def _held(m: dict) -> dict:
     """Where a model's files are and how they are moved, removed and renamed (core/api.py): "paths" its files; "copy_as" where each goes on another machine (an Ollama store's blob becomes a file of its own in gguf_local, its vision projector beside it: the store's other parts are Ollama's); "unstore" the same moves made on this machine, to leave the store; "remove" what removing it deletes (a store's manifest, and its blobs no other manifest uses); "rename" what is renamed and how (a file, or a store's manifest as an Ollama tag)."""
     paths = [settings.where(f) for f in m["files"]]
-    if m["source"] != "ollama_store": return {"paths": paths, "rename": {**settings.where(m["files"][0]), "style": "file"} if len(m["files"]) == 1 else {}}
+    if m["source"] != "ollama_store": return {"paths": [*paths, *(settings.where(p) for p in _mmproj(m))], "remove": paths, "rename": {**settings.where(m["files"][0]), "style": "file"} if len(m["files"]) == 1 else {}}   # a copy takes its vision projector along; removing it leaves the projector (other quantizations of the same model may use it)
     used = {d for mp in glob.glob(os.path.join(models_dir(), "manifests", "**", "*"), recursive=True) if os.path.isfile(mp) and mp != m["manifest"] for d in _digests(mp)}   # blobs other manifests still use stay
     mine = [os.path.join(models_dir(), "blobs", d.replace(":", "-")) for d in _digests(m["manifest"]) if d not in used]
     name, proj = m["name"].replace(":latest", "").replace(":", "_").replace("/", "_"), _layer(m["manifest"], "application/vnd.ollama.image.projector")
@@ -517,7 +517,7 @@ class LlamaAdapter(Adapter):
         if not b.get("choices"): raise HTTPException(status_code=400, detail="decide needs choices")
         msgs = b.get("messages") or [*([{"role": "system", "content": b["system"]}] if b.get("system") else []), {"role": "user", "content": str(b.get("input") or "")}]
         r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(msgs), "stream": False, "temperature": 0, "n_predict": int(b.get("max_tokens", 32)), "grammar": "root ::= " + " | ".join(json.dumps(str(c)) for c in b["choices"]), "chat_template_kwargs": {"enable_thinking": False}})
-        if r.status_code != 200: raise HTTPException(status_code=r.status_code, detail=r.text[:400])
+        if r.status_code != 200: raise HTTPException(status_code=r.status_code, detail=r.text)
         return {"choice": ((r.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip(), "ms": round((time.time() - t0) * 1000), "model": job.model}
 
     async def _main_stream(self, job, sv):

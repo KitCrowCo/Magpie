@@ -489,15 +489,15 @@ async def module_deactivate(request, name: str): return await modules.deactivate
 
 @router.post("/modules/{name}/install")
 async def module_install(request, name: str):
-    """{"driver" (blank = the best that fits), "options", "activate" (default true)}: progress lines as it goes. Each module's dependencies live in its own environment. Installing another driver replaces this module's and leaves the rest of the node alone."""
+    """{"driver" (blank = the best that fits), "options", "activate" (default true), "system": {"allow", "password"} (this install may add system packages; the password goes to sudo and is not kept)}: progress lines as it goes. Each module's dependencies live in its own environment. Installing another driver replaces this module's and leaves the rest of the node alone."""
     if name not in modules.ALL: raise HTTPException(status_code=404, detail=f"no module {name}")
     b = await json_body(request)
     async def lines():
         ok = False
         for dep in modules.ALL[name]["spec"].get("needs", []):
             if not modules._ready(dep):
-                async for p in drivers.install(dep, modules.ALL[dep]["spec"]): yield json.dumps(p) + "\n"
-        async for p in drivers.install(name, modules.ALL[name]["spec"], str(b.get("driver") or ""), b.get("options")):
+                async for p in drivers.install(dep, modules.ALL[dep]["spec"], system=b.get("system")): yield json.dumps(p) + "\n"
+        async for p in drivers.install(name, modules.ALL[name]["spec"], str(b.get("driver") or ""), b.get("options"), b.get("system")):
             ok = ok or p.get("status") == "success"
             yield json.dumps(p) + "\n"
         if ok and b.get("activate", True) and not modules.ALL[name]["active"]:

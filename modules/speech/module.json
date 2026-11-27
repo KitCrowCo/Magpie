@@ -7,7 +7,8 @@
  "provides": [
   "speech_to_text",
   "text_to_speech",
-  "speaker_embed"
+  "speaker_embed",
+  "wake_detect"
  ],
  "settings": {
   "adapters.speech.runtime.env.STT_MODEL": {
@@ -78,6 +79,10 @@
     "voice": {
      "default": "en_US-lessac-medium",
      "hint": "A Piper voice, fetched at install when piper is among the engines"
+    },
+    "wake": {
+     "default": "alexa,hey_jarvis,hey_mycroft,hey_rhasspy",
+     "hint": "Wake words to fetch at install (openWakeWord's pre-trained ones, from its GitHub releases): alexa, hey_jarvis, hey_mycroft, hey_rhasspy, timer, weather; empty: all of them; none: no wake words (openwakeword not installed). A trained word of your own: its .onnx into audio_models/wakeword"
     }
    },
    "install": [
@@ -113,12 +118,14 @@
     },
     {
      "pip": [
-      "kokoro-onnx>=0.6.1"
+      "kokoro-onnx>=0.6.1",
+      "misaki[zh]"
      ],
      "when": {
       "opt": "engines",
       "has": "kokoro"
-     }
+     },
+     "_doc": "misaki[zh]: Kokoro's Chinese voices speak misaki's pinyin phonemes; espeak-ng's Mandarin is barely understandable. Japanese uses misaki[ja] when installed by hand (it builds pyopenjtalk), else espeak-ng"
     },
     {
      "run": [
@@ -160,6 +167,42 @@
       "opt": "engines",
       "has": "kokoro"
      }
+    },
+    {
+     "pip": [
+      "--no-deps",
+      "openwakeword>=0.6"
+     ],
+     "_doc": "--no-deps: openwakeword asks for tflite-runtime on Linux, which has no wheels for newer Pythons; it runs on onnxruntime here (inference_framework onnx)",
+     "when": {
+      "opt": "wake",
+      "isnt": "none"
+     }
+    },
+    {
+     "pip": [
+      "onnxruntime",
+      "tqdm",
+      "requests",
+      "scipy",
+      "scikit-learn"
+     ],
+     "when": {
+      "opt": "wake",
+      "isnt": "none"
+     }
+    },
+    {
+     "run": [
+      "{python}",
+      "-c",
+      "from openwakeword.utils import download_models; download_models([w.strip() for w in '{opt:wake}'.split(',') if w.strip()], target_directory='{loc:audio_models}/wakeword')"
+     ],
+     "when": {
+      "opt": "wake",
+      "isnt": "none"
+     },
+     "_doc": "fetches the shared feature models and the named words (tflite and onnx; onnx is used) from openWakeWord's GitHub releases: the only outside contact"
     }
    ],
    "credits": {
@@ -184,6 +227,13 @@
      },
      "speaker_embed": {
       "path": "/api/speaker/embed"
+     },
+     "wake_detect": {
+      "path": "/api/wake",
+      "when": {
+       "opt": "wake",
+       "isnt": "none"
+      }
      }
     },
     "runtime": {
@@ -251,6 +301,18 @@
       "capabilities": [
        "speech_to_text"
       ]
+     },
+     {
+      "root": "audio_models",
+      "glob": [
+       "kokoro/*.onnx"
+      ],
+      "capabilities": [
+       "text_to_speech"
+      ]
+     },
+     {
+      "call": "modules.speech.listing:wake_words"
      }
     ],
     "info": {
@@ -275,6 +337,13 @@
       "path": "/health",
       "stopped": {
        "status": "stopped"
+      }
+     },
+     "wake_list": {
+      "path": "/api/wake",
+      "remember": true,
+      "stopped": {
+       "words": []
       }
      }
     }
