@@ -1,6 +1,6 @@
 """core/hardware.py - what this machine is and how fast it is, for anything from a phone to a mini PC. Knows nothing about AI.
 facts(): probed once and kept. now(): memory, load and heat as of this moment. speed(): short measurements, run only on request and cached against the hardware. unmet(requires): why a module cannot run here, each with what would resolve it."""
-import ctypes, os, re, glob, json, time, shutil, hashlib, platform, threading, subprocess
+import ctypes, os, re, glob, json, time, shutil, hashlib, platform, threading, subprocess, collections
 from pathlib import Path
 from core import settings
 
@@ -129,10 +129,30 @@ def power_w() -> dict:
         if f and (v := _read(str(f)).strip()).isdigit(): out[_read(f"{h}/name").strip() or Path(h).name] = round(int(v) / 1e6, 1)
     return out
 
+# --- Outlet meters (the whole machine at the wall) ---
+# Read by Fleet's collectors of kind "power" (modules/fleet: a meter's local HTTP answer, e.g. a Tasmota plug's /cm?cmnd=Status%208), kept here so the node's state and every finished job can carry them.
+
+OUTLET: dict = {}                                        # meter name -> {"w": watts, "t": when read}
+OUTLET_RING = collections.deque(maxlen=4000)             # (t, watts summed over this machine's fresh meters), newest last
+
+def outlet_read(name: str, watts: float):
+    OUTLET[name] = {"w": float(watts), "t": time.time()}
+    OUTLET_RING.append((time.time(), outlet_w()))
+
+def outlet_w(max_age_s: float = 180.0) -> float:
+    """What the machine draws at the wall now: the sum of its meters read within max_age_s; None when no meter is set up or none was read lately."""
+    fresh = [m["w"] for m in OUTLET.values() if time.time() - m["t"] <= max_age_s]
+    return round(sum(fresh), 1) if fresh else None
+
+def energy_wh(t0: float, t1: float) -> float:
+    """Energy the whole machine drew at the wall between t0 and t1 (Wh): the mean of the meter readings in that span (or the last one before it, when read within 3 minutes) times its length; None without readings."""
+    span = [w for t, w in OUTLET_RING if t0 <= t <= t1 and w is not None] or [w for t, w in OUTLET_RING if t0 - 180 <= t < t0 and w is not None][-1:]
+    return round(sum(span) / len(span) * max(t1 - t0, 0.0) / 3600, 4) if span else None
+
 def now() -> dict:
     m = {l.split(":")[0]: int(l.split()[1]) / 1e6 for l in _read("/proc/meminfo").splitlines() if l.startswith(("SwapTotal", "SwapFree"))}
     load = os.getloadavg() if hasattr(os, "getloadavg") else (None,)
-    return {"ram_avail_gb": round(mem_avail_gb(), 1), "swap_used_gb": round(m.get("SwapTotal", 0) - m.get("SwapFree", 0), 1), "gpu_used_gb": gpu_used_gb(), "load1": round(load[0], 2) if load[0] is not None else None, "temp_c": _temp_c(), "power_w": power_w()}
+    return {"ram_avail_gb": round(mem_avail_gb(), 1), "swap_used_gb": round(m.get("SwapTotal", 0) - m.get("SwapFree", 0), 1), "gpu_used_gb": gpu_used_gb(), "load1": round(load[0], 2) if load[0] is not None else None, "temp_c": _temp_c(), "power_w": power_w(), "outlet_w": outlet_w(), "outlets": {k: {"w": v["w"], "age_s": round(time.time() - v["t"])} for k, v in OUTLET.items()}}
 
 def disk(path) -> dict:
     p = Path(path)

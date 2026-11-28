@@ -1,16 +1,25 @@
 """core/budget.py - the node's memory as one account shared by every service, instead of each engine assuming it owns the machine.
 A lease is what a running or starting service holds: its estimate until it is up, what it was measured to hold after that. fits() says whether a new load can go ahead and, if not, which idle services would have to go first.
-node.json "resources": {"mode": "full" | "carve", "reserve_gb": kept for the OS, "carve_gb": kept for things this node does not control}. Only "full" assumes everything else on the machine is Magpie's."""
+node.json "resources": {"mode": "full" | "carve", "reserve_gb": kept for the OS, "carve_gb": kept for things this node does not control (the portal itself on the machine that hosts it, a desktop, other containers)}. Only "full" assumes everything else on the machine is Magpie's. All three are node settings a manager can set (core/plan.py CORE)."""
 import fnmatch
 from core import settings, hardware
 
-LEASES: dict = {}   # service name -> {"ram_gb", "gpu_gb", "keep", "measured", "why"}
+LEASES: dict = {}   # service name -> {"ram_gb", "gpu_gb", "keep", "stay", "measured", "why"}
 
 def reserve_gb() -> float:
     r = settings.get("resources", {}) or {}
     return float(r.get("reserve_gb", 2.5)) + (float(r.get("carve_gb", 4)) if r.get("mode") == "carve" else 0.0)
 
-def lease(name: str, ram_gb: float, gpu_gb: float = 0.0, keep: bool = False, why: str = ""): LEASES[name] = {"ram_gb": float(ram_gb), "gpu_gb": float(gpu_gb), "keep": keep, "measured": False, "why": why}
+def kept(name: str, model: str = "") -> str:
+    """Why a service stays loaded ("" when nothing asks it to): its model or service name matches scheduler.keep (globs), or its model is a member on this node of a pool set to keep its members loaded (pools.<name>.keep).
+    A service that stays is never stopped to make room for other work, nor for being idle; it stops by hand, for an update, for work that runs alone, or to restart in a new configuration."""
+    for p in settings.get("scheduler.keep", []) or []:
+        if fnmatch.fnmatch(model or "", p) or fnmatch.fnmatch(name, p): return f"scheduler.keep {p}"
+    return next((f"pool~{n} keeps its members loaded" for n, pl in (settings.get("pools", {}) or {}).items() if pl.get("keep") and any(not c.get("source") and c.get("model") == model and c.get("enabled", True) for c in pl.get("candidates", []))), "")
+
+def lease(name: str, ram_gb: float, gpu_gb: float = 0.0, keep: bool = False, why: str = "", model: str = ""):
+    stay = kept(name, model)
+    LEASES[name] = {"ram_gb": float(ram_gb), "gpu_gb": float(gpu_gb), "keep": keep or bool(stay), "stay": stay, "measured": False, "why": why}
 
 def measured(name: str, ram_gb: float, gpu_gb: float = 0.0):
     if name in LEASES: LEASES[name].update(ram_gb=float(ram_gb), gpu_gb=float(gpu_gb), measured=True)
@@ -51,4 +60,4 @@ def fits(need_gb: float, services: dict, exclude: str = "", alone: bool = False)
 
 def view() -> dict:
     r = settings.get("resources", {}) or {}
-    return {"mode": r.get("mode", "full"), "reserve_gb": reserve_gb(), "ram_total_gb": hardware.facts()["ram_gb"], "ram_avail_gb": round(hardware.mem_avail_gb(), 1), "free_to_promise_gb": round(free_gb(), 1), "leases": LEASES}
+    return {"mode": r.get("mode", "full"), "carve_gb": float(r.get("carve_gb", 4)) if r.get("mode") == "carve" else 0.0, "reserve_gb": reserve_gb(), "ram_total_gb": hardware.facts()["ram_gb"], "ram_avail_gb": round(hardware.mem_avail_gb(), 1), "free_to_promise_gb": round(free_gb(), 1), "leases": LEASES}

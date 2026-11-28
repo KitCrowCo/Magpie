@@ -13,7 +13,7 @@ GET  /keys                       POST /keys, DELETE /keys/<id>"""
 import os, re, time, json, shutil, asyncio, signal, secrets
 from pathlib import Path
 import httpx
-from core import settings, auth, hardware, budget, services, jobs, journal, modules, drivers, contract, plan, pools
+from core import settings, auth, hardware, budget, services, jobs, journal, modules, drivers, contract, plan, pools, tidy, lanes
 from core.http import Router, Request, HTTPException, StreamingResponse, json_body, ndjson
 
 router = Router()
@@ -214,6 +214,27 @@ async def node_restart(request: Request):
 
 @router.post("/node/speed")
 async def node_speed(request: Request): return await asyncio.to_thread(hardware.speed, True, {"jobs": len(jobs.JOBS), "load1": round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None, "threads": hardware.facts()["threads"]})   # what else ran while it measured: a test beside running models reads low
+
+@router.get("/node/tidy", scope="admin")
+async def node_tidy(request: Request): return await tidy.survey()   # what the machine could let go of, measured; nothing changes (core/tidy.py)
+
+@router.post("/node/tidy/{item}")
+async def node_tidy_act(request: Request, item: str):
+    """One clean-up step a person chose: {"password": the machine's sudo password when the step needs one (used once, never kept), "keep_mb": for the journal}. Answers {"said", "survey"} (the survey again, after it)."""
+    b = await json_body(request)
+    try: said = await tidy.act(item, str(b.get("password") or ""), int(b.get("keep_mb") or 200))
+    except ValueError as e: raise HTTPException(status_code=400, detail=str(e))
+    journal.event("node.tidy", item=item, said=said)
+    return {"said": said, "survey": await tidy.survey()}
+
+@router.post("/node/lane")
+async def node_lane(request: Request):
+    """A direct link between two machines given (or relieved of) an address: {"iface", "address": "10.40.1.1/30", "remove": true to take it away, "password": the machine's sudo password (used once, never kept)}. Answers {"said", "net"} (the interfaces after it)."""
+    b = await json_body(request)
+    try: said = await (lanes.take if b.get("remove") else lanes.give)(str(b.get("iface") or ""), str(b.get("address") or ""), str(b.get("password") or ""))
+    except ValueError as e: raise HTTPException(status_code=400, detail=str(e))
+    journal.event("node.lane", iface=b.get("iface"), address=b.get("address"), remove=bool(b.get("remove")), said=said)
+    return {"said": said, "net": hardware.net()}
 
 # --- Paths between nodes (a portal measures node to node without either node holding the other's key) ---
 
@@ -525,13 +546,16 @@ async def policy_set(request: Request):
     try: v = settings.set_manager(b.get("rules") or {}, str(b.get("source") or request.state.key.get("name", "")))
     except ValueError as e: raise HTTPException(status_code=403, detail=str(e))
     journal.event("policy.set", version=v["version"], source=b.get("source"))
+    modules.stale()
     jobs.kick()
     return v
 
 @router.post("/policy/rollback")
 async def policy_rollback(request: Request):
-    try: return settings.rollback((await json_body(request))["version"])
+    try: v = settings.rollback((await json_body(request))["version"])
     except (ValueError, KeyError) as e: raise HTTPException(status_code=400, detail=str(e))
+    modules.stale()
+    return v
 
 @router.route("/settings", ("PATCH",))
 async def setting_set(request):
@@ -540,6 +564,7 @@ async def setting_set(request):
     try: v = settings.set_path(str(b["path"]), b.get("value"), str(b.get("source") or request.state.key.get("name", "")))
     except (ValueError, KeyError) as e: raise HTTPException(status_code=403, detail=str(e))
     journal.event("policy.set", version=v["version"], path=b["path"])
+    modules.stale()
     jobs.kick()
     return {"path": b["path"], "value": settings.get(str(b["path"])), "version": v["version"]}
 

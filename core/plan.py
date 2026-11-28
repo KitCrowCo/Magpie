@@ -16,6 +16,9 @@ CORE = {   # the node's own knobs, in the same shape a module declares its setti
     "modules.activate_on_call": {"type": "boolean", "label": "Turn an installed program on for work that names its model", "when": "now", "default": True, "hint": "the models of programs installed but off are listed (marked standby) so they can be pinned; with this on, the first work that names one turns its program on and it stays on. Off: such work is refused until the program is turned on"},
     "code.keep": {"type": "number", "label": "Earlier versions of Magpie's code kept", "when": "now", "default": 5, "min": 1, "hint": "each update keeps only the files it replaced; the oldest kept versions beyond this are removed at the next update"},
     "resources.reserve_gb": {"type": "number", "label": "Memory kept for the system (GB)", "when": "now", "default": 2.5, "min": 0, "hint": "never promised to any service"},
+    "resources.mode": {"type": "text", "label": "Is the machine all this node's", "when": "now", "default": "full", "choices": ["full", "carve"], "hint": "full: everything but the memory kept for the system is this node's to plan. carve: the memory below (Memory set aside for other programs) is also never promised - the portal itself on the machine that hosts it, a desktop, other containers"},
+    "resources.carve_gb": {"type": "number", "label": "Memory set aside for other programs (GB)", "when": "now", "default": 4, "min": 0, "hint": "with Is the machine all this node's = carve: kept free for programs this node does not run (on the machine that runs the portal: the portal, its database and its knowledge servers)"},
+    "scheduler.keep": {"type": "list", "label": "Stay loaded (model or service names)", "when": "now", "default": [], "hint": "globs, e.g. [\"Qwen3.8-27B*\", \"llama:embed\"]: once loaded, never stopped to make room for other work or for being idle (by hand, an update, work that runs alone or a new configuration still stop it). A pool can ask the same for its members (its Keep loaded). A model that stays holds its memory for good: the rest of the work has that much less"},
 }
 
 def _dig(node, path: str):
@@ -28,7 +31,7 @@ def _dig(node, path: str):
 
 def have(exclude: str = "") -> dict:
     """Memory now, who holds what, and what stopping would free: idle services the scheduler may stop for memory by itself, and everything else (running alone)."""
-    rows = [{"service": s.name, "owner": s.owner, "ram_gb": round((budget.LEASES.get(s.name) or {}).get("ram_gb", s.rss_gb()), 2), "measured": bool((budget.LEASES.get(s.name) or {}).get("measured")), "kept": bool((budget.LEASES.get(s.name) or {}).get("keep")), "working": s.active > 0 or s.status != "up", "model": s.meta.get("model", "")} for s in services.running() if s.name != exclude]
+    rows = [{"service": s.name, "owner": s.owner, "ram_gb": round((budget.LEASES.get(s.name) or {}).get("ram_gb", s.rss_gb()), 2), "measured": bool((budget.LEASES.get(s.name) or {}).get("measured")), "kept": bool((budget.LEASES.get(s.name) or {}).get("keep")), "stay": (budget.LEASES.get(s.name) or {}).get("stay", ""), "working": s.active > 0 or s.status != "up", "model": s.meta.get("model", "")} for s in services.running() if s.name != exclude]
     free = budget.free_gb()
     return {"ram_total_gb": hardware.facts()["ram_gb"], "ram_avail_gb": round(hardware.mem_avail_gb(), 1), "reserve_gb": budget.reserve_gb(), "free_gb": round(free, 1), "free_if_idle_stopped_gb": round(free + sum(r["ram_gb"] for r in rows if not r["kept"] and not r["working"]), 1), "free_if_alone_gb": round(free + sum(r["ram_gb"] for r in rows), 1), "holders": rows}
 
@@ -36,7 +39,7 @@ def have(exclude: str = "") -> dict:
 
 def _alone_set(a, model: str, service: str) -> dict:
     """The knob that makes this run alone: the program's own per-model setting when its module declares one, else this service's name added to scheduler.alone."""
-    if a.owner and "alone" in modules.ALL[a.owner]["spec"].get("settings", {}): return {f"{a.owner}.models.{model}.alone": True}
+    if a.owner and "alone" in modules.ALL[a.owner]["spec"].get("settings", {}): return {settings.path(a.owner, "models", model, "alone"): True}
     return {"scheduler.alone": sorted({*(settings.get("scheduler.alone", []) or []), service})}
 
 def make(capability: str, model: str = "", want: dict = None, adapter: str = "") -> dict:
@@ -83,5 +86,5 @@ def knobs(model: str = "", capability: str = "") -> list:
         a = modules.resolve(capability or "chat", model) or next((modules.ADAPTERS[m["adapter"]] for m in modules.models() if m["name"] == model), None)
         if not a or not a.owner: return []
         autos = a.knob_auto(model)
-        return [_knob(f"{a.owner}.models.{model}.{k}", k, d, a.owner, "asset", inherit=f"{a.owner}.{k}", auto=str(autos.get(k, ""))) for k, d in modules.ALL[a.owner]["spec"].get("settings", {}).items() if d.get("per") == "asset"]
+        return [_knob(settings.path(a.owner, "models", model, k), k, d, a.owner, "asset", inherit=f"{a.owner}.{k}", auto=str(autos.get(k, ""))) for k, d in modules.ALL[a.owner]["spec"].get("settings", {}).items() if d.get("per") == "asset"]
     return [_knob(k, k, d, "node", "node") for k, d in CORE.items()] + [_knob(f"{n}.{k}", k, d, n, "module") for n, m in modules.ALL.items() if m["active"] or modules._ready(n) for k, d in m["spec"].get("settings", {}).items()]   # an installed program that is off can be set up before it is turned on

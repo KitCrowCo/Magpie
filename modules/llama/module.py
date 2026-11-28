@@ -11,7 +11,7 @@ from core.http import Router, HTTPException, json_body
 from core.services import Service
 from modules.llm import oai
 from modules.llama import planner as optim
-from modules.llama.gguf_lite import Reader
+from modules.llama.gguf_lite import Reader, PREC as _PREC, pairing, fits, why_not, source_repos
 
 router = Router()
 def models_dir() -> str: return str(settings.location("text_models"))
@@ -55,7 +55,7 @@ def scan_models() -> list:
                 if os.path.exists(blob): out.append({"name": parts[-2] if parts[-1] == "latest" else f"{parts[-2]}:{parts[-1]}", "path": blob, "files": [blob], "size": _fsize(blob), "mtime": os.path.getmtime(mp), "source": "ollama_store", "manifest": mp})
             except Exception: continue
     for f in sorted(glob.glob(os.path.join(local_dir(), "**", "*.gguf"), recursive=True)):
-        if "mmproj" in os.path.basename(f).lower(): continue
+        if _is_projector(f): continue   # a projector is part of a model, not a model of its own
         shard = re.search(r"-(\d+)-of-\d+\.gguf$", f)
         if shard and int(shard.group(1)) != 1: continue
         files = sorted(glob.glob(re.sub(r"-\d+-of-(\d+)\.gguf$", r"-*-of-\1.gguf", f))) if shard else [f]
@@ -91,21 +91,72 @@ def model_meta_sync(m: dict) -> dict:
 
 async def model_meta(m: dict) -> dict: return await asyncio.to_thread(model_meta_sync, m)
 
-_PREC = re.compile(r"[-_.](?:ud-)?(?:i?q\d\w*|bf16|f16|f32|fp16|mxfp4\w*)$", re.I)   # a quantization or precision at the end of a file name
 def _base(name: str) -> str: return _PREC.sub("", re.sub(r"(?i)mmproj[-_.]?|[-_.]?mmproj", "", Path(name).stem)).lower()   # a model or projector file's name without "mmproj" and its precision: what a model and its projector share
 
-def _mmproj(m: dict) -> list:
-    """The vision projector of a model, which enables image input: an Ollama store model's projector layer; any projector in a model's own folder; in the shared gguf_local folder, a projector whose name, without "mmproj" and its precision, is the model's own (mmproj-Qwen3-VL-8B-F16.gguf for Qwen3-VL-8B-Q4_K_M.gguf)."""
-    if m.get("manifest"): return [p] if (p := _layer(m["manifest"], "application/vnd.ollama.image.projector")) else []
-    d = os.path.dirname(m["path"])
-    if d != local_dir().rstrip("/"): return sorted(glob.glob(os.path.join(d, "*mmproj*.gguf")))
-    return [p for p in sorted(glob.glob(os.path.join(d, "*mmproj*.gguf"))) if _base(p) and _base(p) == _base(re.sub(r"-\d+-of-\d+\.gguf$", ".gguf", m["path"]))]
+@lru_cache(maxsize=512)
+def _ident(path: str, mtime: float) -> dict:
+    """What a GGUF file's header says about pairing (gguf_lite.pairing), read once per file version (mtime keys the cache)."""
+    try: return pairing(Reader(path).fields)
+    except (OSError, ValueError, KeyError) as e: return {"arch": None, "named": "", "width": None, "ptype": "", "mrope": False, "deep": False, "vision": False, "audio": False, "inside": False, "error": str(e)}
+
+VISION_ARCHS = ("vl", "gemma3", "llama4", "mistral3", "pixtral", "idefics", "smolvlm", "internvl", "minicpmv", "llava", "glm4v", "moondream")   # text architectures (part of general.architecture) of model families that usually come with a vision projector: a hint only, never a capability
+
+def ident(path: str) -> dict: return _ident(path, os.path.getmtime(path))
+
+def projectors() -> list:
+    """Every projector file this node has in its text models folder (gguf_local, any depth), as paths."""
+    return sorted(f for f in glob.glob(os.path.join(local_dir(), "**", "*.gguf"), recursive=True) if _is_projector(f))
+
+def _is_projector(f: str) -> bool: return "mmproj" in os.path.basename(f).lower() or ident(f)["arch"] == "clip"   # by name, or by header when a projector's file name does not say so (read once per file version)
+
+def _own(m: dict) -> dict: return settings.get(settings.path("llama", "models", m["name"]), {}) or {}   # this model's own settings (llama.models.[<model>]: mmproj, capabilities)
+
+def _fit(m: dict, p: str): return fits(ident(m["path"]), ident(p))   # gguf_lite.fits: width, deepstack, multi-axis positions
+def _why_not(m: dict, p: str) -> str: return why_not(ident(m["path"]), ident(p))
+
+def _family(m: dict, p: str) -> bool:
+    """Whether a projector's type names the model's family (qwen3vl_merger for qwen3vl, gemma3 for gemma3); a general type (mlp, ldp, resampler) names none. Orders candidates only: InternVL and others pair with text models of another name."""
+    a, f = re.sub(r"[^a-z]", "", str(ident(m["path"])["arch"] or "").lower()), re.sub(r"[^a-z]", "", ident(p)["ptype"].split("_")[0].lower())
+    return bool(a and f) and (f in a or a in f)
+
+def _rank(m: dict, p: str) -> tuple:
+    """How close a fitting projector is to the model, best first: the model's own folder (a folder of its own, not gguf_local itself), the same name in both headers, the same file name without mmproj and precision, a type naming the model's family, the longest shared start of the file names. Names only order projectors that already fit."""
+    me, it, a, b = ident(m["path"]), ident(p), _base(re.sub(r"-\d+-of-\d+\.gguf$", ".gguf", m["path"])), _base(p)
+    return (os.path.dirname(p) != os.path.dirname(m["path"]) or os.path.dirname(m["path"]) == local_dir().rstrip("/"), not (me["named"] and me["named"] == it["named"]), not (a and a == b), not _family(m, p), -len(os.path.commonprefix([a, b])), p)
+
+def projector(m: dict) -> tuple:
+    """(the vision projector of a model or None, how it was found). Its own setting llama.models.[<model>].mmproj first (a file under gguf_local or a full path; "none": never one), then an Ollama store model's projector layer.
+    Otherwise every projector under gguf_local whose width fits the model's (the projector's projection_dim equals the model's embedding_length: the check llama-server makes) is a candidate, whatever the files are called;
+    the closest is used (_rank). When the headers do not say a width, projectors that do not say are candidates too, ranked after those that fit. When several fit and nothing but the file names tells them apart, the answer says so."""
+    own = str(_own(m).get("mmproj") or "").strip()
+    if own.lower() == "none": return None, "its setting says it has none"
+    if own: return (p, "its setting") if os.path.exists(p := own if os.path.isabs(own) else os.path.join(local_dir(), own)) else (None, f"its setting names {own}, which is not on this node")
+    if m.get("manifest"): return ((p, "the Ollama store's projector layer") if (p := _layer(m["manifest"], "application/vnd.ollama.image.projector")) else (None, "the Ollama store holds no projector for it"))
+    w, here = ident(m["path"])["width"], [p for p in projectors() if ident(p)["vision"] or ident(p)["audio"]]
+    fits, maybe = sorted((p for p in here if _fit(m, p)), key=lambda p: _rank(m, p)), sorted((p for p in here if _fit(m, p) is None and not all(_rank(m, p)[:3])), key=lambda p: _rank(m, p))   # a projector that does not say its width is only taken with other evidence (its folder, its header's name, its file name), or every model would seem to see
+    if not (fits or maybe): return None, f"""no projector here fits it (it takes width {w}): {"; ".join(f"{os.path.relpath(p, local_dir())} {_why_not(m, p)}" for p in here)}""" if here else "there is no projector file on this node (gguf_local)"
+    best = (fits or maybe)[0]
+    r = _rank(m, best)
+    why = "in its own folder" if not r[0] else "the same model in both headers" if not r[1] else "the same file name" if not r[2] else f"""its type ({ident(best)["ptype"]}) is this model's family""" if not r[3] else f"""the closest file name (its type {ident(best)["ptype"] or "is not said"})"""
+    sure = f"its width fits ({w})" if fits else "neither header says a width, so it is a guess"
+    many = [p for p in (fits or maybe) if _rank(m, p)[:4] == r[:4]]
+    return best, f"""{sure}; {why}{f" - one of {len(many)} that fit equally: pick one in Projector to be sure" if len(many) > 1 and r[:3] == (True, True, True) else ""}"""
+
+def _mmproj(m: dict) -> list: return [p] if (p := projector(m)[0]) else []
+def _proj_used(m: dict): return (_mmproj(m) or [None])[0] if os.getenv("LLAMA_MMPROJ", "auto") != "off" else None   # the projector llama-server is started with (LLAMA_MMPROJ=off: never one)
 
 def _caps(m: dict) -> list:
-    """What a model file can be asked to do, from its header: an embedding architecture embeds, everything else chats; a projector beside it adds vision."""
+    """What a model file can be asked to do: its own setting llama.models.[<model>].capabilities when given; else from its header (an embedding architecture embeds, everything else chats) and a vision projector found for it (sees pictures)."""
+    if own := _own(m).get("capabilities"): return list(own)
     meta, embed = model_meta_sync(m), settings.get("llama.embed_archs", [])
     if meta.get("general.architecture") in embed or meta.get("pooling_type"): return ["embed"]
-    return ["chat", "generate", "decide", *(["vision"] if _mmproj(m) else [])]
+    return ["chat", "generate", "decide", *(["vision"] if _proj_used(m) else [])]
+
+def vision_facts(m: dict) -> dict:
+    """Why a model does or does not see pictures, for its info window: the projector used and how it was found, or why none was, with the projectors this node has."""
+    p, how, me = *projector(m), ident(m["path"])
+    hint = "" if p else "Its file carries its own vision part (the way Ollama's own engine keeps it): llama-server needs a separate projector - Look for its projector (below) finds one that fits, or let an Ollama serve it." if me.get("inside") else f"""Its architecture ({me["arch"]}) usually comes with a vision projector: Look for its projector (below) finds the ones that fit on Hugging Face and fetches one beside it; or put its mmproj GGUF anywhere in gguf_local yourself: it is found by its width, whatever its name.""" if any(x in str(me.get("arch") or "").lower() for x in VISION_ARCHS) else ""
+    return {"hint": hint, "projector": settings.where(p) if p else None, "file": os.path.relpath(p, local_dir()) if p and p.startswith(local_dir()) else p, "how": how, "audio": bool(p and ident(p)["audio"]), "width": me["width"], "projectors_here": [{"file": os.path.relpath(x, local_dir()), "who": ident(x)["named"], "width": ident(x)["width"], "fits": _fit(m, x), "vision": ident(x)["vision"], "audio": ident(x)["audio"]} for x in projectors()], "set": {k: v for k, v in _own(m).items() if k in ("mmproj", "capabilities")}, "settings_at": settings.path("llama", "models", m["name"]), "can": ["chat", "generate", "decide", "vision", "embed"]}   # settings_at + ".mmproj" / ".capabilities": what a manager sets (PATCH /settings)
 
 def _held(m: dict) -> dict:
     """Where a model's files are and how they are moved, removed and renamed (core/api.py): "paths" its files; "copy_as" where each goes on another machine (an Ollama store's blob becomes a file of its own in gguf_local, its vision projector beside it: the store's other parts are Ollama's); "unstore" the same moves made on this machine, to leave the store; "remove" what removing it deletes (a store's manifest, and its blobs no other manifest uses); "rename" what is renamed and how (a file, or a store's manifest as an Ollama tag)."""
@@ -136,7 +187,7 @@ def tags_entry(m: dict) -> dict:
 
 # --- Crash classification ---
 
-def standby() -> list: return [{**tags_entry(m), "capabilities": _caps(m), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]   # what this module serves, listed while it is off (reads files only)
+def standby() -> list: return [{**tags_entry(m), "capabilities": _caps(m), "vision": vision_facts(m), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]   # what this module serves, listed while it is off (reads files only)
 
 def _oom_kills() -> int:
     """This container's OOM-kill counter (cgroup v2), by any OOM killer. -1 where unavailable."""
@@ -238,7 +289,7 @@ class MainServer(Service):
     """llama-server for one model with the planner, the KV ring and crash learning around it; one per model, so several models can be up at once as memory allows (the scheduler decides when; this knows how). With llama.parallel it serves several requests at once, each with its share of the context; the KV ring (one saved conversation state) is used only when it serves one at a time."""
     def __init__(self, name: str = "llama:main"):
         super().__init__(name, {"health": "/health", "slots": 1, "stop_timeout_s": 15}, events="llama", owner="llama")
-        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check = None, {}, [], "default", -1, set(), None, {}
+        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj = None, {}, [], "default", -1, set(), None, {}, None
         self.spec["idle_stop_s"] = 0
 
     def _log_attempt(self, event: str, **extra):
@@ -290,7 +341,7 @@ class MainServer(Service):
 
     def satisfied(self, model: dict, body: dict) -> bool:
         """A running server is reused whenever its configuration sits inside this request's bounds; only a real conflict reloads."""
-        if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(extract_loras(body))): return False
+        if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(extract_loras(body)) and self.mmproj == _proj_used(model)): return False   # a projector chosen or taken away since it started: started again with it
         body = _scaled(body, self.slots)
         return optim.satisfies(self.plan, optim.setup(model_meta_sync(model), {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": self.slots}, model["name"]))
 
@@ -317,8 +368,8 @@ class MainServer(Service):
             self.port = int(self.spec.get("port") or os.getenv("INTERNAL_LLAMA_PORT") or services.free_port())
             cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
             for lf in lora_files: cmd += ["--lora", lf]
-            if (mm := _mmproj(model)) and os.getenv("LLAMA_MMPROJ", "auto") != "off": cmd += ["--mmproj", mm[0]]
-            self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots = model, list(loras), plan, session, "starting", False, n
+            if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
+            self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj = model, list(loras), plan, session, "starting", False, n, mm
             self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "parallel": n}
             print("[LLAMA] cmd:", cmd, "env overrides:", plan["env"], flush=True)
             used_before, self.oom_before = optim.gpu_used_bytes(), _oom_kills()
@@ -423,7 +474,7 @@ class LlamaAdapter(Adapter):
         self.mains, self.roles = {}, {}   # mains: model path -> its server
         self.main = MainServer()   # the one used last (the cache routes act on it)
 
-    def models(self) -> list: return [{**tags_entry(m), "capabilities": _caps(m), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]
+    def models(self) -> list: return [{**tags_entry(m), "capabilities": _caps(m), "vision": vision_facts(m), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]
 
     def status(self) -> dict: return {"server_bin": server_bin(), "main_speed": SPEED, "last_crash": {k: last_crash().get(k) for k in ("t", "model", "kind")} if last_crash() else None}
 
@@ -654,7 +705,33 @@ async def lora_set(request):
 async def model_facts(request):
     """What one model file's header says (architecture, layers, attention and KV heads, experts, trained context, parameters, bits per weight, KV bytes per token): the stated side of the model's figures. Reads the header only."""
     m = require_model(request.query_params.get("model", ""))
-    return {"name": m["name"], "size": m["size"], "source": m["source"], "files": [{**settings.where(f), "size": _fsize(f)} for f in m["files"]], **await model_meta(m)}   # files: where its file(s) are, named by the most particular place (core/api.py /api/model/where has the rest: where a copy goes, what removing takes)
+    return {"name": m["name"], "size": m["size"], "source": m["source"], "files": [{**settings.where(f), "size": _fsize(f)} for f in m["files"]], **await model_meta(m), "capabilities": _caps(m), "vision": await asyncio.to_thread(vision_facts, m)}   # vision: the projector and how it was found (or why none was), the projectors here, and where its own settings go; files: where its file(s) are, named by the most particular place (core/api.py /api/model/where has the rest: where a copy goes, what removing takes)
+
+@router.get("/api/model/projector_search")
+async def projector_search(request):
+    """Projectors on Hugging Face for a model here that has none: the repository it was downloaded from (this node's downloads record), then GGUF repositories found by its header's source / base model and by its file name (the search, most downloaded first, downloads.search_repos of them).
+    Each repository's projector files are read by their headers (a few MB each) and checked against this model's (gguf_lite.fits). Asks Hugging Face (downloads.hf_endpoint / HF_ENDPOINT: a mirror instead) only when a manager asks for it. Answers {"model", "width", "searched", "candidates": [... fits first, each with "save_as"], "errors"}."""
+    from modules.downloads import module as D   # its repository helpers and its allow_hosts check
+    m, token = require_model(request.query_params.get("model", "")), request.query_params.get("token", "")
+    D._allowed(D.hf() + "/")
+    me, fields = ident(m["path"]), await asyncio.to_thread(lambda: Reader(m["path"]).fields)
+    rec = next(((n, r) for n, r in D._known().items() if str(D._at(r, n)) == m["path"] and D.file_m(r["url"])), None)
+    repos, errors, base = [D.file_m(rec[1]["url"]).group(1)] if rec else [], [], _PREC.sub("", Path(re.sub(r"-\d+-of-\d+\.gguf$", ".gguf", m["path"])).stem)
+    queries = list(dict.fromkeys([*(r.split("/")[-1] for r in source_repos(fields)), base]))
+    async with D._client() as c:
+        for q in queries:
+            try: repos += [x["id"] for x in (await c.get(D.hf() + "/api/models", params={"search": q, "filter": "gguf", "sort": "downloads", "direction": -1, "limit": 20})).json()]
+            except (httpx.HTTPError, ValueError) as e: errors.append(f"search {q}: {type(e).__name__}: {e}")
+    repos = list(dict.fromkeys(repos))[:int(settings.get("downloads.search_repos", 6)) + (1 if rec else 0)]
+    async def one(r):
+        try: return await D.projectors_of(r, "main", token, me)
+        except (RuntimeError, httpx.HTTPError) as e: errors.append(f"{r}: {type(e).__name__}: {e}")
+        return []
+    found = [x for xs in await asyncio.gather(*(one(r) for r in repos)) for x in xs]
+    def same(repo: str) -> bool: return re.sub(r"[^a-z0-9]", "", re.sub(r"(?i)[-_]gguf$", "", repo.split("/")[-1]).lower()) != re.sub(r"[^a-z0-9]", "", base.lower())   # a repository named exactly as the model comes before finetunes of it (sorted False first)
+    folder, loc = os.path.relpath(os.path.dirname(m["path"]), str(settings.location("text_models"))), "text_models"
+    for x in found: x["save_as"] = D.save_as("" if folder == "." else folder, loc, m["path"], x["url"], x["size"])
+    return {"model": m["name"], "width": me["width"], "searched": queries, "repos": repos, "candidates": sorted(found, key=lambda x: (x["fits"] is not True, x["fits"] is False, same(x["repo"]), repos.index(x["repo"]))), "errors": errors}
 
 @router.get("/api/optimizer/sysinfo")
 async def optimizer_sysinfo(request): return optim.info(bool(request.query_params.get("refresh")))

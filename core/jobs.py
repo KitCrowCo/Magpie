@@ -3,7 +3,7 @@ A job runs in a task of its own and writes events to a queue the HTTP answer rea
 The scheduler holds requests here instead of in each engine's own queue. It prefers work for what is already loaded, so two models alternating on one node do not reload for every request; after scheduler.max_hold_s the oldest waiting job wins and what stands in its way finishes its running work and is stopped (nothing running is ever cut off, unless scheduler.drain_max_s says so). A job with priority above 0 does not wait for max_hold_s.
 Events: {"type": "text"|"thinking", "text"} {"type": "tool_calls", "calls"} {"type": "progress", ...} {"type": "result", "data"} {"type": "usage", ...} {"type": "done", "reason"} {"type": "error", "message", "status"}."""
 import re, math, time, uuid, asyncio, collections
-from core import settings, budget, services, journal, contract
+from core import settings, budget, services, journal, contract, hardware
 
 JOBS: dict = {}                            # id -> a job not yet finished
 DONE = collections.deque(maxlen=200)       # the latest finished jobs, their results kept for background callers
@@ -105,7 +105,7 @@ def _finish(job: Job):
     if job.capability == "warm": pass
     elif job.adapter.journal_family == "llama": journal.event("req.end", rid=job.id, job=job_of(job.id), api=job.capability, model=job.model, session=job.session, outcome=job.outcome, seconds=round(now - job.t0, 3), wait_s=wait, adapter=job.adapter.name, **t)
     else: journal.event("engine.req", name=job.adapter.name, path=job.capability, method="POST", status={"served": 200, "cancelled": 499}.get(job.outcome, 500), seconds=round(now - (job.t_grant or job.t0), 3), wait_s=wait, rid=job.id, gen=True, model=job.model, session=job.session, outcome=job.outcome, **t)
-    DONE.append({"id": job.id, "kind": job.capability, "adapter": job.adapter.name, "model": job.model, "outcome": job.outcome, "reason": job.reason, "seconds": round(now - job.t0, 1), "wait_s": wait, "ended": journal.now(), "result": job.result if job.background else None, "timings": t})
+    DONE.append({"id": job.id, "kind": job.capability, "adapter": job.adapter.name, "model": job.model, "outcome": job.outcome, "reason": job.reason, "seconds": round(now - job.t0, 1), "wait_s": wait, "ended": journal.now(), "result": job.result if job.background else None, "timings": t, "machine_wh": hardware.energy_wh(job.t_grant or job.t0, now)})   # machine_wh: the whole machine at the wall while it ran (shared with whatever else ran then); None without an outlet meter
     for fn in LISTENERS:
         try: fn(job)
         except Exception as e: journal.hook_error(e)
@@ -157,7 +157,7 @@ async def _load(job: Job, evict: list):
     try:
         for name in evict: await services.get(name).stop(f"""{need.get("label") or s.name} needs the memory""")
         if s.running() and not job.adapter.fits(s, job): await s.stop("restarting with a new configuration")
-        budget.lease(s.name, need.get("ram_gb", 0.0), need.get("gpu_gb", 0.0), keep=need.get("keep", False), why=job.capability)
+        budget.lease(s.name, need.get("ram_gb", 0.0), need.get("gpu_gb", 0.0), keep=need.get("keep", False), why=job.capability, model=str(need.get("label") or job.model or ""))
         job.phase = "loading"
         await need["load"](job)
         if not s.ready(): raise RuntimeError(f"""{s.name} did not come up: {s.status}""")
@@ -201,7 +201,7 @@ def _tick():
         if not b["fits"] and not b["evict"]:
             if not settings.get("scheduler.wait_for_memory", False): _fail_waiting(job, RuntimeError(f"""not enough memory for {s.name}: short {b["short_gb"]} GB with everything stoppable stopped (see resources in node.json, and /budget)"""))
             continue
-        budget.lease(s.name, job.need.get("ram_gb", 0.0), job.need.get("gpu_gb", 0.0), keep=job.need.get("keep", False), why=job.capability)
+        budget.lease(s.name, job.need.get("ram_gb", 0.0), job.need.get("gpu_gb", 0.0), keep=job.need.get("keep", False), why=job.capability, model=str(job.need.get("label") or job.model or ""))
         s.alone = solo
         _LOADING[s.name] = spawn(_load(job, b["evict"]))
 
@@ -212,7 +212,7 @@ def _close_idle():
         if s.name in _LOADING or s.active: continue
         idle = float(s.spec.get("idle_stop_s", 0))
         if s.closing: _LOADING[s.name] = spawn(_stop(s, "making way for waiting work"))
-        elif idle and s.last_use and time.time() - s.last_use > idle and not any(j.need["service"] is s for j in QUEUE): _LOADING[s.name] = spawn(_stop(s, f"idle for {idle:.0f} s"))
+        elif idle and s.last_use and time.time() - s.last_use > idle and not any(j.need["service"] is s for j in QUEUE) and not (budget.LEASES.get(s.name) or {}).get("stay"): _LOADING[s.name] = spawn(_stop(s, f"idle for {idle:.0f} s"))   # one set to stay loaded (budget.kept) is not stopped for being idle
 
 async def _stop(s, why: str):
     try: await s.stop(why)

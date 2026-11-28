@@ -91,17 +91,21 @@ def where(path) -> dict:
         if p.is_relative_to(root := Path(v["path"]).resolve()) and (not best or len(root.parts) > len(best[1].parts)): best = (n, root)
     return {"location": best[0], "path": p.relative_to(best[1]).as_posix()} if best else {}
 
+_SEG = re.compile(r"\[([^\]]*)\]|([^.]+)")
+def keys(path: str) -> list: return [a or b for a, b in _SEG.findall(path)]   # "llama.models.[Qwen2.5-VL-7B].mmproj" -> ["llama", "models", "Qwen2.5-VL-7B", "mmproj"]: a part in brackets may hold dots (model names do)
+def path(*parts) -> str: return ".".join(f"[{p}]" if "." in str(p) or "[" in str(p) else str(p) for p in parts)   # the dotted path of these parts, bracketing any part that holds a dot
+
 def get(path: str, default=None):
-    """A dotted path through the merged settings: get("scheduler.max_hold_s", 900)."""
+    """A dotted path through the merged settings: get("scheduler.max_hold_s", 900); a part holding dots is bracketed (settings.path builds it)."""
     node = _MERGED
-    for k in path.split("."):
+    for k in keys(path):
         if not isinstance(node, dict) or k not in node: return default
         node = node[k]
     return node
 
 def owner(path: str, default=None):
     node = _OWNER
-    for k in path.split("."):
+    for k in keys(path):
         if not isinstance(node, dict) or k not in node: return default
         node = node[k]
     return node
@@ -126,11 +130,11 @@ def set_manager(rules: dict, source: str = "") -> dict:
 
 def set_path(path: str, value, source: str = "") -> dict:
     """One value in the manager layer, by dotted path, with everything else kept. None removes it."""
-    rules, node, *keys = copy.deepcopy(_MANAGER["rules"]), None, *path.split(".")
+    rules, ks = copy.deepcopy(_MANAGER["rules"]), keys(path)
     node = rules
-    for k in keys[:-1]: node = node.setdefault(k, {})
-    if value is None: node.pop(keys[-1], None)
-    else: node[keys[-1]] = value
+    for k in ks[:-1]: node = node.setdefault(k, {})
+    if value is None: node.pop(ks[-1], None)
+    else: node[ks[-1]] = value
     return set_manager(rules, source or f"set {path}")
 
 def rollback(version: int) -> dict:

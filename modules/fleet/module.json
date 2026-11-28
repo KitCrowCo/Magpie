@@ -80,8 +80,31 @@
     "path": "/root/.ollama/models/colibri/deepseek-v4-flash-reap/.coli_usage",
     "every_s": 300,
     "enabled": true
+   },
+   {
+    "_doc": "EXAMPLE to adapt: a Tasmota outlet meter (the plug this machine is plugged into), read on the home network by its local HTTP command interface - no cloud, no account. Set url to the plug's address and enabled to true; kind power + field watts makes it this machine's outlet reading (in its state, and machine_wh on every job). Today's energy in kWh is kept beside it.",
+    "name": "outlet",
+    "type": "http_json",
+    "url": "http://192.168.1.50/cm?cmnd=Status%208",
+    "fields": {
+     "watts": "StatusSNS.ENERGY.Power",
+     "today_kwh": "StatusSNS.ENERGY.Today",
+     "volts": "StatusSNS.ENERGY.Voltage"
+    },
+    "kind": "power",
+    "every_s": 10,
+    "enabled": false
    }
   ]
  },
- "always": true
+ "always": true,
+ "settings": {
+  "collectors": {
+   "type": "list",
+   "label": "Collectors (readings this node takes on its own)",
+   "when": "now",
+   "advanced": true,
+   "hint": "the whole list (it replaces the node's own). Each {name, type: prometheus | log_regex | file_stat | http_json, ...}. http_json reads a device's JSON answer on the network: {\"name\": \"outlet\", \"type\": \"http_json\", \"url\": \"http://<plug address>/cm?cmnd=Status%208\", \"fields\": {\"watts\": \"StatusSNS.ENERGY.Power\"}, \"kind\": \"power\", \"every_s\": 10} is a Tasmota outlet meter (local, no cloud): kind power with a field watts becomes this machine's draw at the wall. Changes take effect at the next round (seconds); enabled false keeps one without reading it"
+  }
+ }
 }

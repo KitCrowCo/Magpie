@@ -36,7 +36,7 @@ def _is_model(d: Path) -> bool: return (d / "config.json").exists() or (d / "mod
 
 def _caps(d: Path) -> list:
     """What a model folder can be asked to do: its own setting (colibri.models.<folder>.capabilities) when given; a picture pipeline paints; a language model chats, and sees pictures when its config has a vision part or a projector sits beside it."""
-    if own := (settings.get(f"colibri.models.{d.name}", {}) or {}).get("capabilities"): return list(own)
+    if own := (settings.get(settings.path("colibri", "models", d.name), {}) or {}).get("capabilities"): return list(own)
     if (d / "model_index.json").exists() and not (d / "config.json").exists(): return ["image_generate"]
     try: cfg = json.loads((d / "config.json").read_text())
     except (OSError, ValueError): cfg = {}
@@ -64,7 +64,7 @@ class ColibriAdapter(Adapter):
 
     def _cfg(self, model: str) -> dict:
         """Settings for one model: this module's defaults, then its entry under colibri.models."""
-        return settings.merge(settings.get("colibri", {}), settings.get(f"colibri.models.{model}", {}) or {})
+        return settings.merge(settings.get("colibri", {}), settings.get(settings.path("colibri", "models", model), {}) or {})
 
     def _service(self, model: str) -> Service:
         c = self._cfg(model)
@@ -106,7 +106,7 @@ class ColibriAdapter(Adapter):
             if p2.get("error"): break
             f2, s2, g2 = self._floor(p2)
             if f2 + s2 + g2 <= room:
-                ways.append({"label": f"Context {c2} tokens: needs {f2 + s2 + g2:.1f} GB", "set": {f"colibri.models.{model}.ctx": c2}, "cost": f"prompts longer than {c2} tokens are refused", "fits": True})
+                ways.append({"label": f"Context {c2} tokens: needs {f2 + s2 + g2:.1f} GB", "set": {settings.path("colibri", "models", model, "ctx"): c2}, "cost": f"prompts longer than {c2} tokens are refused", "fits": True})
                 break
         return {**out, "source": "program", "min_ram_gb": round(fixed + slot + shared, 2), "ok_now": t["cache_slots_per_layer"] >= 1, "parts": {"weights always in memory": round(t["dense_bytes"] / 1e9, 2), f"runtime and state for {ctx} tokens of context": round(t["runtime_bytes"] / 1e9, 2), "one expert slot per layer (the least it runs with)": round(slot, 2), **({"shared with the GPU": round(shared, 2)} if shared else {})}, "program": {"expert_slots_per_layer_now": t["cache_slots_per_layer"], "sees_available_gb": round(p["memory"]["available_bytes"] / 1e9, 1), "bottleneck": p.get("expected_bottleneck", ""), "experts_on_disk_gb": round(p["tiers"]["disk"]["cold_expert_bytes"] / 1e9, 1)}, "notes": notes, "ways": ways}
 

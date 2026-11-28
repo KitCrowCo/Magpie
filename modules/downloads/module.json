@@ -3,12 +3,54 @@
  "label": "Downloads: files brought onto this machine from an address (model files from a repository), into one of its places",
  "provides": [],
  "defaults": {
-  "_doc": "A manager names an address and where the file goes; this node fetches it, resuming where a broken download stopped. Outside contact: the address named, and nothing else (no account, no telemetry). allow_hosts: when not empty, only these hosts (and their subdomains) are fetched from - for a closed network, a file server of your own. Nothing is replaced: a name that exists is refused until it is removed.",
+  "_doc": "A manager names an address and where the file goes; this node fetches it, resuming where a broken download stopped. Outside contact: the address named and, for a GGUF model from a Hugging Face repository with with_projector on, that repository's file list and the first few MB of its projector files and of the model (to pair them by header); nothing else (no account, no telemetry). Looking for a projector of a model already here (Settings > Models > can do) asks huggingface.co's search, only when pressed. allow_hosts: when not empty, only these hosts (and their subdomains) are fetched from - for a closed network, a file server of your own. Nothing is replaced: a name that exists is refused until it is removed.",
   "allow_hosts": [],
-  "chunk_bytes": 1048576
+  "chunk_bytes": 1048576,
+  "with_projector": true,
+  "projector_precision": [
+   "F16",
+   "BF16",
+   "Q8_0",
+   "F32"
+  ],
+  "model_head_mb": 16,
+  "search_repos": 6,
+  "hf_endpoint": ""
  },
  "settings": {
-  "allow_hosts": {"when": "now", "label": "Only from these hosts", "hint": "a list; empty: any host the machine can reach"}
+  "allow_hosts": {
+   "when": "now",
+   "label": "Only from these hosts",
+   "hint": "a list; empty: any host the machine can reach"
+  },
+  "with_projector": {
+   "when": "now",
+   "label": "Fetch a model's vision projector with it",
+   "hint": "on: a GGUF model from a Hugging Face repository brings the projector there whose width fits it (read from both headers), saved beside it"
+  },
+  "projector_precision": {
+   "when": "now",
+   "label": "Projector precision, first choice first",
+   "hint": "a list, e.g. [\"F16\", \"BF16\", \"Q8_0\", \"F32\"]: one copy of a projector is fetched, in the first of these the repository has"
+  },
+  "model_head_mb": {
+   "when": "now",
+   "label": "Header bytes read before fetching a model (MB)",
+   "hint": "enough for the model's header (its vocabulary is in it): 16 covers the usual models; too small only means the projector is chosen without the width check when the repository has one"
+  },
+  "search_repos": {
+   "when": "now",
+   "label": "Repositories looked through for a projector",
+   "hint": "when looking for the projector of a model already here: this many of the search's repositories (most downloaded first) are opened"
+  },
+  "hf_endpoint": {
+   "when": "now",
+   "label": "Hugging Face address",
+   "hint": "empty: https://huggingface.co (or the HF_ENDPOINT the node runs with); a mirror of your own that answers the same way, for a closed network"
+  }
  },
- "credits": {"project": "Magpie", "license": "AGPL-3.0"}
+ "credits": {
+  "project": "Magpie",
+  "license": "AGPL-3.0"
+ }
 }

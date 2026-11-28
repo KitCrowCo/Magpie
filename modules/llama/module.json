@@ -124,6 +124,20 @@
    "min": 0,
    "when": "next load",
    "hint": "A start estimated more than this over what the machine can give is refused with who holds the memory: on a machine whose GPU memory is system RAM such a load stalls the whole machine instead of failing. Within it the estimate only warns and the load decides."
+  },
+  "capabilities": {
+   "when": "now",
+   "type": "list",
+   "per": "asset",
+   "label": "What it can be asked to do",
+   "hint": "empty: read from its header and files (an embedding model embeds; any other chats, generates and decides; it sees pictures when a vision projector is found for it). Set to say otherwise, e.g. [\"chat\", \"vision\"] - vision still needs a projector to load with it (Projector)"
+  },
+  "mmproj": {
+   "when": "runtime",
+   "type": "text",
+   "per": "asset",
+   "label": "Projector (vision)",
+   "hint": "empty: found by itself (its own folder, the same file name, or a projector whose header names the same model); a file name under gguf_local (or a full path) to use that one; none for no projector. A projector is loaded with the model (--mmproj) and adds picture (and, for some, sound) input"
   }
  },
  "drivers": [

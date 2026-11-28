@@ -21,6 +21,7 @@ _COLLECTORS: dict = {}           # collector name -> its status (runs, events, l
 def event(kind: str, /, **data): journal.record(kind, data)
 def spawn(coro): return jobs.spawn(coro)
 def _num(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool): return v   # a number already (int() would cut 0.41 to 0)
     try: return int(v)
     except (TypeError, ValueError):
         try: return float(v)
@@ -88,18 +89,35 @@ async def _c_stat(c: dict, st: dict) -> int:
     journal.record(c.get("kind", "file.stat"), {"source": c["name"], "path": str(p), "exists": bool(s), "size": s.st_size if s else 0, "mtime": s.st_mtime if s else None})
     return 1
 
-COLLECT = {"prometheus": _c_prometheus, "log_regex": _c_log, "file_stat": _c_stat}
+def _dug(d, path: str):
+    for k in path.split("."): d = d.get(k) if isinstance(d, dict) else d[int(k)] if isinstance(d, list) and k.isdigit() and int(k) < len(d) else None
+    return d
+
+async def _c_http_json(c: dict, st: dict) -> int:
+    """A JSON answer of c.url (a device on the network: an outlet meter, a sensor), its values picked by dotted paths (c.fields {name: "StatusSNS.ENERGY.Power"}) into one event of kind c.kind (default reading); c.scale {name: factor} multiplies a value.
+    Kind "power" with a field "watts" is also this machine's outlet reading (core/hardware: in the node's state, and as machine_wh on every job that ends). c.headers: sent as given (a device's own key)."""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=3.0)) as cl: r = await cl.get(c["url"], headers=c.get("headers") or {})
+    r.raise_for_status()
+    vals = {k: _num(v) * float((c.get("scale") or {}).get(k, 1)) if isinstance(_num(v := _dug(r.json(), p)), (int, float)) else v for k, p in (c.get("fields") or {}).items()}
+    if missing := [k for k, v in vals.items() if v is None]: raise ValueError(f"""not in the answer: {", ".join(f"{k} ({c['fields'][k]})" for k in missing)} - the answer began: {r.text[:400]}""")
+    if c.get("kind") == "power" and isinstance(vals.get("watts"), (int, float)): hardware.outlet_read(c["name"], vals["watts"])
+    st["values"] = vals
+    journal.record(c.get("kind", "reading"), {"source": c["name"], **vals})
+    return 1
+
+COLLECT = {"prometheus": _c_prometheus, "log_regex": _c_log, "file_stat": _c_stat, "http_json": _c_http_json}
+def collectors() -> list: return settings.get("fleet.collectors", CFG["collectors"]) or []   # read each round, so a collector set from the portal (fleet.collectors) takes effect without a restart
 
 async def _collect_loop():
     due = {}
     while True:
         await asyncio.sleep(5)
-        for c in (c for c in CFG["collectors"] if c.get("enabled", True)):
+        for c in (c for c in collectors() if c.get("enabled", True)):
             if time.time() < due.get(c["name"], 0): continue
             due[c["name"]] = time.time() + float(c.get("every_s", 60))
             st = _COLLECTORS.setdefault(c["name"], {"type": c["type"], "runs": 0, "events": 0, "last": None, "error": ""})
             try: n = await COLLECT[c["type"]](c, st)
-            except Exception as e: st["error"] = f"{type(e).__name__}: {e}"[:300]; continue
+            except Exception as e: st["error"] = f"{type(e).__name__}: {e}"; continue
             st.update(runs=st["runs"] + 1, events=st["events"] + n, last=journal.now(), error="")
 
 # --- Actions ---

@@ -117,6 +117,8 @@ def models(capability: str = "", refresh: bool = False) -> list:
     if refresh or time.time() - _CACHE["t"] > 5: _CACHE.update(t=time.time(), models=[{"modified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(m.get("mtime", 0))), "details": {"format": m.get("format", "")}, **m, "adapter": a.name} for a in ADAPTERS.values() for m in a.models()])
     return [m for m in _CACHE["models"] if not capability or capability in m.get("capabilities", [])]
 
+def stale(): _CACHE.update(t=0, st=0)   # the next listing is read again: a setting that changes what a model can do (its capabilities, its projector) shows at once
+
 def _import(name: str):
     if str(settings.HOME) not in sys.path: sys.path.insert(0, str(settings.HOME))
     return importlib.import_module(f"""modules.{ALL[name]["dir"].name}.module""")
