@@ -305,8 +305,8 @@ def setup(meta: dict, request: dict, name: str = "") -> dict:
     rules = load_rules(); C = resolve_constraints(rules, request); mode = C["mode"].upper(); C["mode"] = mode
     if mode not in MODES: raise ValueError(f"mode must be one of {MODES}, got {mode}")
     fallback = rules.get("fault_ladder", [])[:fault_steps(name)] if name else []   # applied after the requested experiments, so a fault back-off wins over a request that re-enables what faulted
-    exps = enabled_experiments(rules, C.get("experiments", []) + fallback)
     given = {n: _given(sp, request) for n, sp in rules["params"].items()}
+    exps = enabled_experiments(rules, C.get("experiments", []) + (["spec_draft"] if (given.get("draft_model") or [None])[0] and "spec_draft" in rules.get("experiments", {}) else []) + fallback)   # a draft model asked for (request or env) turns its experiment on, so the draft is planned for in memory and started with it; a fault back-off still wins
     if mode == "OFF": return {"mode": mode, "C": C, "rules": rules, "given": given, "exps": exps, "sigc": _sigc(C, None), "sig": json.dumps([C, {n: g[0] for n, g in given.items() if n != "ctx"}], sort_keys=True)}
     inf = info(); cfg = _merge(rules["rules"], set(inf["tags"]) | model_tags(meta), set(exps)); f = cfg["fit"]
     L, kvt, ko = meta.get("block_count"), meta.get("kv_bytes_per_token_f16"), rules["kv_order"]

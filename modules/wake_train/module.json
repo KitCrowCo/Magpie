@@ -1,0 +1,243 @@
+{
+ "name": "wake_train",
+ "for": [
+  "speech"
+ ],
+ "label": "Wake word training (openWakeWord from synthetic speech): trains a wake word for any phrase, such as your assistant's name, on this machine. PyTorch in its own environment; about 15 GB of training data fetched on the first run (huggingface.co, github.com); hours on a CPU",
+ "provides": [
+  "wake_train"
+ ],
+ "needs": [],
+ "drivers": [
+  {
+   "name": "torch_rocm",
+   "requires": {
+    "needs_kfd": true,
+    "min_ram_gb": 12
+   },
+   "programs": [
+    "git",
+    "ffmpeg",
+    "gcc"
+   ],
+   "system": {
+    "apt-get": [
+     "git",
+     "ffmpeg",
+     "libsndfile1",
+     "build-essential",
+     "python3-dev",
+     "espeak-ng"
+    ]
+   },
+   "options": {
+    "torch_index": {
+     "default": "https://download.pytorch.org/whl/rocm6.3",
+     "hint": "PyTorch's wheel index"
+    },
+    "trainer_ref": {
+     "default": "main",
+     "hint": "Branch of openwakeword-trainer to fetch (tested with main at 34e5690, Feb 2026)"
+    }
+   },
+   "install": [
+    {
+     "git": "https://github.com/lgpearson1771/openwakeword-trainer.git",
+     "ref": "{opt:trainer_ref}",
+     "to": "openwakeword-trainer"
+    },
+    {
+     "pip": [
+      "torch",
+      "torchaudio"
+     ],
+     "index": "{opt:torch_index}"
+    },
+    {
+     "pip": [
+      "--no-deps",
+      "openwakeword>=0.6"
+     ],
+     "_doc": "--no-deps: openwakeword asks for tflite-runtime on Linux, which has no wheels for newer Pythons; training and the export use torch and onnx"
+    },
+    {
+     "pip": [
+      "torchinfo>=1.8",
+      "torchmetrics>=1.2",
+      "speechbrain>=0.5.14",
+      "audiomentations>=0.33",
+      "torch-audiomentations>=0.11",
+      "acoustics>=0.2.6",
+      "pronouncing>=0.2.0",
+      "deep-phonemizer>=0.0.19",
+      "datasets>=2.14",
+      "mutagen>=1.47",
+      "webrtcvad>=2.0.10",
+      "scipy",
+      "numpy",
+      "pyyaml",
+      "tqdm",
+      "requests",
+      "setuptools<82",
+      "soundfile",
+      "onnxruntime",
+      "onnx",
+      "onnxscript",
+      "fastapi",
+      "uvicorn"
+     ],
+     "_doc": "the trainer's requirements.txt without piper-phonemize (no wheels past Python 3.11, and the current piper-sample-generator phonemizes through piper-tts instead), plus this program's own web server. The trainer installs piper-sample-generator itself on its first run"
+    }
+   ],
+   "credits": {
+    "project": "openwakeword-trainer, openWakeWord, piper-sample-generator",
+    "url": "https://github.com/lgpearson1771/openwakeword-trainer",
+    "license": "MIT (trainer), Apache-2.0 (openWakeWord), MIT (piper-sample-generator); training data: openWakeWord's ACAV100M features (CC-BY-NC-SA 4.0), MIT room impulse responses, AudioSet and FMA samples - personal use"
+   },
+   "_doc": "AMD graphics through ROCm: clip making and training on the GPU when PyTorch finds it, else the CPU"
+  },
+  {
+   "name": "torch_cpu",
+   "requires": {
+    "min_ram_gb": 12
+   },
+   "programs": [
+    "git",
+    "ffmpeg",
+    "gcc"
+   ],
+   "system": {
+    "apt-get": [
+     "git",
+     "ffmpeg",
+     "libsndfile1",
+     "build-essential",
+     "python3-dev",
+     "espeak-ng"
+    ]
+   },
+   "options": {
+    "torch_index": {
+     "default": "https://download.pytorch.org/whl/cpu",
+     "hint": "PyTorch's wheel index"
+    },
+    "trainer_ref": {
+     "default": "main",
+     "hint": "Branch of openwakeword-trainer to fetch (tested with main at 34e5690, Feb 2026)"
+    }
+   },
+   "install": [
+    {
+     "git": "https://github.com/lgpearson1771/openwakeword-trainer.git",
+     "ref": "{opt:trainer_ref}",
+     "to": "openwakeword-trainer"
+    },
+    {
+     "pip": [
+      "torch",
+      "torchaudio"
+     ],
+     "index": "{opt:torch_index}"
+    },
+    {
+     "pip": [
+      "--no-deps",
+      "openwakeword>=0.6"
+     ],
+     "_doc": "--no-deps: openwakeword asks for tflite-runtime on Linux, which has no wheels for newer Pythons; training and the export use torch and onnx"
+    },
+    {
+     "pip": [
+      "torchinfo>=1.8",
+      "torchmetrics>=1.2",
+      "speechbrain>=0.5.14",
+      "audiomentations>=0.33",
+      "torch-audiomentations>=0.11",
+      "acoustics>=0.2.6",
+      "pronouncing>=0.2.0",
+      "deep-phonemizer>=0.0.19",
+      "datasets>=2.14",
+      "mutagen>=1.47",
+      "webrtcvad>=2.0.10",
+      "scipy",
+      "numpy",
+      "pyyaml",
+      "tqdm",
+      "requests",
+      "setuptools<82",
+      "soundfile",
+      "onnxruntime",
+      "onnx",
+      "onnxscript",
+      "fastapi",
+      "uvicorn"
+     ],
+     "_doc": "the trainer's requirements.txt without piper-phonemize (no wheels past Python 3.11, and the current piper-sample-generator phonemizes through piper-tts instead), plus this program's own web server. The trainer installs piper-sample-generator itself on its first run"
+    }
+   ],
+   "credits": {
+    "project": "openwakeword-trainer, openWakeWord, piper-sample-generator",
+    "url": "https://github.com/lgpearson1771/openwakeword-trainer",
+    "license": "MIT (trainer), Apache-2.0 (openWakeWord), MIT (piper-sample-generator); training data: openWakeWord's ACAV100M features (CC-BY-NC-SA 4.0), MIT room impulse responses, AudioSet and FMA samples - personal use"
+   },
+   "_doc": "CPU only: 12-24 hours with the default sizes (fewer samples and steps are quicker and less accurate)"
+  }
+ ],
+ "defaults": {
+  "adapters": {
+   "wake_train": {
+    "capabilities": {
+     "wake_train": {
+      "path": "/api/train",
+      "stream": true
+     }
+    },
+    "runtime": {
+     "cmd": [
+      "{python}",
+      "-m",
+      "uvicorn",
+      "worker:app",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "{port}"
+     ],
+     "cwd": "{dir}",
+     "env": {
+      "WAKE_TRAINER": "{src}/openwakeword-trainer",
+      "WAKE_TRAIN_DATA": "{loc:audio_models}/wake_training",
+      "WAKE_DIR": "{loc:audio_models}/wakeword",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "HSA_OVERRIDE_GFX_VERSION": "11.0.0",
+      "PYTORCH_ROCM_ARCH": "{gfx}"
+     },
+     "health": "/health",
+     "start_timeout_s": 60
+    },
+    "memory": {
+     "ram_gb": 10
+    },
+    "idle_stop_s": 300,
+    "models": {
+     "call": "modules.wake_train.listing:trainers"
+    },
+    "info": {
+     "wake_train_status": {
+      "path": "/api/train",
+      "remember": true,
+      "stopped": {
+       "status": "stopped",
+       "note": "the trainer program is not running; it starts with a training"
+      }
+     }
+    },
+    "actions": {
+     "wake_train_stop": {
+      "path": "/api/train/stop"
+     }
+    }
+   }
+  }
+ }
+}
