@@ -110,7 +110,7 @@ class Web(Adapter):
         base = str(_cfg("search_url") or "").rstrip("/")
         if not base: raise RuntimeError("no search server is set on this node (web.search_url): a SearXNG you run, e.g. http://host:8888")
         async with httpx.AsyncClient(timeout=_timeout(), trust_env=False) as c: r = await c.get(base + "/search", params={"q": str(job.body["query"]), "format": "json", **({"language": job.body["language"]} if job.body.get("language") else {})})
-        if r.status_code != 200: raise RuntimeError(f"the search server answered {r.status_code}: {r.text[:300]} (a SearXNG has to allow the json format in its settings)")
+        if r.status_code != 200: raise RuntimeError(f"the search server answered {r.status_code}: {r.text} (a SearXNG has to allow the json format in its settings)")
         got = r.json().get("results", [])[:int(job.body.get("n") or 10)]
         journal.event("web.search", job=job.id, query=str(job.body["query"])[:300], results=len(got))
         return {"query": job.body["query"], "outside": True, "results": [{"title": x.get("title", ""), "url": x.get("url", ""), "text": x.get("content", "")} for x in got]}

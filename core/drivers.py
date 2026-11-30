@@ -132,7 +132,7 @@ async def _run(argv: list, cwd=None, env: dict = None, stdin: str = None):
         s = line.decode(errors="replace").rstrip()
         if s.strip(): tail.append(s.strip())
         if len(said) < 30 and FAILURE.search(s): said.append(s.strip())
-        yield {"line": s}
+        if s.strip(): yield {"line": s}   # blank lines are not progress
     if await proc.wait(): raise RuntimeError(f"""exit {proc.returncode}: {" ".join(map(str, argv))} | {" | ".join([*said, *[x for x in tail if x not in said]])}""")
 
 async def _system(d: dict, system: dict = None):
@@ -159,31 +159,31 @@ async def _step(step: dict, name: str, d: dict, opts: dict):
         if not env_dir.exists():
             yield {"status": f"making environment {env_dir.name}"}
             async for p in _run([sys.executable, "-m", "venv", env_dir]): yield p
-        yield {"status": f"""pip: {" ".join(step["pip"])[:200]}"""}
+        yield {"status": f"""pip: {" ".join(f(step["pip"]))}"""}
         async for p in _run([env_dir / "bin" / "pip", "install", "--no-cache-dir", *(["--index-url", f(step["index"])] if step.get("index") else []), *f(step["pip"])]): yield p
     if "git" in step:
         to = settings.STATE / "src" / step["to"]
         to.parent.mkdir(parents=True, exist_ok=True)
-        ref = f(step["ref"]) if step.get("ref") else ""
+        ref, src = f(step["ref"]) if step.get("ref") else "", f(step["git"])   # both filled from the install options ({opt:repo}): a placeholder never reaches git
         if to.exists():
             try:
                 async for p in _update_tree(to, ref): yield p
             except RuntimeError as e:   # a tree git cannot bring forward (changes it will not set aside, a broken shallow history): kept under another name, never removed, and fetched again whole
                 old = to.with_name(f"""{to.name}.before-{time.strftime("%Y%m%d-%H%M%S")}""")
                 to.rename(old)
-                yield {"status": f"""{to.name} could not be brought forward in place ({str(e)[:240]}) - the old tree is kept as {old} (remove it yourself once the new build runs) and {to.name} is fetched again"""}
+                yield {"status": f"""{to.name} could not be brought forward in place ({e}) - the old tree is kept as {old} (remove it yourself once the new build runs) and {to.name} is fetched again"""}
         if not to.exists():
-            yield {"status": f"""fetching {step["git"]}"""}
-            async for p in _run(["git", "clone", "--depth", "1", *(["--branch", ref] if ref and ref != "master" else []), step["git"], to]): yield p
+            yield {"status": f"fetching {src}"}
+            async for p in _run(["git", "clone", "--depth", "1", *(["--branch", ref] if ref and ref != "master" else []), src, to]): yield p
         yield {"status": f"""{to.name} at {_commit(to)}"""}
         for b in step.get("build", []):
-            yield {"status": " ".join(map(str, f(b)))[:200]}
+            yield {"status": " ".join(map(str, f(b)))}
             async for p in _run(f(b), cwd=to): yield p
     if "each" in step:
         for item in str(opts.get(step["each"], "")).replace(",", " ").split():
             async for p in _run(f(step["run"], item), cwd=f(step.get("cwd"))): yield p
     elif "run" in step:
-        yield {"status": " ".join(map(str, f(step["run"])))[:200]}
+        yield {"status": " ".join(map(str, f(step["run"])))}
         async for p in _run(f(step["run"]), cwd=f(step.get("cwd") or "{dir}")): yield p
     if "copy" in step:
         dst = Path(f(step["to"]))
@@ -194,7 +194,7 @@ async def _step(step: dict, name: str, d: dict, opts: dict):
         if step["line"] not in p.read_text(): p.write_text(p.read_text().rstrip("\n") + "\n" + step["line"] + "\n")
     if "fetch" in step:
         from core import files
-        yield {"status": f"""fetching {step["fetch"]}"""}
+        yield {"status": f"""fetching {f(step["fetch"])}"""}
         async for p in files.pull_file(f(step["fetch"]), Path(f(step["to"]))): yield p
 
 async def install(name: str, spec: dict, wanted: str = "", options: dict = None, system: dict = None):
@@ -220,7 +220,7 @@ async def install(name: str, spec: dict, wanted: str = "", options: dict = None,
         if old := [s.name for s in services.running() if s.owner == name]: yield {"status": f"""still running the program as it was before: {", ".join(old)} - it starts the new build when it next starts (stop it under Programs running to have that now)"""}
         yield {"status": "success", "driver": d["name"], "done": True}
     except Exception as e:
-        journal.event("module.install", module=name, ok=False, error=str(e)[:400])
+        journal.event("module.install", module=name, ok=False, error=str(e))
         yield {"status": f"error: {e}", "done": True}
 
 def adopt(name: str, spec: dict) -> bool:

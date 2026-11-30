@@ -72,7 +72,7 @@ async def _run(job: Job):
         job.outcome, job.reason = "cancelled", job.reason or "cancelled"
         await job.out.put({"type": "done", "reason": "cancelled", "error": "cancelled through the control channel"})
     except Exception as e:
-        job.outcome, job.reason = "failed", str(getattr(e, "detail", "") or f"{type(e).__name__}: {e}")[:600]
+        job.outcome, job.reason = "failed", str(getattr(e, "detail", "") or f"{type(e).__name__}: {e}")
         await job.out.put({"type": "error", "message": job.reason, "status": getattr(e, "status_code", 500)})
     finally:
         if job in QUEUE: QUEUE.remove(job)

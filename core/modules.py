@@ -94,11 +94,19 @@ async def deactivate(name: str) -> dict:
 
 # --- Capabilities and models ---
 
+def _model_caps() -> dict:
+    """{capability: {adapter names}} from what each listed model says it can do (a llama model with its projector sees): a capability one model lists belongs to its adapter, so the node never lists a model for work it then refuses to plan or run."""
+    out = {}
+    for m in models():
+        for c in m.get("capabilities", []): out.setdefault(c, set()).add(m["adapter"])
+    return out
+
 def capabilities() -> dict:
-    """{capability: [adapter names]}, for active adapters. This is what a portal connection learns the node can do now."""
+    """{capability: [adapter names]}, for active adapters: what each adapter declares, and what any of its models lists. This is what a portal connection learns the node can do now."""
     out = {}
     for a in ADAPTERS.values():
         for c in [*a.capabilities, *a.spec.get("info", {}), *a.spec.get("actions", {})]: out.setdefault(c, []).append(a.name)
+    for c, names in _model_caps().items(): out[c] = [*out.get(c, []), *sorted(n for n in names if n not in out.get(c, []))]
     return out
 
 def could() -> dict:
@@ -153,7 +161,8 @@ def waking(capability: str, model: str) -> str:
 
 def resolve(capability: str, model: str = "", adapter: str = ""):
     """The adapter for one request: named outright; else the one holding this model; else node policy (defaults.<capability>); else the only or first one able."""
-    able = [a for a in ADAPTERS.values() if capability in a.capabilities]
+    listed = _model_caps().get(capability, set())
+    able = [a for a in ADAPTERS.values() if capability in a.capabilities or a.name in listed]   # a model's own capabilities count: a llama model that sees is planned and run for vision like the adapter's declared ones
     if not able: return None
     if adapter: return next((a for a in able if a.name == adapter), None)
     if model:

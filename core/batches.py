@@ -65,7 +65,7 @@ async def _run_item(bid: str, n: int, it: dict, st: dict) -> dict:
         keep = st.get("keep") or ["text", "usage", "result"]
         rec.update({k: out[k] for k in ("text", "thinking", "usage", "result", "tool_calls") if k in keep and out.get(k)}, outcome="failed" if out["error"] else job.outcome or "served", **({"error": out["error"]["message"]} if out["error"] else {}), **({"text_head": out["text"][:200]} if "text_head" in keep else {}))
         if st.get("hash"): rec["sha256"] = hashlib.sha256((out["thinking"] + "\x00" + out["text"]).encode()).hexdigest()
-    except Exception as e: rec.update(outcome="failed", error=f"{type(e).__name__}: {e}"[:600])
+    except Exception as e: rec.update(outcome="failed", error=f"{type(e).__name__}: {e}")
     finally: RUNNING["job"] = None
     return {**rec, "seconds": round(time.time() - t0, 2)}
 
@@ -114,7 +114,7 @@ async def worker():
         RUNNING["id"] = bid
         try: await _run(bid)
         except Exception as e:
-            _save(status(bid), state="failed", error=f"{type(e).__name__}: {e}"[:600], ended=journal.now())
+            _save(status(bid), state="failed", error=f"{type(e).__name__}: {e}", ended=journal.now())
             print(f"[BATCH] {bid} failed: {type(e).__name__}: {e}", flush=True)
         finally: RUNNING["id"] = ""
 

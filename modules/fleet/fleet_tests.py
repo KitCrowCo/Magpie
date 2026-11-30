@@ -38,7 +38,7 @@ async def _ask(t: dict, prompt: str, n: int, temperature: float = 0.0) -> dict:
     """One measured request (bench.ask in a thread); an error is a result, not a stop."""
     await _idle()
     try: return await asyncio.to_thread(bench.ask, _args(t["params"], f"""fleettest_{t["id"]}.{n}"""), prompt, int(t["params"].get("max_tokens", 128)), temperature)
-    except Exception as e: return {"error": f"{type(e).__name__}: {e}"[:300]}
+    except Exception as e: return {"error": f"{type(e).__name__}: {e}"}
 
 def _plain(r: dict) -> dict: return {**{k: v for k, v in r.items() if k not in ("text", "thinking")}, "text_head": r.get("text", "")[:160]}
 
@@ -97,7 +97,7 @@ async def _worker():
         fleet.event("test.start", test=t["id"], test_kind=t["kind"], params=t["params"])
         t0 = time.time()
         try: res = {"ok": True, "summary": await TESTS[t["kind"]](t, t["params"])}
-        except Exception as e: res = {"ok": False, "error": f"""{type(e).__name__}: {getattr(e, "detail", "") or e}"""[:400]}
+        except Exception as e: res = {"ok": False, "error": f"""{type(e).__name__}: {getattr(e, "detail", "") or e}"""}
         fleet.event("test.end", test=t["id"], test_kind=t["kind"], seconds=round(time.time() - t0, 1), cancelled=CUR["cancel"], **res)
         DONE.append({"id": t["id"], "kind": t["kind"], "seconds": round(time.time() - t0, 1), "cancelled": CUR["cancel"], **res})
         CUR.update(id=None, kind=None, started=None, cancel=False)

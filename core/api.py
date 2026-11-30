@@ -280,12 +280,12 @@ async def linktest(request: Request):
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=300.0, write=300.0, pool=10.0), trust_env=False, transport=httpx.AsyncHTTPTransport(local_address=b["from"]) if b.get("from") else None) as c:
         t0, n = time.perf_counter(), 0
         async with c.stream("GET", f"{url}/node/linktest/blob?{q}&mb={mb}") as r:
-            if r.status_code != 200: raise HTTPException(status_code=502, detail=f"""the other node answered {r.status_code}: {(await r.aread()).decode(errors="replace")[:300]}""")
+            if r.status_code != 200: raise HTTPException(status_code=502, detail=f"""the other node answered {r.status_code}: {(await r.aread()).decode(errors="replace")}""")
             async for chunk in r.aiter_bytes(): n += len(chunk)
         down = n / 1e6 / (time.perf_counter() - t0)
         data, t0 = bytes(range(256)) * (mb * 4096), time.perf_counter()
         r = await c.put(f"{url}/node/linktest/sink?{q}", content=data)
-        if r.status_code != 200: raise HTTPException(status_code=502, detail=f"the other node answered {r.status_code} to the send: {r.text[:300]}")
+        if r.status_code != 200: raise HTTPException(status_code=502, detail=f"the other node answered {r.status_code} to the send: {r.text}")
         up = len(data) / 1e6 / (time.perf_counter() - t0)
         trips = []
         for _ in range(10):

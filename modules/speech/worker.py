@@ -187,7 +187,7 @@ def _espeak_wav(name: str, text: str, length_scale) -> bytes:
     except FileNotFoundError:
         raise HTTPException(status_code=503, detail="espeak-ng system binary not found - install with: apt-get install espeak-ng")
     except subprocess.CalledProcessError as e:
-        raise HTTPException(status_code=400, detail=f"espeak-ng: {e.stderr.decode()[:200]}")
+        raise HTTPException(status_code=400, detail=f"espeak-ng: {e.stderr.decode()}")
 
 _ENGINE_FNS = {"piper": _piper_wav, "kokoro": _kokoro_wav, "clone": _clone_wav, "espeak": _espeak_wav}
 
@@ -329,7 +329,7 @@ async def api_converse(request: Request):
     t0 = time.time()
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=1800.0, write=30.0, pool=10.0)) as c:
         r = await c.post(f"{url}/api/chat", json={"model": model, "messages": msgs, "stream": False, "think": bool(b.get("think", False)), "options": b.get("options") or {}})
-    if r.status_code != 200: raise HTTPException(status_code=502, detail=f"LLM {r.status_code}: {r.text[:300]}")
+    if r.status_code != 200: raise HTTPException(status_code=502, detail=f"LLM {r.status_code}: {r.text}")
     m = r.json().get("message", {})
     reply, timings["llm_s"] = m.get("content") or "", round(time.time() - t0, 2)
     out = {"user_text": user_text, "reply_text": reply, "thinking": m.get("thinking", ""), "timings": timings}

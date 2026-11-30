@@ -170,7 +170,12 @@
     "map": {
      "counts": "status_counts"
     },
-    "shows_queued": true
+    "shows_queued": true,
+    "unchanged": [
+     "busy",
+     "doing",
+     "progress"
+    ]
    },
    "knowledge_documents": {
     "path": "/documents/paginated",

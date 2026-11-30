@@ -112,7 +112,7 @@ async def _carry(link: dict, r: asyncio.StreamReader, w: asyncio.StreamWriter):
         up.cancel()
         pw.close()
     except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError) as e:
-        journal.event("relay.failed", link=link.get("name"), peer=link["peer"], error=str(e)[:200])
+        journal.event("relay.failed", link=link.get("name"), peer=link["peer"], error=str(e))
         w.close()
 
 async def open_link(l: dict) -> int:

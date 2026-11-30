@@ -443,7 +443,7 @@ async def ring_save(sv: MainServer, session: str) -> dict:
     d = r.json() if r.status_code == 200 else {}
     if not d.get("n_saved"):
         Path(cache_dir(), f"tmp__{fn}").unlink(missing_ok=True)
-        return _observed("kv.save", t0, session, {"saved": False, "reason": f"HTTP {r.status_code} or empty slot", "detail": r.text[:200]})
+        return _observed("kv.save", t0, session, {"saved": False, "reason": f"HTTP {r.status_code} or empty slot", "detail": r.text})
     os.replace(os.path.join(cache_dir(), f"tmp__{fn}"), os.path.join(cache_dir(), fn))
     _ring_prune(keep=fn)
     return _observed("kv.save", t0, session, {"saved": True, "file": fn, "n_saved": d["n_saved"], "bytes": d.get("n_written")})
@@ -453,7 +453,7 @@ async def ring_restore(sv: MainServer, session: str) -> dict:
     if not os.path.exists(os.path.join(cache_dir(), fn)): return _observed("kv.restore", t0, session, {"restored": False, "reason": "no saved context for this model/kv/fa/session"})
     r = await sv.client().post("/slots/0", params={"action": "restore"}, json={"filename": fn})
     if r.status_code == 200: os.utime(os.path.join(cache_dir(), fn))
-    return _observed("kv.restore", t0, session, {"restored": r.status_code == 200, "file": fn, "detail": r.text[:200] if r.status_code != 200 else ""})
+    return _observed("kv.restore", t0, session, {"restored": r.status_code == 200, "file": fn, "detail": r.text if r.status_code != 200 else ""})
 
 async def _autosave_after_idle(sv: MainServer, session: str):
     try:
@@ -543,8 +543,8 @@ class LlamaAdapter(Adapter):
                 w.capability, w.body = "chat", {**job.body, "stream": True, "options": {**(job.body.get("options") or {}), "num_predict": 1}}
                 try:
                     bad = [ev["message"] for ev in [e async for e in self._main_stream(w, sv)] if ev.get("type") == "error"]
-                    yield {"type": "result", "data": {"read_ahead": not bad, **({"why": bad[0][:300]} if bad else {})}}
-                except HTTPException as e: yield {"type": "result", "data": {"read_ahead": False, "why": str(e.detail)[:300]}}   # loaded all the same; a chat template that wants more than the standing start (a user turn) refuses it alone
+                    yield {"type": "result", "data": {"read_ahead": not bad, **({"why": bad[0]} if bad else {})}}
+                except HTTPException as e: yield {"type": "result", "data": {"read_ahead": False, "why": str(e.detail)}}   # loaded all the same; a chat template that wants more than the standing start (a user turn) refuses it alone
             yield {"type": "done", "reason": "stop"}
             return
         if job.capability == "embed":
@@ -558,7 +558,7 @@ class LlamaAdapter(Adapter):
     async def _embed(self, job, sv) -> dict:
         texts = job.body["input"] if isinstance(job.body.get("input"), list) else [job.body.get("input") or job.body.get("prompt") or ""]
         r = await sv.client().post("/v1/embeddings", json={"input": texts, "model": sv.sig})
-        if r.status_code != 200: raise HTTPException(status_code=r.status_code, detail=r.text[:400])
+        if r.status_code != 200: raise HTTPException(status_code=r.status_code, detail=r.text)
         d = r.json()
         return {"model": job.model, "embeddings": [e["embedding"] for e in sorted(d["data"], key=lambda e: e["index"])], "prompt_eval_count": (d.get("usage") or {}).get("prompt_tokens")}
 
@@ -585,7 +585,7 @@ class LlamaAdapter(Adapter):
         for attempt in range(3):
             got = False
             try:
-                gen = oai.chat_events(sv.client(), body, CHAT, extra, stall, on_raw=seen) if job.capability == "chat" else _generate_events(sv, body, extra, stall, seen)
+                gen = oai.chat_events(sv.client(), body, CHAT, extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, extra, stall, seen)
                 async for ev in gen:
                     if ev["type"] in ("text", "thinking", "tool_calls"): got = True
                     if ev["type"] == "usage": _log_stats(job.capability, name, ev)

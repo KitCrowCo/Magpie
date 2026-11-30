@@ -60,13 +60,13 @@ class Remote(Adapter):
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
             if job.capability == "embed":
                 r = await c.post(f"{url}/api/embed", headers=_headers(src), json={**job.body, "model": model})
-                if r.status_code != 200: raise RuntimeError(f"""{name} answered {r.status_code}: {r.text[:300]}""")
+                if r.status_code != 200: raise RuntimeError(f"""{name} answered {r.status_code}: {r.text}""")
                 yield {"type": "result", "data": {"embeddings": r.json().get("embeddings")}}
                 yield {"type": "done", "reason": "stop"}
                 return
             path, field = ("/api/chat", None) if job.capability == "chat" else ("/api/generate", "response")
             async with c.stream("POST", url + path, headers=_headers(src), json={**job.body, "model": model, "stream": True}) as r:
-                if r.status_code != 200: raise RuntimeError(f"""{name} answered {r.status_code}: {(await r.aread()).decode(errors="replace")[:300]}""")
+                if r.status_code != 200: raise RuntimeError(f"""{name} answered {r.status_code}: {(await r.aread()).decode(errors="replace")}""")
                 async for line in r.aiter_lines():
                     if not line.strip(): continue
                     d = json.loads(line)

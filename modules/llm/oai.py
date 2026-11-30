@@ -101,7 +101,7 @@ async def lines(client: httpx.AsyncClient, path: str, p: dict, stall=None):
         if r.status_code >= 400:
             from core.http import HTTPException
             text = (await r.aread()).decode(errors="replace")
-            raise HTTPException(status_code=r.status_code, detail=text[:800])
+            raise HTTPException(status_code=r.status_code, detail=text)
         it = r.aiter_lines().__aiter__()
         while True:
             try: yield await (asyncio.wait_for(it.__anext__(), stall) if stall else it.__anext__())

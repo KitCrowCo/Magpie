@@ -99,7 +99,7 @@ async def _c_http_json(c: dict, st: dict) -> int:
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=3.0)) as cl: r = await cl.get(c["url"], headers=c.get("headers") or {})
     r.raise_for_status()
     vals = {k: _num(v) * float((c.get("scale") or {}).get(k, 1)) if isinstance(_num(v := _dug(r.json(), p)), (int, float)) else v for k, p in (c.get("fields") or {}).items()}
-    if missing := [k for k, v in vals.items() if v is None]: raise ValueError(f"""not in the answer: {", ".join(f"{k} ({c['fields'][k]})" for k in missing)} - the answer began: {r.text[:400]}""")
+    if missing := [k for k, v in vals.items() if v is None]: raise ValueError(f"""not in the answer: {", ".join(f"{k} ({c['fields'][k]})" for k in missing)} - the answer began: {r.text}""")
     if c.get("kind") == "power" and isinstance(vals.get("watts"), (int, float)): hardware.outlet_read(c["name"], vals["watts"])
     st["values"] = vals
     journal.record(c.get("kind", "reading"), {"source": c["name"], **vals})
@@ -211,7 +211,7 @@ async def _engine_stop(args: dict) -> dict:
 async def _run_action(did: str, name: str, args: dict) -> dict:
     t0 = time.time()
     try: res = {"id": did, "ok": True, "result": await ACTIONS[name](args)}
-    except Exception as e: res = {"id": did, "ok": False, "error": f"""{type(e).__name__}: {getattr(e, "detail", "") or e}"""[:400]}
+    except Exception as e: res = {"id": did, "ok": False, "error": f"""{type(e).__name__}: {getattr(e, "detail", "") or e}"""}
     event("directive.done", directive=did, action=name, seconds=round(time.time() - t0, 2), **{k: v for k, v in res.items() if k != "id"})
     return res
 

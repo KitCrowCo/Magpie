@@ -193,7 +193,7 @@ async def _send_one(c: httpx.AsyncClient, f: Path, url: str, key: str, q: dict):
     async def abody():
         for b in body(): yield b
     r = await c.put(url, content=abody(), params=q, headers={"Authorization": f"Bearer {key}"} if key else {})
-    if r.status_code != 200: raise HTTPException(status_code=502, detail=f"{url}: HTTP {r.status_code} {r.text[:200]}")
+    if r.status_code != 200: raise HTTPException(status_code=502, detail=f"{url}: HTTP {r.status_code} {r.text}")
 
 @router.post("/files/send")
 async def file_send(request):
@@ -251,7 +251,7 @@ async def pull(body: dict):
             journal.event("file.fetch", file=str(dest), url=url)
         yield {"status": "success", "done": True}
     except (Exception, HTTPException) as e:
-        journal.event("file.fetch", ok=False, error=str(getattr(e, "detail", e))[:300])
+        journal.event("file.fetch", ok=False, error=str(getattr(e, "detail", e)))
         yield {"status": f"""error: {getattr(e, "detail", e)}""", "done": True}
 
 @router.post("/files/fetch")

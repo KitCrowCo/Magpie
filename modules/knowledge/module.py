@@ -26,6 +26,7 @@ class Instance(Adapter):
         self.service = services.Service(self.name, {"idle_stop_s": spec.get("idle_stop_s", 0), "health": "/health"}, events="engine", owner="knowledge")
         self.service.adapter = self
         self.mem = spec.get("memory", {})
+        self._moved = {}   # capability -> (what its "unchanged" fields last said, since when they say it): how long the program's work has stood still
 
     @property
     def capabilities(self) -> dict: return settings.get("knowledge.capabilities", {}) or {}   # how each contract capability is asked of the knowledge program: data (module.json), so another program is another table
@@ -73,6 +74,10 @@ class Instance(Adapter):
         for key, more in (cap.get("also") or {}).items():
             got = asked[more["path"]] = asked.get(more["path"]) or await self._ask(service, "GET", more["path"], None, 30.0)
             data = {**data, key: {k: dig(got, k) for k in more["take"]} if isinstance(more["take"], list) else dig(got, more["take"])}   # "take": one field, or a list of fields given together
+        if w := cap.get("unchanged"):   # the fields that move while the program works (its progress): the time they last changed, so a caller can tell working from stuck
+            sig = json.dumps([dig(data, k) for k in w], sort_keys=True, default=str)
+            if self._moved.get(job.capability, ("",))[0] != sig: self._moved[job.capability] = (sig, time.time())
+            data = {**data, "unchanged_since": self._moved[job.capability][1], "now": time.time()}
         if cap.get("shows_queued"): data = {**data, "queued": self._queued()}
         if cap.get("text"): yield {"type": "text", "text": str(dig(data, cap["text"]) or "")}
         yield {"type": "result", "data": data}
@@ -111,7 +116,7 @@ class Instance(Adapter):
 
     def _queue(self, capability: str, b: dict, said: dict) -> dict:
         """A request the program refused because it was busy ("queue_when" in the table), kept in the group's folder and sent again until taken. The same request asked again is kept once."""
-        item = {"capability": capability, "body": {k: v for k, v in b.items() if k != "model"}, "t": time.time(), "said": str(dig(said, "message") or "")[:300]}
+        item = {"capability": capability, "body": {k: v for k, v in b.items() if k != "model"}, "t": time.time(), "said": str(dig(said, "message") or "")}
         if not any(i["capability"] == capability and i["body"] == item["body"] for i in self._queued()): self._keep([*self._queued(), item])
         journal.event("knowledge.queued", group=self.inst, capability=capability)
         self.retry_later()
@@ -130,7 +135,7 @@ class Instance(Adapter):
                 got = await self._ask(self.service, cap.get("method", "POST"), render(cap["path"], item["body"]), self._body(cap, item["body"]), float(cap.get("timeout_s", 120)))
                 if all(dig(got, k) == v for k, v in (cap.get("queue_when") or {}).items()): continue
                 journal.event("knowledge.queued.sent", group=self.inst, capability=item["capability"], status=str(dig(got, "status") or ""))
-            except Exception as e: journal.event("knowledge.queued.failed", group=self.inst, capability=item["capability"], error=f"{type(e).__name__}: {e}"[:300])   # a kept request that cannot be sent is not kept forever
+            except Exception as e: journal.event("knowledge.queued.failed", group=self.inst, capability=item["capability"], error=f"{type(e).__name__}: {e}")   # a kept request that cannot be sent is not kept forever
             self._keep([i for i in self._queued() if i != item])
 
     def _added(self, new: dict = None) -> dict:
@@ -145,19 +150,19 @@ class Instance(Adapter):
         """Before adding under a name: {"status": "unchanged"} when the same content went in under it last time and the program still holds it; otherwise what the group holds under that name is removed (and None answered, so the add goes on)."""
         name, held = str(b["name"]), self._added()
         docs, rm = await self._all(service, "knowledge_documents", {}), self.capabilities["knowledge_remove"]
-        ids = [d["id"] for d in docs if d.get("file_path") == name]
-        if ids and held.get(name) == _sha(b) and not b.get("again"): return {"status": "unchanged", "name": name}   # only when the program still holds it: what it lost is sent again
+        ids, failed = [d["id"] for d in docs if d.get("file_path") == name], [d for d in docs if d.get("file_path") == name and str(d.get("status", "")).lower() == "failed"]
+        if ids and not failed and held.get(name) == _sha(b) and not b.get("again"): return {"status": "unchanged", "name": name}   # only when the program still holds it, and not as failed: what it lost or failed on is sent again
         if ids: await self._ask(service, rm.get("method", "POST"), rm["path"], self._body(rm, {"ids": ids, "delete_file": True}), float(rm.get("timeout_s", 120)))
         return None
 
     async def _send(self, service, path: str, field: str, name: str, content: bytes, timeout: float) -> dict:
         r = await service.client().post(path, files={field: (name, content)}, headers={"X-API-Key": self.spec["api_key"]} if self.spec.get("api_key") else {}, timeout=httpx.Timeout(connect=10.0, read=timeout, write=120.0, pool=10.0))
-        if r.status_code >= 400: raise HTTPException(status_code=r.status_code, detail=f"{self.name}: {r.text[:600]}")
+        if r.status_code >= 400: raise HTTPException(status_code=r.status_code, detail=f"{self.name}: {r.text}")   # the program's answer whole: a cut error hides which file and why
         return r.json()
 
     async def _ask(self, service, method: str, path: str, body, timeout: float, query: dict = None) -> dict:
         r = await service.client().request(method, path, params=query, json=body if method != "GET" else None, headers={"X-API-Key": self.spec["api_key"]} if self.spec.get("api_key") else {}, timeout=httpx.Timeout(connect=10.0, read=timeout, write=60.0, pool=10.0))
-        if r.status_code >= 400: raise HTTPException(status_code=r.status_code, detail=f"{self.name}: {r.text[:600]}")
+        if r.status_code >= 400: raise HTTPException(status_code=r.status_code, detail=f"{self.name}: {r.text}")   # the program's answer whole: a cut error hides which file and why
         return r.json()
 
 INSTANCES: dict = {}
@@ -235,7 +240,7 @@ def _routed(c: dict) -> str: return f"""{c["source"]}/{c["model"]}""" if c.get("
 async def _measure_dim(model: str) -> int:
     """The embedding size of model, asked of this node itself: a knowledge server needs it, and only a model's own answer is certain."""
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=300.0, write=10.0, pool=5.0), trust_env=False) as c: r = await c.post(f"""http://127.0.0.1:{settings.owner("bind.port", settings.PORT)}/api/embed""", headers={"Authorization": f"Bearer {auth.LOCAL_KEY}"}, json={"model": model, "input": ["dimension probe"]})
-    if r.status_code != 200: raise RuntimeError(f"embedding model {model} did not answer ({r.status_code}): {r.text[:200]}")
+    if r.status_code != 200: raise RuntimeError(f"embedding model {model} did not answer ({r.status_code}): {r.text}")
     return len(r.json()["embeddings"][0])
 
 def _same(a: dict, b: dict) -> bool: return (a.get("source", ""), a.get("model", "")) == (b.get("source", ""), b.get("model", ""))

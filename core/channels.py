@@ -25,7 +25,7 @@ async def _conn(name: str, r, w):
     try:
         pr, pw = await (s.open() if s else asyncio.open_connection("127.0.0.1", int(spec.get("to_port") or contain.node_port())))
         await join(r, w, pr, pw, lambda n: st.__setitem__("in", st["in"] + n), lambda n: st.__setitem__("out", st["out"] + n))
-    except OSError as e: journal.event("channel.failed", name=name, error=str(e)[:200])
+    except OSError as e: journal.event("channel.failed", name=name, error=str(e))
     finally:
         w.close()
         st["open"] -= 1

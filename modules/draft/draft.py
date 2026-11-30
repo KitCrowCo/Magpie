@@ -105,7 +105,7 @@ class Slot:
 
     async def _post(self, path: str, body: dict) -> dict:
         r = await self.http.post(path, json=body)
-        if r.status_code != 200: raise RuntimeError(f"""{self.name} {path}: HTTP {r.status_code} {r.text[:200]}""")
+        if r.status_code != 200: raise RuntimeError(f"""{self.name} {path}: HTTP {r.status_code} {r.text}""")
         return r.json()
 
     async def tokens(self, text: str, special: bool) -> list: return (await self._post("/tokenize", {"content": text, "add_special": special}))["tokens"]
@@ -150,7 +150,7 @@ class Slot:
             sample = await self.queue.get()
             try: await self._handle(sample)
             except Exception as e:
-                self.last_error = {"t": _now(), "sample": sample.get("n"), "error": f"""{type(e).__name__}: {str(e)[:400]}"""}
+                self.last_error = {"t": _now(), "sample": sample.get("n"), "error": f"""{type(e).__name__}: {str(e)}"""}
                 log_event("error", slot=self.name, **self.last_error); print(f"""[DRAFT] {self.name} sample {sample.get("n")}: {self.last_error["error"]}""", flush=True)
             finally: self.queue.task_done()
 

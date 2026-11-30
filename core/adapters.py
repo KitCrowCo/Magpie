@@ -109,13 +109,13 @@ class WorkerAdapter(Adapter):
         method, path = cap.get("method", "POST"), render(cap.get("path", "/"), job.body)
         if cap.get("stream"):
             async with service.client().stream(method, path, json=body) as r:
-                if r.status_code >= 400: raise HTTPException(status_code=r.status_code, detail=(await r.aread()).decode(errors="replace")[:500])
+                if r.status_code >= 400: raise HTTPException(status_code=r.status_code, detail=(await r.aread()).decode(errors="replace"))
                 async for line in r.aiter_lines():
                     if line.strip(): yield {"type": "progress", **json.loads(line)}
             yield {"type": "done", "reason": "stop"}
             return
         r = await service.client().request(method, path, json=body if method != "GET" else None)
-        if r.status_code >= 400: raise HTTPException(status_code=r.status_code, detail=r.text[:800])
+        if r.status_code >= 400: raise HTTPException(status_code=r.status_code, detail=r.text)
         data = r.json() if "json" in r.headers.get("content-type", "") else {"text": r.text}
         yield {"type": "result", "data": dig(data, cap["result"]) if cap.get("result") else data}
         yield {"type": "done", "reason": "stop"}

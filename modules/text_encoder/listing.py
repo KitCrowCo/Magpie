@@ -38,7 +38,7 @@ def header(path: str, mtime: float) -> dict:
     """What the GGUF header says, the parts the encoder cares about. mtime: a changed file is read again."""
     from modules.llama.gguf_lite import Reader   # the node's GGUF header reader (standard library only)
     try: r = Reader(path)
-    except Exception as e: return {"error": f"{type(e).__name__}: {e}"[:200]}
+    except Exception as e: return {"error": f"{type(e).__name__}: {e}"}
     arch = r.fields.get("general.architecture")
     return {"architecture": arch, "hidden": r.fields.get(f"{arch}.embedding_length"), "layers": r.fields.get(f"{arch}.block_count"), "name": r.fields.get("general.name") or ""}
 

@@ -45,7 +45,7 @@ def conform(capability: str, spec: dict, data, adapter: str):
     if not want: return data
     if not isinstance(data, dict): raise HTTPException(status_code=502, detail=f"adapter {adapter} answered {capability} with {type(data).__name__}, not an object")
     if m := spec.get("map"): data = {**data, **{k: _dig(data, p) for k, p in m.items()}}
-    if miss := [k for k in want if data.get(k) is None]: raise HTTPException(status_code=502, detail=f"""adapter {adapter} did not answer {capability} with {miss}: {str(data.get("detail") or data.get("error") or data.get("status") or data)[:300]}""")
+    if miss := [k for k in want if data.get(k) is None]: raise HTTPException(status_code=502, detail=f"""adapter {adapter} did not answer {capability} with {miss}: {str(data.get("detail") or data.get("error") or data.get("status") or data)}""")
     return data
 
 def _dig(d, path: str):

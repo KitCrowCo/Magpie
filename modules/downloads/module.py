@@ -24,7 +24,7 @@ def _at(rec: dict, name: str) -> Path: return settings.location(rec["location"])
 
 def _allowed(url: str):
     host, allow = (urlsplit(url).hostname or "").lower(), [str(h).lower().lstrip(".") for h in settings.get("downloads.allow_hosts", []) or []]
-    if urlsplit(url).scheme not in ("http", "https") or not host: raise HTTPException(status_code=400, detail=f"not a web address: {url[:200]}")
+    if urlsplit(url).scheme not in ("http", "https") or not host: raise HTTPException(status_code=400, detail=f"not a web address: {url}")
     if allow and not any(host == h or host.endswith("." + h) for h in allow): raise HTTPException(status_code=403, detail=f"{host} is not among the hosts this node downloads from (downloads.allow_hosts)")
 
 def hf() -> str: return str(settings.get("downloads.hf_endpoint") or os.getenv("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")   # Hugging Face, or a mirror of it that answers the same way (HF_ENDPOINT, as Hugging Face's own tools read it)
