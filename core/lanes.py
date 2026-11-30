@@ -1,20 +1,13 @@
 """core/lanes.py - giving a direct link between two machines (a USB4 / Thunderbolt cable, a second Ethernet port wired machine to machine) an address, so work can travel over it.
 Such a link has no router and so no address of its own (no DHCP): each end needs one on a small network of the two (10.40.<n>.1/30 and 10.40.<n>.2/30). With NetworkManager the address is a connection named magpie-<interface>, kept across restarts and removable as a whole; without it, `ip addr add` holds it until the machine restarts (and the answer says so).
-Both need the machine's administrator (sudo) password unless Magpie runs as root: given to sudo on its standard input for that one step, never kept (core/drivers.py). Nothing here runs on its own: a person asks for it from the portal (Settings > Machines > the machine > Links between machines)."""
-import os, shutil, ipaddress
-from core import hardware, drivers
-
-def _sudo(password: str) -> list: return [] if os.geteuid() == 0 else ["sudo", "-S", "-p", ""] if password else ["sudo", "-n"]
+Both need the machine's administrator: through core/root.py (already root, the root helper, or sudo with the password given for that one step, never kept). Nothing here runs on its own: a person asks for it from the portal (Settings > Machines > the machine > Links between machines)."""
+import shutil, ipaddress
+from core import hardware, drivers, root
 
 async def _do(argv: list, password: str) -> list:
     if not shutil.which(argv[0]): raise ValueError(f"the program {argv[0]} is not on this machine")
-    said = []
-    try:
-        async for line in drivers._run([*_sudo(password), *argv], stdin=password if password and os.geteuid() != 0 else None): said.append(line.get("line", ""))
-    except RuntimeError as e:
-        if "password is required" in str(e) or "incorrect password" in str(e).lower() or "sorry, try again" in str(e).lower(): raise ValueError(f"""{" ".join(argv[:3])}: needs the machine's administrator (sudo) password{" - the one given was not accepted" if password else ""}""")
-        raise ValueError(str(e))
-    return said
+    try: return await root.said(argv, password)
+    except RuntimeError as e: raise ValueError(str(e))   # root.NeedsRoot is a ValueError already, with what would let it
 
 def _iface(name: str) -> dict:
     lane = next((l for l in hardware.net() if l["name"] == name), None)
@@ -47,3 +40,22 @@ async def take(name: str, address: str = "", password: str = "") -> str:
     if not address: raise ValueError("without NetworkManager, name the address to take away")
     await _do(["ip", "addr", "del", str(ipaddress.ip_interface(address)), "dev", name], password)
     return f"{address} taken off {name}"
+
+# --- A wired link held below what both ends offer (hardware._ethtool, _nm_link say which side): the fixes this machine can make ---
+
+FIXES = {"autoneg": ("Auto-negotiation on", "until the machine restarts"), "eee_off": ("Energy-Efficient Ethernet off", "until the machine restarts"), "profile_auto": ("Its NetworkManager profile negotiates the speed itself", "kept: the profile is changed, then applied")}   # what each fix does, and how long it holds
+
+async def fix(name: str, how: str, password: str = "") -> str:
+    """One fix to the wired link name: "autoneg" (ethtool -s autoneg on), "eee_off" (ethtool --set-eee eee off), "profile_auto" (the interface's NetworkManager profile set to auto-negotiate with no fixed speed or duplex, then reapplied). The link on the default route may drop for a moment while it negotiates again."""
+    if how not in FIXES: raise ValueError(f"""no fix {how!r} (fixes: {", ".join(FIXES)})""")
+    lane = next((l for l in hardware.net() if l["name"] == name), None)
+    if not lane: raise ValueError(f"""no interface {name!r} here (interfaces: {", ".join(l["name"] for l in hardware.net())})""")
+    if how == "autoneg": said = await _do(["ethtool", "-s", name, "autoneg", "on"], password)
+    elif how == "eee_off": said = await _do(["ethtool", "--set-eee", name, "eee", "off"], password)
+    else:
+        prof = hardware._nm_link(name).get("nm_profile")
+        if not prof: raise ValueError(f"{name} has no NetworkManager profile here: use Auto-negotiation on, or the machine's own network settings")
+        said = await _do(["nmcli", "connection", "modify", prof, "802-3-ethernet.auto-negotiate", "yes", "802-3-ethernet.speed", "0", "802-3-ethernet.duplex", ""], password) + await _do(["nmcli", "device", "reapply", name], password)
+    label, holds = FIXES[how]
+    return f"""{name}: {label} ({holds}). {" | ".join(l for l in said[-3:] if l.strip())}""".strip()
+

@@ -3,7 +3,7 @@ survey() only reads (sizes, counts, a dry run); act(id) does the one step it was
 Each item is data in TIDY: what it measures and the step it takes. A step that cannot be undone says so in "undo"; a cache is something its program makes again. Folders a program may still read (model caches) are reported, never offered for removal here: Settings > Models manages models."""
 import os, re, json, shutil, asyncio
 from pathlib import Path
-from core import settings, hardware, drivers
+from core import settings, hardware, drivers, root
 
 HOME = Path.home()
 
@@ -77,13 +77,11 @@ async def act(item: str, password: str = "", keep_mb: int = 200) -> str:
         for c in (list(p.iterdir()) if p.exists() else []): await asyncio.to_thread(shutil.rmtree, c) if c.is_dir() and not c.is_symlink() else c.unlink()   # the folder itself stays, emptied
         return f"""emptied {p} ({_gb(before["bytes"] or 0)} GB)"""
     argv = [["docker", "image", "prune", "-f"], ["docker", "builder", "prune", "-f"]] if step == "docker_prune" else [[a.format(keep_mb=int(keep_mb)) for a in step]]
-    sudo = [] if not t.get("sudo") or os.geteuid() == 0 else ["sudo", "-S", "-p", ""] if password else ["sudo", "-n"]
     said = []
     for a in argv:
         try:
-            async for line in drivers._run([*sudo, *a], env={"DEBIAN_FRONTEND": "noninteractive"}, stdin=password if sudo and password else None): said.append(line.get("line", ""))
-        except RuntimeError as e:
-            if "password is required" in str(e) or "incorrect password" in str(e).lower() or "sorry, try again" in str(e).lower(): raise ValueError(f"""{t["label"]}: needs the machine's administrator (sudo) password{" - the one given was not accepted" if password else ""}""")
-            raise ValueError(f"""{t["label"]}: {e}""")
+            async for line in (root.run(a, password, {"DEBIAN_FRONTEND": "noninteractive"}) if t.get("sudo") else drivers._run(a)): said.append(line.get("line", ""))
+        except root.NeedsRoot as e: raise ValueError(f"""{t["label"]}: {e}""")
+        except RuntimeError as e: raise ValueError(f"""{t["label"]}: {e}""")
     after = await t["measure"]()
     return f"""{t["label"]}: done{f" - {_gb(before['bytes'] - after['bytes'])} GB freed" if before.get("bytes") is not None and after.get("bytes") is not None else ""}. {" | ".join(l for l in said[-4:] if l.strip())}"""

@@ -136,20 +136,18 @@ async def _run(argv: list, cwd=None, env: dict = None, stdin: str = None):
     if await proc.wait(): raise RuntimeError(f"""exit {proc.returncode}: {" ".join(map(str, argv))} | {" | ".join([*said, *[x for x in tail if x not in said]])}""")
 
 async def _system(d: dict, system: dict = None):
-    """Brings in what the driver needs from the system, if anything is missing and the owner allows it (system_allowed, or this install's "allow" from an admin). With a "password", sudo reads it (-S); without, sudo must not need one (-n), and saying so is the error."""
+    """Brings in what the driver needs from the system, if anything is missing and the owner allows it (system_allowed, or this install's "allow" from an admin). As root through core/root.py: already root, the root helper, or sudo with the "password" given (used for this install only); without either, sudo must not need one (-n), and saying so is the error."""
     miss, system = missing(d), system or {}
     if not miss: return
     m, pkgs = manager(), (d.get("system") or {}).get(manager(), [])
     if not (system_allowed() or system.get("allow")): raise RuntimeError(f"""needs {miss}: {m} would install {" ".join(pkgs)}. Allow it for this install (the portal's install form: Let it install system packages, with the machine's administrator password if it asks for one), allow it always (setup.allow_system in node.json), or run {m} install {" ".join(pkgs)} on the machine yourself""")
-    pw = str(system.get("password") or "") or None
-    sudo = [] if m == "pkg" or m == "brew" or os.geteuid() == 0 else ["sudo", "-S", "-p", ""] if pw else ["sudo", "-n"]
+    from core import root   # here, not at the top: root.py uses this module's _run
+    pw, install = str(system.get("password") or ""), [m, *({"pacman": ["-S", "--noconfirm"], "apk": ["add"]}.get(m, ["install", "-y"] if m != "brew" else ["install"])), *pkgs]
+    steps = ([[m, "update", "-q"]] if m == "apt-get" else []) + [install]
     try:
-        if m == "apt-get":
-            async for p in _run([*sudo, m, "update", "-q"], stdin=pw if sudo else None): yield p
-        async for p in _run([*sudo, m, *({"pacman": ["-S", "--noconfirm"], "apk": ["add"]}.get(m, ["install", "-y"] if m != "brew" else ["install"])), *pkgs], env={"DEBIAN_FRONTEND": "noninteractive"}, stdin=pw if sudo else None): yield p
-    except RuntimeError as e:
-        if "password is required" in str(e) or "incorrect password" in str(e).lower() or "sorry, try again" in str(e).lower(): raise RuntimeError(f"""installing {" ".join(pkgs)} needs the machine's administrator (sudo) password{" - the one given was not accepted" if pw else ""}: give it in the install form (used for this install only, never kept)""")
-        raise
+        for argv in steps:
+            async for p in (_run(argv, env={"DEBIAN_FRONTEND": "noninteractive"}) if m in ("pkg", "brew") else root.run(argv, pw, {"DEBIAN_FRONTEND": "noninteractive"} if m == "apt-get" else None)): yield p   # Termux's pkg and Homebrew are the user's own: no administrator
+    except root.NeedsRoot as e: raise RuntimeError(f"""installing {" ".join(pkgs)}: {e} (the install form's password is used for this install only, never kept)""")
     if still := missing(d): raise RuntimeError(f"still missing after installing {pkgs}: {still}")
 
 async def _step(step: dict, name: str, d: dict, opts: dict):

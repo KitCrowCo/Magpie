@@ -9,11 +9,12 @@ GET  /jobs, /jobs/<id>?wait=s    DELETE /jobs/<id> (a kept answer)   POST /jobs/
 GET  /services, /services/<name>/log   POST /services/<name>/<start|stop|kill|restart>
 GET  /modules, /modules/<name>   POST /modules/<name>/<install|activate|deactivate>   DELETE /modules/<name>
 GET  /policy                     PUT /policy, PATCH /settings, POST /policy/rollback
-GET  /keys                       POST /keys, DELETE /keys/<id>"""
+GET  /keys                       POST /keys, DELETE /keys/<id>
+GET  /node/root                  POST /node/root {password, remove?}   how administrator steps get root; the root helper put in place or taken away   POST /node/link_fix {iface, how, password?}"""
 import os, re, time, json, shutil, asyncio, signal, secrets
 from pathlib import Path
 import httpx
-from core import settings, auth, hardware, budget, services, jobs, journal, modules, drivers, contract, plan, pools, tidy, lanes
+from core import settings, auth, hardware, budget, services, jobs, journal, modules, drivers, contract, plan, pools, tidy, lanes, root
 from core.http import Router, Request, HTTPException, StreamingResponse, json_body, ndjson
 
 router = Router()
@@ -235,6 +236,29 @@ async def node_lane(request: Request):
     except ValueError as e: raise HTTPException(status_code=400, detail=str(e))
     journal.event("node.lane", iface=b.get("iface"), address=b.get("address"), remove=bool(b.get("remove")), said=said)
     return {"said": said, "net": hardware.net()}
+
+@router.post("/node/link_fix")
+async def node_link_fix(request: Request):
+    """A wired link held below what both ends offer, fixed on this machine: {"iface", "how": autoneg | eee_off | profile_auto (core/lanes.FIXES), "password": the machine's sudo password when there is no root helper (used once, never kept)}. Answers {"said", "net"}."""
+    b = await json_body(request)
+    try: said = await lanes.fix(str(b.get("iface") or ""), str(b.get("how") or ""), str(b.get("password") or ""))
+    except (ValueError, RuntimeError) as e: raise HTTPException(status_code=400, detail=str(e))
+    journal.event("node.link_fix", iface=b.get("iface"), how=b.get("how"), said=said)
+    return {"said": said, "net": hardware.net()}
+
+# --- Administrator steps (core/root.py): how this node gets root, and the root helper the owner may install ---
+
+@router.get("/node/root", scope="admin")
+async def node_root(request: Request): return {**root.status(), "fixes": {k: {"label": v[0], "holds": v[1]} for k, v in lanes.FIXES.items()}}
+
+@router.post("/node/root")
+async def node_root_set(request: Request):
+    """{"remove": true to take the helper away, else install it (again: with this Magpie's rules), "password": the machine's sudo password (used for these steps only, never kept)}. Answers {"said", "status"}."""
+    b = await json_body(request)
+    try: said = await (root.remove if b.get("remove") else root.install)(str(b.get("password") or ""))
+    except (ValueError, RuntimeError) as e: raise HTTPException(status_code=400, detail=str(e))
+    journal.event("node.root_helper", removed=bool(b.get("remove")), said=said[-3:])
+    return {"said": said, "status": root.status()}
 
 # --- Paths between nodes (a portal measures node to node without either node holding the other's key) ---
 

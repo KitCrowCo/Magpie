@@ -1,0 +1,21 @@
+{
+ "_doc": "What the root helper (core/root_helper.py) may run as root for this node, nothing else. A request's whole command line (shlex.join of its words) must match one rule's \"match\" in full; {NAME} in a match stands for parts[NAME]. Installing the helper copies this file to /etc/magpie, where only root can change it: a later Magpie with more rules says so, and its rules take effect when the helper is installed again (with the machine's password).",
+ "parts": {
+  "IF": "[A-Za-z0-9._-]{1,15}",
+  "ADDR": "[0-9]{1,3}(?:\\.[0-9]{1,3}){3}/[0-9]{1,2}",
+  "PROF": "(?:[A-Za-z0-9._@:+-]{1,64}|'[^'\\n]{1,64}')",
+  "PKGS": "(?: [a-z0-9][a-z0-9.+:_~-]{0,80}){1,40}"
+ },
+ "rules": [
+  {"id": "packages_update", "about": "Refresh the package lists before installing what a program needs", "match": "apt-get update -q"},
+  {"id": "packages_install", "about": "Install the system packages a Magpie program's driver names", "match": "(?:apt-get install -y|dnf install -y|pacman -S --noconfirm|apk add){PKGS}"},
+  {"id": "apt_clean", "about": "Clean-up: downloaded package files", "match": "apt-get clean"},
+  {"id": "apt_autoremove", "about": "Clean-up: packages nothing needs any more", "match": "apt-get -y autoremove"},
+  {"id": "journal_vacuum", "about": "Clean-up: the system journal down to a size", "match": "journalctl --vacuum-size=[0-9]{1,6}M"},
+  {"id": "lane_nm", "about": "Links between machines: the magpie-<interface> NetworkManager connection", "match": "nmcli connection (?:delete|up) magpie-{IF}|nmcli connection add type ethernet ifname {IF} con-name magpie-{IF} ipv4\\.method manual ipv4\\.addresses {ADDR} ipv6\\.method link-local connection\\.autoconnect yes"},
+  {"id": "lane_ip", "about": "Links between machines without NetworkManager: an address on an interface", "match": "ip addr (?:add|del) {ADDR} dev {IF}|ip link set {IF} up"},
+  {"id": "link_autoneg", "about": "A wired link: auto-negotiation on (until the machine restarts)", "match": "ethtool -s {IF} autoneg on"},
+  {"id": "link_eee_off", "about": "A wired link: Energy-Efficient Ethernet off (until the machine restarts)", "match": "ethtool --set-eee {IF} eee off"},
+  {"id": "link_profile", "about": "A wired link: its NetworkManager profile set to negotiate speed itself, then applied", "match": "nmcli connection modify {PROF} 802-3-ethernet\\.auto-negotiate yes 802-3-ethernet\\.speed 0 802-3-ethernet\\.duplex ''|nmcli device reapply {IF}"}
+ ]
+}
