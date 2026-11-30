@@ -12,6 +12,8 @@
   "knowledge_labels",
   "knowledge_cancel",
   "knowledge_retry",
+  "knowledge_resume",
+  "knowledge_unfence",
   "knowledge_document",
   "knowledge_clear",
   "rerank"
@@ -39,7 +41,9 @@
    "/graph/label/list",
    "/graphs",
    "/graph/entity/exists",
-   "/openapi.json"
+   "/openapi.json",
+   "/documents/scan",
+   "/documents/recovery/force_reset"
   ],
   "adapters": {
    "reranker": {
@@ -165,6 +169,14 @@
        "cur_batch",
        "history_messages"
       ]
+     },
+     "fence": {
+      "path": "/documents/pipeline_status",
+      "take": [
+       "recovery_required",
+       "recovery_kind",
+       "recovery_message"
+      ]
      }
     },
     "map": {
@@ -253,6 +265,17 @@
     "method": "DELETE",
     "forget": true,
     "timeout_s": 600
+   },
+   "knowledge_resume": {
+    "path": "/documents/scan",
+    "method": "POST"
+   },
+   "knowledge_unfence": {
+    "path": "/documents/recovery/force_reset",
+    "method": "POST",
+    "body": {
+     "confirm": true
+    }
    }
   },
   "query_options": {
