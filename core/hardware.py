@@ -93,7 +93,9 @@ def _ethtool(name: str) -> dict:
     top = lambda k: max((int(x) for x in re.findall(r"(\d+)base", got.get(k, ""))), default=None)
     try: eee = next((l.split(":", 1)[1].strip() for l in subprocess.run(["ethtool", "--show-eee", name], capture_output=True, text=True, timeout=5).stdout.splitlines() if "EEE status" in l), None)
     except (OSError, subprocess.TimeoutExpired): eee = None
-    return {k: v for k, v in {"supported_max": top("Supported link modes"), "offered_max": top("Advertised link modes"), "partner_max": top("Link partner advertised link modes"), "autoneg": got.get("Auto-negotiation"), "eee": eee}.items() if v is not None}
+    try: info = dict(l.split(": ", 1) for l in subprocess.run(["ethtool", "-i", name], capture_output=True, text=True, timeout=5).stdout.splitlines() if ": " in l)   # the driver's version and the firmware it loaded ("" when it runs without the firmware file)
+    except (OSError, subprocess.TimeoutExpired): info = {}
+    return {k: v for k, v in {"supported_max": top("Supported link modes"), "offered_max": top("Advertised link modes"), "partner_max": top("Link partner advertised link modes"), "autoneg": got.get("Auto-negotiation"), "eee": eee, "firmware": info.get("firmware-version") if info else None}.items() if v is not None}
 
 def _nm_link(name: str) -> dict:
     """A NetworkManager profile's own link settings for this interface (speed, duplex, auto-negotiate), when it sets them: a profile can hold a link to 10 Mbit whatever cable or port is used. {} without NetworkManager."""

@@ -160,8 +160,14 @@ class WorkerAdapter(Adapter):
             named = lambda p, plain: m.get("prefix", "") + (found[1] if m.get("name") and (found := re.search(m["name"], str(p.relative_to(root)))) else plain)
             out += [{"name": named(p, str(p.relative_to(root))), "capabilities": caps, "size": p.stat().st_size, "format": p.suffix.lstrip("."), "mtime": p.stat().st_mtime, "paths": [settings.where(p)]} for g in m.get("glob", []) for p in sorted(root.glob(g)) if p.is_file()]   # paths: where its files are (core/api.py /api/model/where); removing or renaming it acts on them
             folders = [d for d in sorted(root.glob("*/")) if m.get("dirs_with") and (d / m["dirs_with"]).exists()] + [d for g in m.get("dirs", []) for d in sorted(root.glob(g)) if d.is_dir()]
-            out += [{"name": named(d, d.name), "capabilities": caps, "size": sum(f.stat().st_size for f in d.rglob("*") if f.is_file()), "format": "folder", "mtime": d.stat().st_mtime, "paths": [settings.where(d)]} for d in folders]
+            out += [{"name": named(d, d.name), "capabilities": caps, "size": _dir_size(d), "format": "folder", "mtime": d.stat().st_mtime, "paths": [settings.where(d)]} for d in folders]
         return out
+
+_SIZES = {}   # folder -> (its mtime, bytes): a model folder is walked again only when something in it was added, removed or renamed
+def _dir_size(d) -> int:
+    """Bytes under a model folder, kept until the folder itself changes (a file replaced in place deeper down keeps the old size until then: a listing figure, not an accounting one)."""
+    if (k := str(d)) not in _SIZES or _SIZES[k][0] != (mt := d.stat().st_mtime): _SIZES[k] = (mt, sum(f.stat().st_size for f in d.rglob("*") if f.is_file()))
+    return _SIZES[k][1]
 
 def post_later(service, path: str):
     """A fire-and-forget POST to a service's own control route; used from places that cannot wait."""

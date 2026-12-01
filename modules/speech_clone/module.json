@@ -184,6 +184,18 @@
       "capabilities": [
        "text_to_speech"
       ]
+     },
+     {
+      "root": "audio_models",
+      "dirs": [
+       "f5/F5TTS_*"
+      ],
+      "name": "^f5/(.+)$",
+      "prefix": "f5:",
+      "capabilities": [
+       "voice_clone_add"
+      ],
+      "_doc": "the F5 weights themselves: the asset a machine offers for making a voice (clones/<name>/ from a recording), as Speech on PyTorch offers its qwen3-tts model"
      }
     ]
    }

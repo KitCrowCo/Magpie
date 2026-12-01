@@ -188,7 +188,7 @@ def tags_entry(m: dict) -> dict:
     up = m["name"].upper()
     ql, ps = re.search(r"(I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32)", up), re.search(r"(\d+(?:\.\d+)?)B", up)
     a = A["adapter"]
-    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": parallel(m), **({"slots_why": AUTO_WHY[m["name"]]} if AUTO_WHY.get(m["name"]) else {}), **({"running": {"slots": sv.slots, "ctx_each": int(sv.plan["params"].get("ctx") or 0) // max(sv.slots, 1), "window": sv.window}} if a and (sv := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) and sv.plan else {}), **_held(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
+    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": parallel(m), **({"slots_why": AUTO_WHY[m["name"]]} if AUTO_WHY.get(m["name"]) else {}), **({"running": {"slots": sv.slots, "ctx_each": int(sv.plan["params"].get("ctx") or 0) // max(sv.slots, 1), "window": sv.window, "why": sv.meta.get("parallel_why", "")}} if a and (sv := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) and sv.plan else {}), **_held(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
 
 # --- Crash classification ---
 
@@ -204,10 +204,10 @@ def classify_exit(tail: list, returncode: int = 0, oom_killed: bool = False) -> 
     if oom_killed: return "memory_host"
     t = "\n".join(tail).lower()
     if any(k in t for k in ("out of memory", "failed to allocate", "unable to allocate", "std::bad_alloc", "alloc_buffer", "outofdevicememory", "out_of_device_memory", "erroroutofhostmemory")): return "memory"   # the last three: Vulkan's own names for it (vk::OutOfDeviceMemoryError, VK_ERROR_OUT_OF_DEVICE_MEMORY)
-    if any(k in t for k in ("rocm error", "invalid device function", "hiperror", "illegal memory access", "hsa_status", "gpu hang", "hw exception")): return "gpu_fault"
+    if any(k in t for k in ("rocm error", "invalid device function", "hiperror", "illegal memory access", "hsa_status", "gpu hang", "hw exception", "devicelost", "device_lost", "device lost")): return "gpu_fault"   # devicelost: Vulkan's name for a GPU reset (vk::DeviceLostError, VK_ERROR_DEVICE_LOST)
     if "unknown model architecture" in t or "unknown architecture" in t: return "unsupported"   # this build of llama.cpp does not know the model yet: a newer build may
     return {-9: "killed", 137: "killed", -15: "stopped", 143: "stopped", -11: "crashed", 139: "crashed", -6: "aborted", 134: "aborted", -4: "illegal_instruction", 132: "illegal_instruction"}.get(returncode, "unknown")   # 128 + signal: the code a shell wrapper (a contained program) reports for a signal   # by how the process ended, when its output names no reason
-EXIT_HINT = {"node_stopping": "the node was shutting down (a restart or an update) and stopped it while it loaded - not a fault of the model; it loads again when next asked", "killed": "killed from outside (SIGKILL) without an out-of-memory record: the node stopping it, a person, or a supervisor", "unsupported": "this llama.cpp build does not know the model's architecture: Update its programs (Settings > Machines) brings llama.cpp to its newest; some new models need a build that is not merged yet", "crashed": "llama-server crashed (segmentation fault) without saying why: often a model this build reads wrongly, or the GPU driver", "aborted": "llama-server stopped itself (an assertion): the lines before it usually name the check", "illegal_instruction": "the build uses processor instructions this machine lacks: install again on this machine"}
+EXIT_HINT = {"node_stopping": "the node was shutting down (a restart or an update) and stopped it while it loaded - not a fault of the model; it loads again when next asked", "killed": "killed from outside (SIGKILL) without an out-of-memory record: the node stopping it, a person, or a supervisor", "unsupported": "this llama.cpp build does not know the model's architecture: Update its programs (Settings > Machines) brings llama.cpp to its newest; some new models need a build that is not merged yet", "crashed": "llama-server crashed (segmentation fault) without saying why: often a model this build reads wrongly, or the GPU driver", "aborted": "llama-server stopped itself (an assertion): the lines before it usually name the check", "illegal_instruction": "the build uses processor instructions this machine lacks: install again on this machine", "gpu_fault": "the GPU reset or refused the work (Vulkan device lost, a ROCm fault): on an APU usually GPU-side memory over what the kernel lets it map (GTT / TTM limit), one GPU job running past the driver's timeout, or an old Mesa or kernel. This plan is marked as faulting and the next load plans around it. Asio > Resources > What is available, measured shows the machine's GPU memory set aside and shared"}
 
 async def _settle(most_s: float = 30.0) -> float:
     """Waits until the system's free RAM stops rising (a killed process gives its memory back over seconds), at most most_s; answers the free RAM then."""
@@ -371,17 +371,32 @@ class MainServer(Service):
         s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n, "_ram_room_gb": room}, model["name"])
         return s, optim.plan(model["size"], meta, s, model["name"])
 
-    def slots_plan(self, model: dict, meta: dict, body: dict, most: int = 0) -> tuple:
-        """(requests at once, setup, plan) this server starts with for this request - the one answer for loading and for the plan shown before. As many at once as parallel allows of which each still gets the window asked for, or parallel_min_ctx. A firm context (body "firm" naming num_ctx: the portal's decision) is that window for each request, never less: as many at once as the request's "parallel" says, else as many as fit with that window each (at least 1, loaded as asked even when the estimate says it does not fit: the load decides)."""
+    def slots_plan(self, model: dict, meta: dict, body: dict, most: int = 0, fresh: bool = True) -> tuple:
+        """(requests at once, setup, plan) this server starts with for this request - the one answer for loading and for the plan shown before (fresh False: an estimate, which may reuse an answer for llama.fit_keep_s). As many at once as parallel allows of which each still gets the window asked for, at least parallel_min_ctx. A firm context (body "firm" naming num_ctx: the portal's decision) is that window for each request, never less: as many at once as the request's "parallel" says, else as many as fit with that window each (at least 1, loaded as asked even when the estimate says it does not fit: the load decides)."""
         o = {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}
         asked, most = _asked_ctx(body), most or parallel(model)   # most: an estimate's own fit (plan), else what the server is planned with
         if asked and "ctx" in optim.firm_params(optim.load_rules(), o):
-            if (n := int(o.get("parallel") or 0)) or most == 1: return (n := max(1, n)), *self.budget_plan(model, meta, body, n)
-            s, plan = self.budget_plan(model, meta, body, most)
-            return (min(most, k), s, plan) if plan.get("fits") and (k := int(plan["params"].get("ctx") or 0) // asked) > 1 else (1, *self.budget_plan(model, meta, body, 1))   # shared only where each request still gets the whole firm window
+            if (n := int(o.get("parallel") or 0)): return n, *self.budget_plan(model, meta, body, n)
+        if asked: return self._most_at_once(model, meta, body, most, asked if "ctx" in optim.firm_params(optim.load_rules(), o) else max(asked, int(settings.get("llama.parallel_min_ctx", 4096))), fresh)
         s, plan = self.budget_plan(model, meta, body, most)
         p = plan["params"]
         return (min(most, max(1, int(p.get("ctx") or 0) // max(asked, int(settings.get("llama.parallel_min_ctx", 4096))))) if p.get("ctx") else most), s, plan
+
+    def _most_at_once(self, model: dict, meta: dict, body: dict, most: int, asked: int, fresh: bool = True) -> tuple:
+        """(n, setup, plan) for a request that names its window (firm or not): the most requests at once, up to most, that each still get the whole window asked (at least 1, loaded as asked even when the estimate says it does not fit: the load decides). The plan carries "at_once_why": why not one more, in numbers. Searched down from most, so a number that does not fit (a pool's 4 on a 16 GB node) gives as many as do fit, never falls to 1."""
+        o = body.get("options") if isinstance(body.get("options"), dict) else {}
+        key = ("at_once", model["name"], asked, most, o.get("kv_cache_type"), json.dumps(optim.fit_set(), sort_keys=True), bool(body.get("_empty")))
+        if not fresh and (seen := FIT_SEEN.get(key)) and time.time() - seen[0] < float(settings.get("llama.fit_keep_s", 600)): lo, why = seen[1], seen[2]
+        else:
+            ok = lambda k: bool((p := self.budget_plan(model, meta, body, k)[1]).get("fits")) and int(p["params"].get("ctx") or 0) >= asked * k
+            lo, hi = 1, max(1, most)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                lo, hi = (mid, hi) if ok(mid) else (lo, mid - 1)
+            why = "" if lo >= most else _why_more(nxt := self.budget_plan(model, meta, body, lo + 1)[1], lo + 1, asked, nxt["params"].get("kv_cache_type"))
+            FIT_SEEN[key] = (time.time(), lo, why)
+        s, plan = self.budget_plan(model, meta, body, lo)
+        return lo, s, {**plan, "at_once_why": why or (f"""{most} is the most wanted here ({"the pool's number" if pools.wanted(model["name"]) else "llama.parallel"})""" if lo > 1 else "")}
 
     def satisfied(self, model: dict, body: dict) -> bool:
         """A running server is reused whenever its configuration sits inside this request's bounds; only a real conflict reloads."""
@@ -416,7 +431,7 @@ class MainServer(Service):
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most = model, list(loras), plan, session, "starting", False, n, mm, parallel(model)
-            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "parallel": n}
+            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], "")}
             print("[LLAMA] cmd:", cmd, "env overrides:", plan["env"], flush=True)
             used_before, self.oom_before = optim.gpu_used_bytes(), _oom_kills()
             self.spawn(cmd, plan["env"])
@@ -560,8 +575,8 @@ class LlamaAdapter(Adapter):
         sv = self._main_for(m)
         with _as_alone(bool(want.get("_empty"))):   # the budgets an estimate for the empty machine sets are put back after it
             fit, why = auto_fit(m, model_meta_sync(m), want, keep=False) if str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(m["name"]) else (0, AUTO_WHY.get(m["name"], ""))   # the estimate finds how many fit as a load would, without touching what runs
-            n, _, pl = sv.slots_plan(m, model_meta_sync(m), want, most=fit)
-        e, lease = pl.get("est") or {}, budget.LEASES.get(sv.name) or {}
+            n, _, pl = sv.slots_plan(m, model_meta_sync(m), want, most=fit, fresh=False)
+        e, lease, why = pl.get("est") or {}, budget.LEASES.get(sv.name) or {}, pl.get("at_once_why") or why
         held = sv.running() and lease.get("measured")
         parts = {"weights": e["weights_gb"], f"""KV cache {e["kv"]} for {e["ctx"]} tokens ({"checked against a load" if e["kv_checked"] else "estimated"})""": e["kv_gb"], "compute buffers and the rest": round(max(0.0, e["gpu_gb"] + e["host_gb"] - e["weights_gb"] - e["kv_gb"]), 2)} if e.get("weights_gb") is not None else {}
         return {"service": sv.name, "ram_gb": round(lease["ram_gb"] if held else float(e.get("ram_gb") or m["size"] / 1e9), 2), "gpu_gb": round(float(e.get("gpu_gb") or 0), 2), "alone": budget.alone(sv.name, {}), "keep": False, "source": "measured" if held else "estimated", "parts": parts, "chosen": {"ctx": e.get("ctx"), "kv": e.get("kv"), "ngl": e.get("ngl"), "fits_estimate": pl.get("fits"), "at_once": n, "per_request": int(e.get("ctx") or 0) // n}, "choices": [{**c, "label": _choice_label(c)} for c in pl.get("choices", [])], "checked": _kv_said(sv.kv_check or optim.kv_last(m["name"])), "loads_as": f"""{n} request(s) at once, {int(e.get("ctx") or 0) // n} tokens of context each{"" if pl.get("fits") is not False else " - does not fit by the estimate; loaded as asked, the load decides"}{f" (not more: {why})" if why else ""}{f"; running now with {sv.slots} at once" if sv.running() else ""}""", "notes": pl.get("notes", [])}

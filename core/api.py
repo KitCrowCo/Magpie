@@ -188,10 +188,11 @@ async def health(request: Request): return {"status": "ok"}
 
 @router.get("/node")
 async def node(request: Request):
-    return {"node": settings.NODE_ID, "magpie": 2, "uptime_s": round(time.time() - STARTED), "auth_open": auth.is_open(), "hardware": hardware.facts(), "now": hardware.now(), "net": hardware.net(), "speed": json.loads(p.read_text()) if (p := settings.STATE / "speed.json").exists() else None, "locations": settings.locations(), "budget": budget.view(), "modules": modules.view(), "capabilities": modules.capabilities(), "could": modules.could(), "services": services.view(), "jobs": jobs.view(), "queued": len(jobs.QUEUE), "counts": jobs.COUNTS, "policy_version": settings.manager_view()["version"], "journal": {"last_id": journal.J["id"], "epoch": journal.J["epoch"], "hook_errors": journal.HOOK_ERRORS}, "adapters": {a.name: a.status() for a in modules.ADAPTERS.values()}}
+    slow = await asyncio.to_thread(lambda: {"hardware": hardware.facts(), "now": hardware.now(), "net": hardware.net(), "locations": settings.locations(), "capabilities": modules.capabilities(), "could": modules.could()})   # what reads files and runs ip/tc/ethtool, in a thread: work under way and other requests are answered meanwhile; what running work changes (jobs, services) is read here, between its steps
+    return {"node": settings.NODE_ID, "magpie": 2, "uptime_s": round(time.time() - STARTED), "auth_open": auth.is_open(), **slow, "speed": json.loads(p.read_text()) if (p := settings.STATE / "speed.json").exists() else None, "budget": budget.view(), "modules": modules.view(), "services": services.view(), "jobs": jobs.view(), "queued": len(jobs.QUEUE), "counts": jobs.COUNTS, "policy_version": settings.manager_view()["version"], "journal": {"last_id": journal.J["id"], "epoch": journal.J["epoch"], "hook_errors": journal.HOOK_ERRORS}, "adapters": {a.name: a.status() for a in modules.ADAPTERS.values()}}
 
 @router.get("/node/capabilities")
-async def node_caps(request: Request): return {"capabilities": modules.capabilities(), "could": modules.could()}
+async def node_caps(request: Request): return await asyncio.to_thread(lambda: {"capabilities": modules.capabilities(), "could": modules.could()})
 
 @router.get("/node/log")
 async def node_log(request: Request):
@@ -364,12 +365,14 @@ async def knobs_view(request: Request):
 # --- Models ---
 
 @router.get("/models")
-async def models_list(request):
+async def models_list(request): return await asyncio.to_thread(_models_doc, request.query_params.get("capability", ""), bool(request.query_params.get("refresh")), bool(request.query_params.get("active")))   # a listing walks the model folders (seconds on a slow or USB disk): in a thread, so work under way and other requests are answered meanwhile
+
+def _models_doc(cap: str, refresh: bool, active: bool) -> dict:
     """Flat list under "models"; an adapter that keeps a richer listing of its own (the image worker's image and video lists) adds its keys, so one connection serves every picker."""
     extra = {}
     for a in modules.ADAPTERS.values():
         if hasattr(a, "listed"): extra.update(a.listed())
-    return {**extra, "models": modules.models(request.query_params.get("capability", ""), refresh=bool(request.query_params.get("refresh"))) + pools.listed(modules.models(), request.query_params.get("capability", "")) + ([] if request.query_params.get("active") else modules.standby(request.query_params.get("capability", "")))}   # ?active=1: only what is on offer now
+    return {**extra, "models": modules.models(cap, refresh=refresh) + pools.listed(modules.models(), cap) + ([] if active else modules.standby(cap))}   # ?active=1: only what is on offer now
 
 # --- A model's files: where they are, removing, renaming - whatever program reads it ---
 
