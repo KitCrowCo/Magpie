@@ -1,6 +1,6 @@
 """modules/llama/module.py - llama.cpp as one adapter: chat (vision through a projector file), completion, embeddings and decision models, each on a llama-server of its own that the node's scheduler starts, stops and accounts for.
 The main server is planned per request from the machine and the model (planner.py, optimizer_rules.json) and learns from failures. Its KV state is saved to a ring on disk, its LoRA scales change live. All of its paths under /api/cache, /api/lora and /api/optimizer are kept as they were."""
-import os, re, copy, glob, json, time, types, shutil, signal, asyncio
+import os, re, copy, contextlib, glob, json, time, types, shutil, signal, asyncio
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone
@@ -188,7 +188,7 @@ def tags_entry(m: dict) -> dict:
     up = m["name"].upper()
     ql, ps = re.search(r"(I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32)", up), re.search(r"(\d+(?:\.\d+)?)B", up)
     a = A["adapter"]
-    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": parallel(m), **({"slots_why": AUTO_WHY[m["name"]]} if AUTO_WHY.get(m["name"]) else {}), **_held(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
+    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": parallel(m), **({"slots_why": AUTO_WHY[m["name"]]} if AUTO_WHY.get(m["name"]) else {}), **({"running": {"slots": sv.slots, "ctx_each": int(sv.plan["params"].get("ctx") or 0) // max(sv.slots, 1), "window": sv.window}} if a and (sv := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) and sv.plan else {}), **_held(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
 
 # --- Crash classification ---
 
@@ -260,7 +260,7 @@ def auto_fit(model: dict, meta: dict, body: dict, keep: bool = True) -> tuple:
     """llama.parallel "auto": (n, why not n+1) - the most requests at once (up to llama.parallel_most) for which each still gets the context it asks for (else llama.parallel_ctx), planned within llama.parallel_memory of this node's memory (the rest left for other programs). keep (a load): worked out afresh and kept in AUTO for the listing (a pool's slots) and the running server. An estimate (keep False) changes nothing that runs - a different answer in AUTO would make the running server start again - and reuses an answer for the same window and planner values for llama.fit_keep_s (each answer is several plans)."""
     per, most, frac = _per_slot(body), int(settings.get("llama.parallel_most", 32)), float(settings.get("llama.parallel_memory", 0.7))
     o = body.get("options") if isinstance(body.get("options"), dict) else {}
-    key = (model["name"], per, most, frac, o.get("kv_cache_type"), json.dumps(optim.fit_set(), sort_keys=True))
+    key = (model["name"], per, most, frac, o.get("kv_cache_type"), json.dumps(optim.fit_set(), sort_keys=True), bool(body.get("_empty")))
     if not keep and (seen := FIT_SEEN.get(key)) and time.time() - seen[0] < float(settings.get("llama.fit_keep_s", 600)): return seen[1], seen[2]
     def planned(n, kv=None):
         req = {**body, **o, "num_ctx": per * n, "_slots": n, "budget_gb": round(hardware.facts()["ram_gb"] * frac, 1), **({"kv_cache_type": kv} if kv else {})}
@@ -275,6 +275,18 @@ def auto_fit(model: dict, meta: dict, body: dict, keep: bool = True) -> tuple:
     FIT_SEEN[key] = (time.time(), lo, why)
     if keep: AUTO[model["name"]], AUTO_WHY[model["name"]] = lo, why
     return lo, why
+
+@contextlib.contextmanager
+def _as_alone(on: bool):
+    """Within: the planner's budgets ignore what other services hold and what the GPU has free now (an estimate of what the machine can do). The budgets as they were come back after, so a load is never planned on them."""
+    if not on:
+        yield
+        return
+    ext, room = dict(optim.EXTERNAL), optim.GPU_ROOM["gb"]
+    optim.reserve_external(0.0, 0.0, "nothing (planned as if alone)")
+    optim.gpu_room(None)
+    try: yield
+    finally: optim.EXTERNAL.update(ext); optim.gpu_room(room)
 
 def _whole_input(args: list) -> list:
     """An embedding server's batch (-b) and physical batch (-ub) raised to its context (-c): an embedding model reads each input whole in one physical batch, so an input longer than -ub fails ("input (2063 tokens) is too large to process") however large -c is."""
@@ -317,7 +329,7 @@ class MainServer(Service):
     """llama-server for one model with the planner, the KV ring and crash learning around it; one per model, so several models can be up at once as memory allows (the scheduler decides when; this knows how). With llama.parallel it serves several requests at once, each with its share of the context; the KV ring (one saved conversation state) is used only when it serves one at a time."""
     def __init__(self, name: str = "llama:main"):
         super().__init__(name, {"health": "/health", "slots": 1, "stop_timeout_s": 15}, events="llama", owner="llama")
-        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most = None, {}, [], "default", -1, set(), None, {}, None, 1
+        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most, self.window = None, {}, [], "default", -1, set(), None, {}, None, 1, 0
         self.spec["idle_stop_s"] = 0
 
     def _log_attempt(self, event: str, **extra):
@@ -349,12 +361,13 @@ class MainServer(Service):
 
     def budget_plan(self, model: dict, meta: dict, body: dict, n: int = 0) -> tuple:
         """(setup, plan) for this request, planned around what the other services on this node hold, for n requests at once (default: as many as this model is served with, parallel)."""
-        ram, gpu = budget.held_by_others(self.name)
-        optim.reserve_external(gpu, ram, "other services on this node")
+        empty = bool(body.get("_empty"))   # an estimate for the machine with nothing else running (what it can do, not what is free now)
+        ram, gpu = (0.0, 0.0) if empty else budget.held_by_others(self.name)
+        optim.reserve_external(gpu, ram, "nothing (planned as if alone)" if empty else "other services on this node")
         n = n or parallel(model)
         body = _scaled(body, n)
-        room = budget.can_free(services.REG, self.name)   # system RAM this server could be given now (others stoppable stopped): bounds the RAM side of the plan only - the GPU's own memory is the planner's
-        optim.gpu_room(None if (free := optim.gpu_free_gb(room)) is None else free + ((budget.LEASES.get(self.name) or {}).get("gpu_gb", 0.0) if self.alive() else 0.0))   # the GPU side bounded by what the GPU has free now, plus what this server holds itself (freed when it reloads)
+        room = budget.can_free(services.REG, self.name, alone=empty)   # system RAM this server could be given now (others stoppable stopped): bounds the RAM side of the plan only - the GPU's own memory is the planner's
+        optim.gpu_room(None if empty or (free := optim.gpu_free_gb(room)) is None else free + ((budget.LEASES.get(self.name) or {}).get("gpu_gb", 0.0) if self.alive() else 0.0))   # the GPU side bounded by what the GPU has free now, plus what this server holds itself (freed when it reloads)
         s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n, "_ram_room_gb": room}, model["name"])
         return s, optim.plan(model["size"], meta, s, model["name"])
 
@@ -388,6 +401,7 @@ class MainServer(Service):
             if str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(model["name"]): print(f"""[OPT] requests at once that fit for {model["name"]}: {(await asyncio.to_thread(auto_fit, model, meta, body))[0]} - not more: {AUTO_WHY.get(model["name"], "")}""", flush=True)
             n, s, plan = self.slots_plan(model, meta, body)
             p, asked = plan["params"], _asked_ctx(body)
+            self.window = _per_slot(body)   # the context each request asked for when it started: fits() starts it again for background work only for a different window
             plan["sigc"], plan["want_ctx"] = s["sigc"], asked * n if asked else s["given"]["ctx"][0]   # what satisfied() compares: the request's window times the requests at once this server was started with
             print(f"""[OPT] {n} request(s) at once, {int(p.get("ctx") or 0) // n} tokens each{f" (asked {asked})" if asked else ""}{"" if plan.get("fits") is not False else " - NOT fitting by the estimate, loaded as asked: the load decides"}""", flush=True)
             if n > 1: plan["features"] = {**plan.get("features", {}), "ring_restore": False}
@@ -544,8 +558,9 @@ class LlamaAdapter(Adapter):
         if self._role(types.SimpleNamespace(capability=capability)) != "main": return super().plan(capability, model, want)
         m = require_model(self._model_for(types.SimpleNamespace(capability=capability, model=model)))
         sv = self._main_for(m)
-        fit, why = auto_fit(m, model_meta_sync(m), want, keep=False) if str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(m["name"]) else (0, AUTO_WHY.get(m["name"], ""))   # the estimate finds how many fit as a load would, without touching what runs
-        n, _, pl = sv.slots_plan(m, model_meta_sync(m), want, most=fit)
+        with _as_alone(bool(want.get("_empty"))):   # the budgets an estimate for the empty machine sets are put back after it
+            fit, why = auto_fit(m, model_meta_sync(m), want, keep=False) if str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(m["name"]) else (0, AUTO_WHY.get(m["name"], ""))   # the estimate finds how many fit as a load would, without touching what runs
+            n, _, pl = sv.slots_plan(m, model_meta_sync(m), want, most=fit)
         e, lease = pl.get("est") or {}, budget.LEASES.get(sv.name) or {}
         held = sv.running() and lease.get("measured")
         parts = {"weights": e["weights_gb"], f"""KV cache {e["kv"]} for {e["ctx"]} tokens ({"checked against a load" if e["kv_checked"] else "estimated"})""": e["kv_gb"], "compute buffers and the rest": round(max(0.0, e["gpu_gb"] + e["host_gb"] - e["weights_gb"] - e["kv_gb"]), 2)} if e.get("weights_gb") is not None else {}
@@ -561,7 +576,13 @@ class LlamaAdapter(Adapter):
     def fits(self, service, job) -> bool:
         m = find_model(self._model_for(job))
         if not m: return True   # the job fails with its own message when it runs
-        return service.satisfied(m, job.body) if isinstance(service, MainServer) else service.sig == m["name"]
+        if not isinstance(service, MainServer): return service.sig == m["name"]
+        return service.satisfied(m, job.body) and not self._more_for_background(service, m, job)
+
+    def _more_for_background(self, sv, m: dict, job) -> bool:
+        """Work that is not interactive (an ingest: background or normal class) that would get more requests at once from a server started for its own context size than from the one running: the running one was started for another size (a long-context run) and gives this work fewer at once. It is started again once its running work ends, for this size - once: a server already started for this size is kept, whatever it holds. Interactive work keeps the running server."""
+        if job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
+        return auto_fit(m, model_meta_sync(m), job.body, keep=False)[0] > sv.slots
 
     def on_job_end(self, job):
         sv = job.service

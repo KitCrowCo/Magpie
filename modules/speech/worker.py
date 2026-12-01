@@ -156,8 +156,17 @@ def _kokoro_wav(name: str, text: str, length_scale) -> bytes:
     except ValueError as e: raise HTTPException(status_code=400, detail=f"kokoro: {e}")
     return _wav(samples, sr)
 
+def _audio_without_torchcodec():
+    """torchaudio.load read through soundfile. torchaudio 2.9 and later read audio only through torchcodec, whose library needs FFmpeg's shared libraries and a torch build it was made against; on a ROCm torch it fails to load ("Could not load this library: .../libtorchcodec_*.so"). F5-TTS reads its reference with torchaudio.load (a WAV that soundfile reads as well)."""
+    import torch, torchaudio, soundfile as sf
+    def load(path, *a, **k):
+        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        return torch.from_numpy(data.T.copy()), sr
+    torchaudio.load = load
+
 def _f5():
     if "f5" not in _ENGINES:
+        _audio_without_torchcodec()
         from f5_tts.api import F5TTS
         ckpt, vocos = F5_DIR / F5_CKPT, F5_DIR / "vocos"
         if not (ckpt.exists() and (vocos / "config.yaml").exists() and (vocos / "pytorch_model.bin").exists()): raise HTTPException(status_code=503, detail=f"clone engine needs {ckpt} and {vocos}/config.yaml + pytorch_model.bin - Settings > Machines > this machine > its programs > Voice clones (F5-TTS) > Install again fetches them")
