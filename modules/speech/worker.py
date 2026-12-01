@@ -309,6 +309,21 @@ async def api_transcribe(request: Request):
     b = await request.json()
     return await transcribe(_unb64(b.get("audio_b64", "")), b.get("model", ""), b.get("language"), bool(b.get("vad_filter", True)), b.get("initial_prompt"), int(b.get("beam_size") or 5))
 
+@app.post("/api/clones")
+async def api_clone_add(request: Request):
+    """body: {name, audio_b64 (wav: a few seconds of clear speech in one voice), text (its exact words)}. Makes clones/<name>/ (ref.wav + ref.txt), the folder every clone engine reads (F5 here as clone:<name>; Qwen3-TTS as qwen3:<name>); a name already there is refused (409), so no voice is ever replaced. The same request as Speech on PyTorch's, so a voice can be made on whichever machine has either program."""
+    b = await request.json()
+    name, audio, words = str(b.get("name", "")), _unb64(str(b.get("audio_b64", ""))), str(b.get("text", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name): raise HTTPException(status_code=400, detail="name: letters, digits, _ and - (up to 64), starting with a letter or digit")
+    if not words: raise HTTPException(status_code=400, detail="text: the exact words spoken in the recording are needed")
+    if audio[:4] != b"RIFF": raise HTTPException(status_code=400, detail="audio_b64 must be a WAV recording")
+    if (d := CLONES_DIR / name).exists(): raise HTTPException(status_code=409, detail=f"a voice {name!r} exists already ({d}); choose another name - existing voices are never replaced")
+    d.mkdir(parents=True)
+    (d / "ref.wav").write_bytes(audio)
+    (d / "ref.txt").write_text(words + "\n", encoding="utf-8")
+    with wave.open(io.BytesIO(audio), "rb") as r: seconds = r.getnframes() / max(r.getframerate(), 1)
+    return {"voice": f"clone:{name}", "seconds": round(seconds, 2), "note": f"longer than {CLONE_MAX_REF_S:.0f} s: F5 uses it in pieces (the longest by default)" if seconds > CLONE_MAX_REF_S else ""}
+
 @app.post("/api/speak")
 async def api_speak(request: Request):
     """body: {text, voice? (else model, when it names a voice: clone:<name>), length_scale? (>1 slower), clone? ({nfe_step, cfg_strength, speed, seed, piece} for this request, above the voice's settings.json)}. ?raw=1 returns audio/wav bytes instead of JSON."""

@@ -5,8 +5,21 @@
  ],
  "label": "Voice clones (F5-TTS). PyTorch in its own environment; weights CC-BY-NC, personal non-commercial use",
  "provides": [
-  "text_to_speech"
+  "text_to_speech",
+  "voice_clone_add"
  ],
+ "contract": {
+  "voice_clone_add": {
+   "request": [
+    "name",
+    "audio_b64",
+    "text"
+   ],
+   "result": [
+    "voice"
+   ]
+  }
+ },
  "needs": [],
  "drivers": [
   {
@@ -126,6 +139,9 @@
     "capabilities": {
      "text_to_speech": {
       "path": "/api/speak"
+     },
+     "voice_clone_add": {
+      "path": "/api/clones"
      }
     },
     "runtime": {

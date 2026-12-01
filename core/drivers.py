@@ -117,6 +117,7 @@ def _git(to: Path) -> list: return ["git", "-c", f"safe.directory={to}", "-c", "
 
 def _foreign(to: Path) -> str:
     """"uid N" when anything in the tree belongs to another user than this node's ("" when all is its own); stops at the first one found."""
+    if os.name == "nt": return ""   # Windows files carry no owner uid; nothing to take back
     me = os.geteuid()
     for d, dirs, files in os.walk(to):
         for n in [d, *(os.path.join(d, x) for x in files)]:

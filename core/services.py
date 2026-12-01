@@ -26,6 +26,13 @@ def _note_pid(name: str, pid: int, exe: str): _pids_file().write_text(json.dumps
 
 def _cmdline(pid: int) -> str: return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace") if Path(f"/proc/{pid}/cmdline").exists() else ""
 
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)   # Windows has no SIGKILL: ending is ending there
+
+def kill_tree(pid: int, sig):
+    """Signals a process and what it started: its process group on POSIX (programs start in a session of their own); on Windows, where there are no groups and no signals but ending, the whole tree is ended (taskkill /T /F)."""
+    if os.name == "nt": subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+    else: os.killpg(pid, sig)
+
 def leftovers() -> list:
     """[(service name, pid, program)] recorded by an earlier run and still running that program. Linux only (read from /proc); elsewhere none are found."""
     return [(n, r["pid"], r["exe"]) for n, r in _pids().items() if r.get("exe") and r["exe"] in _cmdline(int(r["pid"]))]
@@ -35,7 +42,7 @@ def end_leftovers() -> list:
     found = leftovers()
     if found and settings.get("services.end_leftovers", True) is not False:
         for n, pid, exe in found:
-            try: os.killpg(pid, signal.SIGKILL)
+            try: kill_tree(pid, KILL)
             except ProcessLookupError: pass
     for n, pid, exe in found: journal.event("service.leftover", service=n, pid=pid, program=exe, ended=settings.get("services.end_leftovers", True) is not False)
     _pids_file().write_text("{}")
@@ -163,11 +170,11 @@ class Service:
     # --- Stopping ---
 
     def _signal(self, sig):
-        try: os.killpg(self.proc.pid, sig)
+        try: kill_tree(self.proc.pid, sig)
         except ProcessLookupError: pass
 
     async def _kill_group(self):
-        self._signal(signal.SIGKILL)
+        self._signal(KILL)
         await asyncio.to_thread(self.proc.wait)
 
     async def _stop_process(self, why: str):

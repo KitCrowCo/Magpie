@@ -1,7 +1,11 @@
 """magpie.py - a node of the portal's resource pool. Starts as a manager of nothing: the modules named in node.json (or activated later by a manager) decide what this node can do."""
-import os
+import os, sys
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")   # for every program this node starts
-import sys, asyncio, logging, argparse, contextlib
+if os.name == "nt" and not sys.flags.utf8_mode:   # files and pipes as UTF-8 (Windows otherwise reads them in its code page, cp1252, and the module files fail to load); the programs this node starts inherit it. Elsewhere the locale is UTF-8 already
+    import subprocess
+    os.environ["PYTHONUTF8"] = "1"
+    raise SystemExit(subprocess.call([sys.executable, "-X", "utf8", *sys.argv]))   # waits, so a supervisor (run.ps1, run.sh) still sees one process
+import asyncio, logging, argparse, contextlib
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request

@@ -1,12 +1,14 @@
 """core/root.py - every step that needs the machine's administrator (root) goes through here, one way: run(argv) yields the step's output lines.
 How it gets root, the first that works: this node already runs as root (a container, Termux, a root install); the root helper, when the owner has installed it (core/root_helper.py: a service of its own that runs only what its rule list allows); else sudo, with the password given for this one step (read on its standard input, never kept), or none (sudo -n: only where sudo is set up to need none).
 install()/remove() put the helper in place or take it away, with the machine's password, from the portal (Settings > Machines > the machine > Administrator steps). The rule list it runs by is the copy made then: status() says when this Magpie's own list differs, so new rules take effect only when the owner installs again."""
-import os, pwd, json, shlex, shutil, asyncio
+import os, json, shlex, shutil, asyncio, getpass
 from pathlib import Path
+if os.name != "nt": import pwd   # POSIX only; on Windows there is no root here (administrator steps are the owner's own)
 from core import settings, drivers, hardware
 
 HERE = Path(__file__).parent
-USER = pwd.getpwuid(os.geteuid()).pw_name
+ADMIN = os.name != "nt" and os.geteuid() == 0   # this node already runs as root
+USER = pwd.getpwuid(os.geteuid()).pw_name if os.name != "nt" else getpass.getuser()
 UNIT = f"magpie-root-{USER}"
 SOCK = Path(f"/run/magpie-root-{USER}/helper.sock")
 LIB, RULES = Path(f"/usr/local/lib/magpie-root/{USER}/root_helper.py"), Path(f"/etc/magpie/root_rules-{USER}.json")
@@ -15,12 +17,13 @@ PW_SAID = ("password is required", "incorrect password", "sorry, try again", "a 
 
 class NeedsRoot(ValueError): pass   # a step that cannot get root here: what would let it is in the message
 
-def how() -> str: return "root" if os.geteuid() == 0 else "helper" if SOCK.exists() else "sudo"
+def how() -> str: return "none" if os.name == "nt" else "root" if ADMIN else "helper" if SOCK.exists() else "sudo"
 
 async def run(argv: list, password: str = "", env: dict = None):
     """argv as root, its output as progress lines ({"line"}). RuntimeError when the step itself fails (its exit and last lines); NeedsRoot when root could not be had."""
     argv, env = [str(a) for a in argv], env or {}
-    if os.geteuid() == 0:
+    if os.name == "nt": raise NeedsRoot("administrator steps run through Magpie on Linux only: on Windows, run this step yourself as an administrator")
+    if ADMIN:
         async for p in drivers._run(argv, env=env): yield p
         return
     if SOCK.exists():
@@ -71,7 +74,7 @@ WantedBy=multi-user.target
 
 def status() -> dict:
     """{"how": root | helper | sudo, "can": whether a helper can be installed here (systemd, not in a container, not already root) and why not, "installed", "running", "rules_current": the installed rule list is this Magpie's, "rules": this Magpie's rules (id, about)}."""
-    why = "this node already runs as root" if os.geteuid() == 0 else "inside a container: the machine's own administrator steps are outside it" if hardware.facts()["container"] else "" if shutil.which("systemctl") and Path("/run/systemd/system").exists() else "no systemd on this machine"
+    why = "Windows: administrator steps are run by the owner, not through Magpie" if os.name == "nt" else "this node already runs as root" if ADMIN else "inside a container: the machine's own administrator steps are outside it" if hardware.facts()["container"] else "" if shutil.which("systemctl") and Path("/run/systemd/system").exists() else "no systemd on this machine"
     mine = json.loads((HERE / "root_rules.json").read_text())
     try: current = json.loads(RULES.read_text()) == mine if RULES.exists() else False
     except (OSError, ValueError): current = False
