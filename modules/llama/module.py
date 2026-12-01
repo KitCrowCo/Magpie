@@ -241,10 +241,10 @@ async def smoke_test(c: httpx.AsyncClient) -> dict:
 AUTO = {}   # model name -> requests at once that fit (llama.parallel "auto"), found when the model was last planned; until then the listing says llama.parallel_guess
 
 def parallel(model: dict) -> int:
-    """How many requests one server of this model serves at once (llama-server's -np): what a pool asks of this model here (core/pools.py wanted), else for a model file of at most llama.parallel_max_gb llama.parallel - a number, or "auto": as many as fit (auto_fit) - else 1. Each request gets its own share of the context, so the plan is made for that many."""
+    """How many requests one server of this model serves at once (llama-server's -np): what a pool asks of this model here (core/pools.py wanted), else llama.parallel - "auto": as many as fit in memory (auto_fit), whatever the file's size; a number: that many, for a model file of at most llama.parallel_max_gb (else 1). Each request gets its own share of the context, so the plan is made for that many."""
     if n := pools.wanted(model["name"]): return n
-    if model["size"] / 1e9 > float(settings.get("llama.parallel_max_gb", 10)): return 1
     v = settings.get("llama.parallel", 1)
+    if model["size"] / 1e9 > float(settings.get("llama.parallel_max_gb", 10)) and str(v).lower() != "auto": return 1   # "auto" plans the memory itself (auto_fit), so a large file is no reason for one at a time: hybrid-attention models (Inkling 2, Qwen3.5 / 3.8) keep a small context per request
     return AUTO.get(model["name"]) or int(settings.get("llama.parallel_guess", 4)) if str(v).lower() == "auto" else max(1, int(v))
 
 def _per_slot(body: dict) -> int: return _asked_ctx(body) or int(settings.get("llama.parallel_ctx", 8192))
