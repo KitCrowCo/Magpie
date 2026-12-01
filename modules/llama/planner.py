@@ -57,8 +57,22 @@ def _probe_darwin(rules: dict) -> dict:
             "mem_total": total, "mem_avail": total, "ram_mts": None, "cpu": _sysctl("machdep.cpu.brand_string"), "cores": int(_sysctl("hw.perflevel0.physicalcpu") or _sysctl("hw.physicalcpu") or os.cpu_count()),
             "threads": os.cpu_count(), "avx2": False, "avx512": False, "kernel_cmdline": "", "disk_free": shutil.disk_usage(settings.DATA).free}
 
+def _probe_windows(rules: dict) -> dict:
+    """Windows: from what Windows lists (core/hardware: GlobalMemoryStatusEx, Win32_VideoController). An integrated GPU there has its set-aside memory (AdapterRAM, read as at most 4 GB) and may share up to half the system RAM (Windows' shared GPU memory), planned as the GTT is on Linux. A GPU's own memory above 4 GB is not readable this way: llama.cpp's own report at load corrects the plan."""
+    from core import hardware
+    f = hardware.facts()
+    gpu = next((g for g in f["gpus"] if g["vendor"] in ("amd", "nvidia", "intel", "qualcomm")), None)
+    apu = bool(gpu) and (gpu.get("integrated") or (gpu["vendor"] == "amd" and "radeon" in str(f.get("cpu") or "").lower() and gpu["vram_gb"] <= 4.3))
+    backend = os.getenv("LLAMA_BACKEND") or ("vulkan" if gpu else "cpu")
+    tags = {rules["arch_tags"].get(platform.machine().lower().replace("amd64", "x86_64"), platform.machine()), backend, "windows"} | ({gpu["vendor"], "apu" if apu else "discrete_gpu"} if gpu else {"no_gpu"}) | ({"cpu_only"} if backend == "cpu" else set())
+    if os.getenv("LLAMA_NODE_TAGS"): tags = {t for t in os.getenv("LLAMA_NODE_TAGS").lower().split(",") if t}
+    total, flags = int(f["ram_gb"] * GB), set(f.get("cpu_features") or [])
+    return {"tags": sorted(tags | _extra_tags()), "backend": backend, "vendor": gpu["vendor"] if gpu else None, "device": gpu.get("device") if gpu else None, "apu": apu, "gfx": [], "vram": int(gpu["vram_gb"] * GB) if gpu else 0, "gtt": total // 2 if apu else 0, "ttm_limit": 0,
+            "mem_total": total, "mem_avail": int(hardware.mem_avail_gb() * GB), "ram_mts": None, "cpu": f.get("cpu") or "", "cores": f.get("cores") or os.cpu_count(), "threads": os.cpu_count(), "avx2": "avx2" in flags, "avx512": "avx512f" in flags, "kernel_cmdline": "", "disk_free": shutil.disk_usage(settings.DATA).free}
+
 def _probe(rules: dict) -> dict:
     if platform.system() == "Darwin": return _probe_darwin(rules)
+    if os.name == "nt": return _probe_windows(rules)
     mem = {l.split(":")[0]: int(l.split()[1]) * 1024 for l in _read("/proc/meminfo").splitlines() if l.startswith(("MemTotal", "MemAvailable"))}
     cpu = {}
     for l in _read("/proc/cpuinfo").splitlines():

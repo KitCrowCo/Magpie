@@ -1,7 +1,7 @@
 """core/drivers.py - one install does everything. A module does not name its dependencies; it lists drivers, each a way of running it, best first. This node finds the first driver its hardware allows and installs only what that driver needs, each in an environment of its own, so nothing one module needs can break another.
 "Best" means: runs well here, with the fewest added dependencies. A program already on the machine is a driver that needs nothing. Open standards come first (Vulkan, CPU, Metal on a Mac); a driver for anything else is one more data block in a module.json, by whoever wants it.
 A driver: {"name", "detect": {"bins", "files"} (present = usable as it is), "requires" (core/hardware.unmet: what no install can fix), "programs": [needed to build], "files": [headers and the like], "system": {manager: [packages that provide those]}, "options": {name: {"default", "hint", "choices"}} (no default = someone must decide before install), "install": [steps], "provides": {name: path}, "env", "credits": {"project", "url", "license"}}.
-Steps: {"pip": [...], "index", "when"} into this module's venv; {"git", "ref", "to", "build": [argv...]}; {"run": argv, "cwd", "when"}; {"each": option, "run": argv}; {"copy": path, "to"}; {"line": text, "file"} (added once); {"fetch": url, "to", "when"}.
+Steps: {"pip": [...], "index", "when"} into this module's venv; {"git", "ref", "to", "build": [argv...]}; {"release": "owner/repo", "asset": a pattern for the file's name, "ref" (a tag, or "latest": the newest release that has such a file), "to", "bin": a file that must be at its top after unpacking} (a project's published build, unpacked; the one before it kept as <to>.previous); {"run": argv, "cwd", "when"}; {"each": option, "run": argv}; {"copy": path, "to"}; {"line": text, "file"} (added once); {"fetch": url, "to", "when"}.
 Placeholders: {src} {env} {python} {dir} {jobs} {cpu_level} {gfx} {node_port} {local_key} {opt:name} {loc:name} {bin:name} {link:name}. Changing the machine itself (system packages) needs the owner's yes: setup.allow_system in node.json, the --allow-system flag, running in a container or on Termux (where the machine is this node's), or an install asked by an admin key with "system": {"allow": true} - a portal admin manages the machines for their owner. Such an install may carry the machine's administrator (sudo) password, given to sudo on its standard input for that install and never kept or logged."""
 import collections, os, re, sys, json, time, shutil, asyncio, subprocess
 from pathlib import Path
@@ -192,6 +192,16 @@ async def _step(step: dict, name: str, d: dict, opts: dict, pw: str = ""):
         for b in step.get("build", []):
             yield {"status": " ".join(map(str, f(b)))}
             async for p in _run(f(b), cwd=to, env={"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": str(to)}): yield p   # git run by the build itself (version stamps, fetched parts) trusts the tree as Magpie's own git calls do
+    if "release" in step:
+        from core import files
+        to, (tag, url, fname) = settings.STATE / "src" / step["to"], await _release_asset(f(step["release"]), f(step["asset"]), f(step.get("ref") or "latest"))
+        yield {"status": f"""{f(step["release"])} {tag}: {fname}"""}
+        arc = settings.STATE / "src" / "_downloads" / fname
+        async for p in files.pull_file(url, arc): yield p
+        yield {"status": f"unpacking {fname}"}
+        await asyncio.to_thread(_unpack, arc, to, tag)
+        arc.unlink()
+        if step.get("bin") and not (to / f(step["bin"])).exists(): raise RuntimeError(f"""{fname} unpacked, but {f(step["bin"])} is not at its top: found {[str(x.relative_to(to)) for x in to.rglob(Path(f(step["bin"])).name)] or "none"} - the driver's "bin" and "provides" need that path""")
     if "each" in step:
         for item in str(opts.get(step["each"], "")).replace(",", " ").split():
             async for p in _run(f(step["run"], item), cwd=f(step.get("cwd"))): yield p
@@ -210,6 +220,40 @@ async def _step(step: dict, name: str, d: dict, opts: dict, pw: str = ""):
         yield {"status": f"""fetching {f(step["fetch"])}"""}
         async for p in files.pull_file(f(step["fetch"]), Path(f(step["to"]))): yield p
 
+async def _release_asset(repo: str, pattern: str, ref: str) -> tuple:
+    """(tag, download url, file name) of the release file whose name matches pattern: of the release tagged ref, or for "latest" the newest release (pre-releases included: some projects publish every build as one) that has such a file. Asks GitHub's public API, without an account."""
+    import httpx
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0), follow_redirects=True) as c:
+        r = await c.get(f"https://api.github.com/repos/{repo}/releases" + ("?per_page=30" if ref == "latest" else f"/tags/{ref}"), headers={"Accept": "application/vnd.github+json"})
+    if r.status_code != 200: raise RuntimeError(f"""GitHub answered {r.status_code} for the releases of {repo}: {r.text[:200]}""")
+    for rel in (r.json() if ref == "latest" else [r.json()]):
+        if a := next((a for a in rel.get("assets", []) if re.search(pattern, a["name"])), None): return rel["tag_name"], a["browser_download_url"], a["name"]
+    raise RuntimeError(f"""no release file of {repo} matching {pattern!r} ({"the latest 30 releases" if ref == "latest" else ref})""")
+
+def _unpack(arc: Path, to: Path, tag: str):
+    """arc (zip or tar) unpacked into to; a single top folder in it is taken as to itself. The tree it replaces is kept as <to>.previous (the one before that goes). to/.release names the tag."""
+    import zipfile, tarfile
+    new, prev = to.with_name(to.name + ".new"), to.with_name(to.name + ".previous")
+    shutil.rmtree(new, ignore_errors=True)
+    if zipfile.is_zipfile(arc):
+        with zipfile.ZipFile(arc) as z: z.extractall(new)
+    else:
+        with tarfile.open(arc) as t: t.extractall(new, filter="data")
+    if len(top := list(new.iterdir())) == 1 and top[0].is_dir(): _lift(top[0], new)
+    (new / ".release").write_text(tag)
+    if to.exists():
+        shutil.rmtree(prev, ignore_errors=True)
+        to.rename(prev)
+    new.rename(to)
+
+def _lift(inner: Path, outer: Path) -> Path:
+    """outer's only folder inner made outer itself."""
+    tmp = outer.with_name(outer.name + "-lift")
+    inner.rename(tmp)
+    outer.rmdir()
+    tmp.rename(outer)
+    return outer
+
 async def install(name: str, spec: dict, wanted: str = "", options: dict = None, system: dict = None):
     """Installs a driver for this module and records it. Yields progress lines, ending with status success or error. Nothing is recorded until every step worked, so a failed install leaves the module as it was."""
     d = choose(spec, wanted)
@@ -226,7 +270,7 @@ async def install(name: str, spec: dict, wanted: str = "", options: dict = None,
             if when(step, opts):
                 async for p in _step(step, name, d, opts, str((system or {}).get("password") or "")): yield p
         env_dir = settings.STATE / "envs" / name
-        rec = {"driver": d["name"], "options": opts, "provides": fill(d.get("provides", {}), name, d, opts), "env": d.get("env", {}), "python": str(env_dir / "bin" / "python") if env_dir.exists() else sys.executable, "t": round(time.time()), "credits": d.get("credits"), "sources": {s["to"]: _commit(settings.STATE / "src" / s["to"]) for s in d.get("install", []) if "git" in s and when(s, opts)}}
+        rec = {"driver": d["name"], "options": opts, "provides": fill(d.get("provides", {}), name, d, opts), "env": d.get("env", {}), "python": str(env_dir / "bin" / "python") if env_dir.exists() else sys.executable, "t": round(time.time()), "credits": d.get("credits"), "sources": {s["to"]: _commit(settings.STATE / "src" / s["to"]) if "git" in s else (settings.STATE / "src" / s["to"] / ".release").read_text() for s in d.get("install", []) if ("git" in s or "release" in s) and when(s, opts)}}
         _rec(name).write_text(json.dumps(rec, indent=1))
         hardware.facts(refresh=True)
         journal.event("module.install", module=name, driver=d["name"], ok=True, options=opts)

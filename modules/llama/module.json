@@ -397,6 +397,91 @@
    }
   },
   {
+   "name": "vulkan-windows",
+   "requires": {
+    "os": [
+     "windows"
+    ],
+    "arch": [
+     "AMD64",
+     "x86_64"
+    ],
+    "gpu_vendors": [
+     "amd",
+     "intel",
+     "nvidia",
+     "qualcomm",
+     "arm"
+    ]
+   },
+   "options": {
+    "ref": {
+     "default": "latest",
+     "hint": "A llama.cpp release tag (b12887 ...); latest: the newest release with this build"
+    }
+   },
+   "env": {
+    "LLAMA_BACKEND": "vulkan"
+   },
+   "install": [
+    {
+     "release": "ggml-org/llama.cpp",
+     "asset": "-bin-win-vulkan-x64\\.zip$",
+     "ref": "{opt:ref}",
+     "to": "llama.cpp-bin",
+     "bin": "llama-server.exe"
+    }
+   ],
+   "provides": {
+    "server": "{src}/llama.cpp-bin/llama-server.exe"
+   },
+   "credits": {
+    "project": "llama.cpp",
+    "url": "https://github.com/ggml-org/llama.cpp",
+    "license": "MIT"
+   },
+   "_doc": "llama.cpp's own published Windows build (GitHub releases), for machines with no compiler: unpacked as it is, nothing built here"
+  },
+  {
+   "name": "cpu-windows",
+   "requires": {
+    "os": [
+     "windows"
+    ],
+    "arch": [
+     "AMD64",
+     "x86_64"
+    ]
+   },
+   "options": {
+    "ref": {
+     "default": "latest",
+     "hint": "A llama.cpp release tag (b12887 ...); latest: the newest release with this build"
+    }
+   },
+   "env": {
+    "LLAMA_BACKEND": "cpu"
+   },
+   "install": [
+    {
+     "release": "ggml-org/llama.cpp",
+     "asset": "-bin-win-cpu-x64\\.zip$",
+     "ref": "{opt:ref}",
+     "to": "llama.cpp-bin",
+     "bin": "llama-server.exe"
+    }
+   ],
+   "provides": {
+    "server": "{src}/llama.cpp-bin/llama-server.exe"
+   },
+   "credits": {
+    "project": "llama.cpp",
+    "url": "https://github.com/ggml-org/llama.cpp",
+    "license": "MIT"
+   },
+   "_doc": "llama.cpp's own published Windows build (GitHub releases), for machines with no compiler: unpacked as it is, nothing built here"
+  },
+  {
    "name": "cpu",
    "programs": [
     "cmake",

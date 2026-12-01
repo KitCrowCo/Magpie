@@ -166,7 +166,8 @@ class WorkerAdapter(Adapter):
 _SIZES = {}   # folder -> (its mtime, bytes): a model folder is walked again only when something in it was added, removed or renamed
 def _dir_size(d) -> int:
     """Bytes under a model folder, kept until the folder itself changes (a file replaced in place deeper down keeps the old size until then: a listing figure, not an accounting one)."""
-    if (k := str(d)) not in _SIZES or _SIZES[k][0] != (mt := d.stat().st_mtime): _SIZES[k] = (mt, sum(f.stat().st_size for f in d.rglob("*") if f.is_file()))
+    mt = d.stat().st_mtime
+    if _SIZES.get(k := str(d), (None,))[0] != mt: _SIZES[k] = (mt, sum(f.stat().st_size for f in d.rglob("*") if f.is_file()))
     return _SIZES[k][1]
 
 def post_later(service, path: str):
