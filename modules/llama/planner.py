@@ -148,6 +148,16 @@ def _merge(rs: list, tags: set, exps: set = frozenset()) -> dict:
         out["ids"].append(r["id"]); out["args"] += r.get("args", []); out["drop"] += r.get("drop", [])
         for k in ("set", "env", "fit", "allow", "payload", "features"): out[k].update(r.get(k, {}))
         for n, v in r.get("deny", {}).items(): out["deny"][n] = sorted({*out["deny"].get(n, []), *v})
+    if (own := fit_set()): out["fit"].update(own); out["ids"].append("machine settings: " + ", ".join(f"{k} {v}" for k, v in own.items()))
+    return out
+
+FIT_SETTINGS = {"gpu_share": "gtt_frac", "gpu_ram_share": "gtt_ram_cap", "vram_share": "gpu_frac"}   # machine setting (llama.<name>) -> the rule's fit key it stands above
+
+def fit_set() -> dict:
+    """The fit values this machine's settings hold, above every rule's: the named ones (FIT_SETTINGS) and any fit key in llama.fit (JSON object). Empty = the rules' own."""
+    more = settings.get("llama.fit") or {}
+    out = {**(json.loads(more) if isinstance(more, str) and more.strip() else more if isinstance(more, dict) else {})}
+    out.update({k: float(v) for n, k in FIT_SETTINGS.items() if (v := settings.get(f"llama.{n}")) not in (None, "")})
     return out
 
 # --- Constraints + Given Values ---

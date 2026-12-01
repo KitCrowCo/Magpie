@@ -16,6 +16,7 @@ MODELS_DIR = Path(os.getenv("SPEECH_MODELS_DIR", "/models"))
 CLONES_DIR = MODELS_DIR / "clones"
 MODEL_DIR = MODELS_DIR / "qwen3-tts" / os.getenv("QWEN3_TTS_MODEL", "Qwen3-TTS-12Hz-0.6B-Base")
 DEVICE = os.getenv("TTS_DEVICE", "auto")      # auto: the GPU when torch sees one, else the processor
+MAX_S_BASE, MAX_S_PER_CHAR = float(os.getenv("TTS_MAX_S_BASE", "4")), float(os.getenv("TTS_MAX_S_PER_CHAR", "0.25"))   # speech length allowed per text: generous for Chinese/Japanese (4-5 characters a second), roughly 3x for English
 DTYPE = os.getenv("TTS_DTYPE", "auto")        # auto: bfloat16 on a GPU, float32 on the processor (bfloat16 is not supported there)
 PREFIX = "qwen3:"
 LANGS = {"zh": "Chinese", "en": "English", "ja": "Japanese", "ko": "Korean", "de": "German", "fr": "French", "ru": "Russian", "pt": "Portuguese", "es": "Spanish", "it": "Italian"}   # ISO code -> the model's language name; anything else is "Auto" (the model decides from the text)
@@ -72,8 +73,19 @@ def _wav(samples, sr: int) -> bytes:
 def _speak_sync(text: str, voice: str, language: str) -> dict:
     if not voice.startswith(PREFIX): raise HTTPException(status_code=400, detail=f"""voice {voice!r} is not one of this module's ({PREFIX}<clone name>): {", ".join(voices()) or "no clones yet - add one with POST /api/clones"}""")
     t0, lang = time.time(), LANGS.get((language or "").lower().split("-")[0], "Auto")
-    wavs, sr = _model().generate_voice_clone(text=text, language=lang, voice_clone_prompt=_prompt(voice[len(PREFIX):]))
-    return {"wav": _wav(wavs[0], sr), "sample_rate": sr, "duration_s": round(len(wavs[0]) / sr, 2), "elapsed_s": round(time.time() - t0, 2), "voice": voice, "language": lang}
+    model = _model()
+    t1 = time.time()
+    prompt = _prompt(voice[len(PREFIX):])
+    t2 = time.time()
+    wavs, sr = model.generate_voice_clone(text=text, language=lang, voice_clone_prompt=prompt, max_new_tokens=_max_frames(text))
+    t3, secs = time.time(), len(wavs[0]) / sr
+    timing = f"""load {t1 - t0:.1f} s, voice {t2 - t1:.1f} s, speaking {t3 - t2:.1f} s for {secs:.1f} s of sound ({(t3 - t2) / max(secs, 0.01):.1f} s per second of sound)"""   # load and voice are 0 once kept; a first run on ROCm also compiles its GPU kernels, so compare a second take
+    print(f"[TTS] {voice} on {_state.get('device', '')}: {timing}", flush=True)
+    return {"wav": _wav(wavs[0], sr), "sample_rate": sr, "duration_s": round(secs, 2), "elapsed_s": round(t3 - t0, 2), "voice": voice, "language": lang, "device": _state.get("device", ""), "timing": timing}
+
+def _max_frames(text: str) -> int:
+    """Most codec frames (12 a second) the text may take: MAX_S_BASE s plus MAX_S_PER_CHAR s a character, at most 2048. Without a cap the model's own (2048 frames, ~170 s) applies, and a short text whose end it misses ("hi") runs the whole way - minutes on a GPU, far longer on the processor."""
+    return min(2048, int(12 * (MAX_S_BASE + MAX_S_PER_CHAR * len(text))))
 
 # --- App ---
 

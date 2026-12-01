@@ -51,9 +51,10 @@ def to_oai_msg(m: dict) -> dict:
     return out
 
 def coalesce(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Merges sequential plain messages of the same role, which some chat templates would otherwise duplicate or refuse. Tool traffic (role tool, or assistant tool_calls) and image messages are never merged."""
+    """Merges sequential plain messages of the same role, which some chat templates would otherwise duplicate or refuse. Tool traffic (role tool, or assistant tool_calls) and image messages are never merged. An assistant message with nothing in it (no text, no tool calls, no images: a turn that only thought, or ran out of tokens while thinking, carried back by a program as history) is left out: llama-server refuses it ("must contain either content or tool_calls"), and it says nothing."""
     merged = []
     for msg in messages:
+        if msg.get("role") == "assistant" and not str(msg.get("content") or "").strip() and not msg.get("tool_calls") and not msg.get("images"): continue
         plain = msg.get("role") != "tool" and not msg.get("tool_calls") and not msg.get("images") and not (merged and not isinstance(merged[-1].get("content"), str))
         if merged and plain and merged[-1].get("role") == msg.get("role") and not merged[-1].get("tool_calls") and merged[-1].get("role") != "tool": merged[-1]["content"] += "\n\n" + (msg.get("content") or "")
         else: merged.append(to_oai_msg(msg))

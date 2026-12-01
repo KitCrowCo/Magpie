@@ -51,6 +51,6 @@ def listed(models: list, capability: str = "") -> list:
     return out
 
 def view() -> dict:
-    """Each pool as it stands: its class, the portal's version of it, and per candidate what it does, its slots and the requests here for it now."""
+    """Each pool as it stands: its class, the portal's version of it, and per candidate what it does, its slots (and why not more, when its machine worked them out), how long a request has taken there lately, and the requests here for it now."""
     have = _listing()
-    return {n: {"class": p.get("class", "normal"), "portal": p.get("portal", ""), "tags": p.get("tags") or [], "advertised": advertised(n, "chat") or advertised(n), "candidates": [{"model": routed(c), "does": sorted(_caps(c, have)), "slots": slots(c, have), "auto": not c.get("slots"), "here": load(routed(c)), "enabled": c.get("enabled", True)} for c in p.get("candidates", [])]} for n, p in _pools().items()}
+    return {n: {"class": p.get("class", "normal"), "portal": p.get("portal", ""), "tags": p.get("tags") or [], "advertised": advertised(n, "chat") or advertised(n), "candidates": [{"model": routed(c), "does": sorted(_caps(c, have)), "slots": slots(c, have), "auto": not c.get("slots"), "why": have.get(routed(c), {}).get("slots_why", ""), "took_s": round(took_s(routed(c), "chat") or took_s(routed(c)), 1), "here": load(routed(c)), "enabled": c.get("enabled", True)} for c in p.get("candidates", [])]} for n, p in _pools().items()}

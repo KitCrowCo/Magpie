@@ -160,22 +160,83 @@ def _f5():
     if "f5" not in _ENGINES:
         from f5_tts.api import F5TTS
         ckpt, vocos = F5_DIR / F5_CKPT, F5_DIR / "vocos"
-        if not (ckpt.exists() and (vocos / "config.yaml").exists() and (vocos / "pytorch_model.bin").exists()): raise HTTPException(status_code=503, detail=f"clone engine needs {ckpt} and {vocos}/config.yaml + pytorch_model.bin - fetch them with the one-off download command in the README")
+        if not (ckpt.exists() and (vocos / "config.yaml").exists() and (vocos / "pytorch_model.bin").exists()): raise HTTPException(status_code=503, detail=f"clone engine needs {ckpt} and {vocos}/config.yaml + pytorch_model.bin - Settings > Machines > this machine > its programs > Voice clones (F5-TTS) > Install again fetches them")
         _ENGINES["f5"] = F5TTS(model=F5_MODEL, ckpt_file=str(ckpt), vocoder_local_path=str(vocos), device=F5_DEVICE)   # explicit local files: F5TTS() would otherwise fetch the checkpoint and vocoder from Hugging Face on its own
     return _ENGINES["f5"]
 
-def _clone_wav(name: str, text: str, length_scale) -> bytes:
+def _clone_wav(name: str, text: str, length_scale, opts: dict = None) -> tuple:
+    """(WAV bytes, what was used). The voice's settings.json (nfe_step, cfg_strength, speed, seed, piece), with a request's own "clone" settings above them."""
     d = CLONES_DIR / Path(name).name
     ref, txt, cfg = d / "ref.wav", d / "ref.txt", d / "settings.json"
     if not (ref.exists() and txt.exists()): raise HTTPException(status_code=404, detail=f"clone {name!r} needs {ref} (the reference recording) and {txt} (its exact words)")
     ref_text = txt.read_text().strip()
     if not ref_text: raise HTTPException(status_code=422, detail=f"{txt} is empty - F5-TTS would download a Whisper model to transcribe the reference itself; write the exact words instead")
+    s = {**(json.loads(cfg.read_text()) if cfg.exists() else {}), **{k: v for k, v in (opts or {}).items() if v not in (None, "")}}
+    pieces = _ref_pieces(d, ref, ref_text)
+    i = min(max(int(s["piece"]), 1), len(pieces)) - 1 if s.get("piece") not in (None, "", 0, "0") else max(range(len(pieces)), key=lambda j: pieces[j]["end"] - pieces[j]["start"])   # default: the longest piece, the most of the voice F5 can take
+    pc = pieces[i]
+    samples, sr, _ = _f5().infer(pc["file"], pc["text"], text, show_info=lambda *a, **k: None, nfe_step=int(s.get("nfe_step", 32)), cfg_strength=float(s.get("cfg_strength", 2.0)), speed=float(s.get("speed", 1.0)) * _speed(length_scale), seed=s.get("seed"))
+    used = f"""reference piece {i + 1} of {len(pieces)} ({pc["start"]:.1f}-{pc["end"]:.1f} s, cut by {pc["how"]}): "{pc["text"]}"; nfe_step {int(s.get("nfe_step", 32))}, cfg_strength {float(s.get("cfg_strength", 2.0))}""" if len(pieces) > 1 else f"""whole reference; nfe_step {int(s.get("nfe_step", 32))}, cfg_strength {float(s.get("cfg_strength", 2.0))}"""
+    return _wav(samples, sr), used
+
+def _ref_pieces(d: Path, ref: Path, ref_text: str) -> list:
+    """The reference as F5-TTS can take it: whole when it is at most CLONE_MAX_REF_S, else cut once into pieces of at most that length, kept in <clone>/f5/ (NN.wav + NN.txt, pieces.json) until ref.wav changes. Cut at word ends by the timings a local Whisper model gives, else at the quietest pauses with the words shared out by length and moved to the nearest sentence or clause end. A piece's .txt may be corrected by hand: it is kept."""
     import soundfile as sf
-    dur = sf.info(str(ref)).duration
-    if dur > CLONE_MAX_REF_S: raise HTTPException(status_code=422, detail=f"{ref} is {dur:.1f} s; F5-TTS clips references over {CLONE_MAX_REF_S:.0f} s without telling you, and the transcript then no longer matches the audio - trim it at a phrase boundary and cut {txt} to the same words")
-    s = json.loads(cfg.read_text()) if cfg.exists() else {}
-    samples, sr, _ = _f5().infer(str(ref), ref_text, text, show_info=lambda *a, **k: None, nfe_step=int(s.get("nfe_step", 32)), cfg_strength=float(s.get("cfg_strength", 2.0)), speed=float(s.get("speed", 1.0)) * _speed(length_scale), seed=s.get("seed"))
-    return _wav(samples, sr)
+    if sf.info(str(ref)).duration <= CLONE_MAX_REF_S: return [{"file": str(ref), "text": ref_text, "start": 0.0, "end": sf.info(str(ref)).duration, "how": "none"}]
+    out, at = d / "f5", ref.stat().st_mtime
+    kept = json.loads((out / "pieces.json").read_text()) if (out / "pieces.json").exists() else {}
+    if kept.get("ref_mtime") != at:
+        out.mkdir(exist_ok=True)
+        for f in out.glob("*"): f.unlink()
+        audio, sr = sf.read(str(ref), dtype="float32", always_2d=True)
+        audio = audio.mean(axis=1)
+        cuts = _cut_by_words(ref) or _cut_by_pauses(audio, sr, ref_text)
+        for n, c in enumerate(cuts, 1):
+            sf.write(str(out / f"{n:02d}.wav"), audio[int(c["start"] * sr):int(c["end"] * sr)], sr)
+            (out / f"{n:02d}.txt").write_text(c["text"])
+        (out / "pieces.json").write_text(json.dumps({"ref_mtime": at, "pieces": [{k: c[k] for k in ("start", "end", "how")} for c in cuts]}))
+        kept = json.loads((out / "pieces.json").read_text())
+    return [{**p, "file": str(out / f"{n:02d}.wav"), "text": (out / f"{n:02d}.txt").read_text().strip()} for n, p in enumerate(kept["pieces"], 1)]
+
+def _cut_by_words(ref: Path) -> list:
+    """Pieces at word ends, each at most CLONE_MAX_REF_S, ending at the longest gap after 3 s; [] without faster-whisper or a Whisper model already in WHISPER_DIR (nothing is fetched)."""
+    local = [p.parent.name for p in sorted(WHISPER_DIR.glob("*/model.bin"))]
+    import importlib.util
+    if not local or not importlib.util.find_spec("faster_whisper"): return []   # faster-whisper is present only where speech-to-text is installed
+    segs, _ = stt_model(STT_MODEL if STT_MODEL in local else local[0]).transcribe(str(ref), word_timestamps=True, vad_filter=False)
+    words = [w for s in segs for w in (s.words or [])]
+    out, start, i = [], 0.0, 0
+    while i < len(words):
+        fit = [j for j in range(i, len(words)) if words[j].end - start <= CLONE_MAX_REF_S]
+        if not fit: fit = [i]
+        late = [j for j in fit if words[j].end - start >= 3.0] or fit
+        j = fit[-1] if fit[-1] == len(words) - 1 else max(late, key=lambda k: (words[k + 1].start - words[k].end) if k + 1 < len(words) else 0)
+        end = (words[j].end + words[j + 1].start) / 2 if j + 1 < len(words) else words[j].end + 0.1
+        out.append({"start": start, "end": end, "text": "".join(w.word for w in words[i:j + 1]).strip(), "how": "word timings"})
+        start, i = end, j + 1
+    return out
+
+def _cut_by_pauses(audio, sr: int, text: str) -> list:
+    """Pieces at the latest of the quietest 50 ms between 3 s and CLONE_MAX_REF_S after each start; the words shared out by each piece's length, each share's end moved up to 4 words to a word ending in . , ; : ! ? (approximate: correct a piece's .txt by hand if a word is off)."""
+    import numpy as np
+    hop = int(sr * 0.05)
+    rms = np.sqrt(np.convolve(audio ** 2, np.ones(hop) / hop, mode="same"))[::hop]
+    total, bounds, start = len(audio) / sr, [], 0.0
+    while total - start > CLONE_MAX_REF_S:
+        lo, hi = int((start + 3.0) / 0.05), int((start + CLONE_MAX_REF_S) / 0.05)
+        w = rms[lo:hi]
+        cut = (lo + int(np.flatnonzero(w <= w.min() + 0.02 * rms.max())[-1])) * 0.05   # the latest of the quietest: pieces as long as F5 takes
+        bounds.append(cut)
+        start = cut
+    edges, words = [0.0, *bounds, total], text.split()
+    out, w0 = [], 0
+    for n in range(len(edges) - 1):
+        w1 = len(words) if n == len(edges) - 2 else round(len(words) * edges[n + 1] / total)
+        near = [k for k in range(max(w0 + 1, w1 - 4), min(len(words), w1 + 4) + 1) if words[k - 1][-1] in ".,;:!?"] if n < len(edges) - 2 else []
+        w1 = min(near, key=lambda k: abs(k - w1)) if near else w1
+        out.append({"start": edges[n], "end": edges[n + 1], "text": " ".join(words[w0:w1]), "how": "pauses (words shared out by length)"})
+        w0 = w1
+    return out
 
 def _espeak_wav(name: str, text: str, length_scale) -> bytes:
     """eSpeak-ng Tagalog synthesis. name is ignored (uses 'fil' only). Requires espeak-ng system binary."""
@@ -195,19 +256,20 @@ def _split_voice(voice: str) -> tuple:
     engine, sep, name = voice.partition(":")
     return (engine, name) if sep else ("piper", voice)
 
-def _speak_sync(text: str, voice: str, length_scale) -> dict:
+def _speak_sync(text: str, voice: str, length_scale, opts: dict = None) -> dict:
     engine, name = _split_voice(voice)
     if engine not in _ENGINE_FNS: raise HTTPException(status_code=400, detail=f"""unknown voice engine {engine!r} in {voice!r} - engines: {", ".join(_ENGINE_FNS)}""")
     if engine not in TTS_ENGINES: raise HTTPException(status_code=400, detail=f"""engine {engine!r} is not served by this node (TTS_ENGINES={",".join(sorted(TTS_ENGINES))}) - point this conversation's text-to-speech connection at the node that serves it""")
     t0 = time.time()
-    data = _ENGINE_FNS[engine](name, text, length_scale)
+    got = _ENGINE_FNS[engine](name, text, length_scale, **({"opts": opts} if engine == "clone" else {}))
+    data, used = got if isinstance(got, tuple) else (got, "")
     with wave.open(io.BytesIO(data), "rb") as r: sr, dur = r.getframerate(), r.getnframes() / max(r.getframerate(), 1)
-    return {"wav": data, "sample_rate": sr, "duration_s": round(dur, 2), "elapsed_s": round(time.time() - t0, 2), "voice": voice}
+    return {"wav": data, "sample_rate": sr, "duration_s": round(dur, 2), "elapsed_s": round(time.time() - t0, 2), "voice": voice, **({"note": used} if used else {})}
 
-async def speak(text: str, voice: str = "", length_scale=None) -> dict:
+async def speak(text: str, voice: str = "", length_scale=None, opts: dict = None) -> dict:
     text = speakable(text)
     if not text: raise HTTPException(status_code=400, detail="nothing speakable in text")
-    async with _tts_lock: return await asyncio.to_thread(_speak_sync, text, voice or default_voice(), length_scale)
+    async with _tts_lock: return await asyncio.to_thread(_speak_sync, text, voice or default_voice(), length_scale, opts)
 
 def default_voice() -> str: return TTS_VOICE or next(iter(installed_voices()), "")
 
@@ -240,9 +302,9 @@ async def api_transcribe(request: Request):
 
 @app.post("/api/speak")
 async def api_speak(request: Request):
-    """body: {text, voice?, length_scale? (>1 slower)}. ?raw=1 returns audio/wav bytes instead of JSON."""
+    """body: {text, voice? (else model, when it names a voice: clone:<name>), length_scale? (>1 slower), clone? ({nfe_step, cfg_strength, speed, seed, piece} for this request, above the voice's settings.json)}. ?raw=1 returns audio/wav bytes instead of JSON."""
     b = await request.json()
-    r = await speak(b.get("text", ""), b.get("voice", ""), b.get("length_scale"))
+    r = await speak(b.get("text", ""), b.get("voice") or (m if (m := b.get("model") or "").partition(":")[0] in _ENGINE_FNS else ""), b.get("length_scale"), b.get("clone"))   # a voice offered as its own model (clone:<name>) speaks when the request names that model and no voice
     if request.query_params.get("raw"): return Response(r["wav"], media_type="audio/wav")
     return {"audio_b64": _b64(r.pop("wav")), "format": "wav", **r}
 

@@ -56,6 +56,7 @@
   "parallel": "auto",
   "parallel_guess": 4,
   "parallel_most": 32,
+  "fit_keep_s": 600,
   "parallel_ctx": 8192,
   "parallel_memory": 0.7,
   "parallel_max_gb": 10,
@@ -96,6 +97,12 @@
    "type": "integer",
    "when": "next load"
   },
+  "fit_keep_s": {
+   "label": "How long an estimate's requests-at-once answer is reused (s)",
+   "type": "number",
+   "when": "now",
+   "hint": "Working out how many requests fit takes several plans; estimates (What fits here, placement) reuse an answer for the same model, window and planner values this long. A load always works it out afresh."
+  },
   "parallel_ctx": {
    "label": "Context per request when a request names none (auto)",
    "type": "integer",
@@ -116,6 +123,30 @@
    "label": "Smallest context share per request",
    "type": "integer",
    "when": "next load"
+  },
+  "gpu_share": {
+   "label": "Share of the GPU's shared memory (GTT) a model may plan on",
+   "type": "number",
+   "when": "next load",
+   "hint": "Empty: the rules' value for this machine (0.8 on AMD APUs). On an APU the GPU borrows system RAM; this is the part of what it may borrow that one model's plan uses. Shown in the llama log as [OPT] plan rules; a load that fails for memory lowers the GPU budget by itself (learned, kept per model)."
+  },
+  "gpu_ram_share": {
+   "label": "Most of the system RAM the GPU side may borrow (share of RAM)",
+   "type": "number",
+   "when": "next load",
+   "hint": "Empty: the rules' value (0.5 on AMD APUs: a 32 GB Ryzen 7 H 255 machine hung at ngl 46 when the cap was 0.8 (about 22 GB planned on the GPU side); 0.5 ran). The GPU side is planned within the smaller of GTT, the kernel's TTM limit and this share of RAM, times gpu_share. On a 16 GB machine 0.5 leaves about 6 GB. Raise in small steps (0.6, then 0.65) and watch the first load."
+  },
+  "vram_share": {
+   "label": "Share of the GPU's own memory (VRAM or BIOS carve-out) a model may plan on",
+   "type": "number",
+   "when": "next load",
+   "hint": "Empty: the rules' value (0.92 on AMD APUs)."
+  },
+  "fit": {
+   "label": "Other planner fit values (JSON)",
+   "type": "text",
+   "when": "next load",
+   "hint": "Any fit key of optimizer_rules.json above the rules for this machine, e.g. {\"compute_base_gb\": 0.8, \"max_ubatch\": 256}. The three above are named settings of their own."
   },
   "overcommit_gb": {
    "label": "How far over the system-RAM budget a start may be estimated (GB)",
