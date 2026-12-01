@@ -38,7 +38,12 @@ def opt(body: dict, key: str, default=None):
     o = body.get("options") if isinstance(body.get("options"), dict) else {}
     return o.get(key, body.get(key, default))
 def extract_session(body): return re.sub(r"[^A-Za-z0-9_-]", "_", str(opt(body, "cache_session") or "default"))[:64]
-def extract_loras(body): return [os.path.basename(str(p)) for p in (opt(body, "lora_paths") or [])]
+def extract_loras(body): return [os.path.basename(str(p)) for p in _names(opt(body, "lora_paths")) if str(p).strip()]   # adapter file names; a list, or one given as text (a JSON list, or one name), empty entries left out
+
+def _names(v) -> list:
+    """A list of names from what a request carries: a list as is, text as a JSON list when it reads as one, else that one name; nothing or "[]" is none."""
+    if isinstance(v, str): return (json.loads(v) if v.strip().startswith("[") else [v]) if v.strip() else []
+    return list(v or [])
 
 # --- Models (Ollama store and local GGUF files, one list; reads files only) ---
 

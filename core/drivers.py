@@ -115,6 +115,14 @@ async def _update_tree(to: Path, ref: str):
 
 def _git(to: Path) -> list: return ["git", "-c", f"safe.directory={to}", "-c", "core.fileMode=false"]   # a tree in Magpie's own state folder is trusted whoever owns its files (an earlier install as root or in a container), and file-mode changes from an owner or permission change are not counted as changes; the global git config of whoever runs Magpie is not needed
 
+def _foreign(to: Path) -> str:
+    """"uid N" when anything in the tree belongs to another user than this node's ("" when all is its own); stops at the first one found."""
+    me = os.geteuid()
+    for d, dirs, files in os.walk(to):
+        for n in [d, *(os.path.join(d, x) for x in files)]:
+            if (u := os.lstat(n).st_uid) != me: return f"uid {u}"
+    return ""
+
 def _commit(to: Path) -> str:
     """The source tree's commit and its date, as git tells it."""
     r = subprocess.run([*_git(to), "log", "-1", "--format=%h %cs"], cwd=to, capture_output=True, text=True)
@@ -150,7 +158,7 @@ async def _system(d: dict, system: dict = None):
     except root.NeedsRoot as e: raise RuntimeError(f"""installing {" ".join(pkgs)}: {e} (the install form's password is used for this install only, never kept)""")
     if still := missing(d): raise RuntimeError(f"still missing after installing {pkgs}: {still}")
 
-async def _step(step: dict, name: str, d: dict, opts: dict):
+async def _step(step: dict, name: str, d: dict, opts: dict, pw: str = ""):
     f = lambda v, item=None: fill(v, name, d, opts, item)
     env_dir = settings.STATE / "envs" / name
     if "pip" in step:
@@ -162,6 +170,12 @@ async def _step(step: dict, name: str, d: dict, opts: dict):
     if "git" in step:
         to = settings.STATE / "src" / step["to"]
         to.parent.mkdir(parents=True, exist_ok=True)
+        if to.exists() and (other := _foreign(to)):   # files left by an install as another user (root, a container): git calls it dubious ownership and the build cannot write its own folders
+            yield {"status": f"""{to.name} holds files owned by {other} (an earlier install as another user): taking them back for {os.geteuid()}:{os.getegid()}"""}
+            from core import root   # here: root.py uses this module's _run
+            try:
+                async for p in root.run(["chown", "-R", f"{os.geteuid()}:{os.getegid()}", str(to)], pw): yield p
+            except root.NeedsRoot as e: raise RuntimeError(f"""{to} has files owned by {other}: {e} (the install form's password is used for this install only)""")
         ref, src = f(step["ref"]) if step.get("ref") else "", f(step["git"])   # both filled from the install options ({opt:repo}): a placeholder never reaches git
         if to.exists():
             try:
@@ -176,7 +190,7 @@ async def _step(step: dict, name: str, d: dict, opts: dict):
         yield {"status": f"""{to.name} at {_commit(to)}"""}
         for b in step.get("build", []):
             yield {"status": " ".join(map(str, f(b)))}
-            async for p in _run(f(b), cwd=to): yield p
+            async for p in _run(f(b), cwd=to, env={"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": str(to)}): yield p   # git run by the build itself (version stamps, fetched parts) trusts the tree as Magpie's own git calls do
     if "each" in step:
         for item in str(opts.get(step["each"], "")).replace(",", " ").split():
             async for p in _run(f(step["run"], item), cwd=f(step.get("cwd"))): yield p
@@ -209,7 +223,7 @@ async def install(name: str, spec: dict, wanted: str = "", options: dict = None,
         async for p in _system(d, system): yield p
         for step in d.get("install", []):
             if when(step, opts):
-                async for p in _step(step, name, d, opts): yield p
+                async for p in _step(step, name, d, opts, str((system or {}).get("password") or "")): yield p
         env_dir = settings.STATE / "envs" / name
         rec = {"driver": d["name"], "options": opts, "provides": fill(d.get("provides", {}), name, d, opts), "env": d.get("env", {}), "python": str(env_dir / "bin" / "python") if env_dir.exists() else sys.executable, "t": round(time.time()), "credits": d.get("credits"), "sources": {s["to"]: _commit(settings.STATE / "src" / s["to"]) for s in d.get("install", []) if "git" in s and when(s, opts)}}
         _rec(name).write_text(json.dumps(rec, indent=1))
