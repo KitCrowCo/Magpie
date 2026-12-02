@@ -169,4 +169,5 @@ def resolve(capability: str, model: str = "", adapter: str = ""):
         tag = lambda n: n if ":" in n else f"{n}:latest"
         hit = next((m for m in models(capability) if tag(m["name"]) == tag(model)), None) or next((m for m in models(capability, refresh=True) if tag(m["name"]) == tag(model)), None)
         if hit: return ADAPTERS[hit["adapter"]]
-    return next((a for a in able if a.name == settings.get(f"defaults.{capability}")), None) or (able[0] if not model or len(able) == 1 else None)
+    own = [a for a in able if a.name != "remote"] or able   # with no model named, this machine's own programs before the one that passes work on to other machines (it needs a model naming where to send it)
+    return next((a for a in able if a.name == settings.get(f"defaults.{capability}")), None) or (own[0] if not model or len(able) == 1 else None)

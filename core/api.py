@@ -486,6 +486,17 @@ async def service_log(request, name: str):
     if not s: raise HTTPException(status_code=404, detail=f"no service {name}")
     return {"log": str(s.log), "tail": s.log.read_text(errors="replace").splitlines()[-int(request.query_params.get("n", 100)):] if s.log.exists() else []}
 
+@router.post("/warm")
+async def warm_for(request: Request):
+    """{"capability", "model", "body"}: the program (and model) a request for that capability would use, brought up now through the scheduler and kept as any loaded work is: {"seconds", "how"}. The next request does not wait for the start."""
+    b, t0 = await request.json(), time.time()
+    if not (a := modules.resolve(b["capability"], b.get("model") or "")): raise HTTPException(status_code=404, detail=f"""nothing active here does {b["capability"]} with {b.get("model") or "its default"}""")
+    body = b.get("body") or {}
+    job = jobs.submit(jobs.Job("warm", a, {**body, "model": b.get("model") or ""}, model=b.get("model") or "", session=body.get("cache_session") or "default"))
+    while (ev := await job.out.get()) is not None:
+        if ev.get("type") == "error": raise HTTPException(status_code=int(ev.get("status") or 500), detail=ev["message"])
+    return {"seconds": round(time.time() - t0, 2), "how": f"{a.name} brought up by the node's scheduler"}
+
 async def warm(name: str):
     """Up through the scheduler, so it is counted against the node's memory: an adapter's program, or a model's service."""
     a = modules.ADAPTERS.get(name) or getattr(services.get(name), "adapter", None) or modules.ADAPTERS.get(name.split(":")[0])

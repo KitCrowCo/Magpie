@@ -181,12 +181,19 @@ def _clone_wav(name: str, text: str, length_scale, opts: dict = None) -> tuple:
     ref_text = txt.read_text().strip()
     if not ref_text: raise HTTPException(status_code=422, detail=f"{txt} is empty - F5-TTS would download a Whisper model to transcribe the reference itself; write the exact words instead")
     s = {**(json.loads(cfg.read_text()) if cfg.exists() else {}), **{k: v for k, v in (opts or {}).items() if v not in (None, "")}}
+    t0, loaded = time.time(), "f5" in _ENGINES
+    eng = _f5()
+    t1 = time.time()
     pieces = _ref_pieces(d, ref, ref_text)
     i = min(max(int(s["piece"]), 1), len(pieces)) - 1 if s.get("piece") not in (None, "", 0, "0") else max(range(len(pieces)), key=lambda j: pieces[j]["end"] - pieces[j]["start"])   # default: the longest piece, the most of the voice F5 can take
     pc = pieces[i]
-    samples, sr, _ = _f5().infer(pc["file"], pc["text"], text, show_info=lambda *a, **k: None, nfe_step=int(s.get("nfe_step", 32)), cfg_strength=float(s.get("cfg_strength", 2.0)), speed=float(s.get("speed", 1.0)) * _speed(length_scale), seed=s.get("seed"))
+    t2 = time.time()
+    samples, sr, _ = eng.infer(pc["file"], pc["text"], text, show_info=lambda *a, **k: None, nfe_step=int(s.get("nfe_step", 32)), cfg_strength=float(s.get("cfg_strength", 2.0)), speed=float(s.get("speed", 1.0)) * _speed(length_scale), seed=s.get("seed"))
     used = f"""reference piece {i + 1} of {len(pieces)} ({pc["start"]:.1f}-{pc["end"]:.1f} s, cut by {pc["how"]}): "{pc["text"]}"; nfe_step {int(s.get("nfe_step", 32))}, cfg_strength {float(s.get("cfg_strength", 2.0))}""" if len(pieces) > 1 else f"""whole reference; nfe_step {int(s.get("nfe_step", 32))}, cfg_strength {float(s.get("cfg_strength", 2.0))}"""
-    return _wav(samples, sr), used
+    dev = str(getattr(eng, "device", "?"))
+    gpu = dev.startswith("cuda") and __import__("torch").cuda.is_available()
+    took = f"""; ran on {"the GPU (" + __import__("torch").cuda.get_device_name(0) + ")" if gpu else dev + " (the processor: far slower; the GPU was not taken - see HSA_OVERRIDE_GFX_VERSION for this GPU)"}; {"model loaded already" if loaded else f"model loaded in {t1 - t0:.1f} s (once per start)"}, reference ready in {t2 - t1:.1f} s, speech made in {time.time() - t2:.1f} s for {len(samples) / sr:.1f} s of sound"""   # what each part cost, so a slow take says whether it was the load, the reference or the generation, and on what
+    return _wav(samples, sr), used + took
 
 def _ref_pieces(d: Path, ref: Path, ref_text: str) -> list:
     """The reference as F5-TTS can take it: whole when it is at most CLONE_MAX_REF_S, else cut once into pieces of at most that length, kept in <clone>/f5/ (NN.wav + NN.txt, pieces.json) until ref.wav changes. Cut at word ends by the timings a local Whisper model gives, else at the quietest pauses with the words shared out by length and moved to the nearest sentence or clause end. A piece's .txt may be corrected by hand: it is kept."""
