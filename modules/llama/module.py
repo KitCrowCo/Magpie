@@ -39,6 +39,11 @@ def opt(body: dict, key: str, default=None):
     return o.get(key, body.get(key, default))
 def extract_session(body): return re.sub(r"[^A-Za-z0-9_-]", "_", str(opt(body, "cache_session") or "default"))[:64]
 def extract_loras(body): return [os.path.basename(str(p)) for p in _names(opt(body, "lora_paths")) if str(p).strip()]   # adapter file names; a list, or one given as text (a JSON list, or one name), empty entries left out
+def _lora_file(name: str) -> str: return next((f for f in (name, f"{name}.gguf") if os.path.isfile(os.path.join(lora_dir(), f))), "")   # an adapter named with or without .gguf, as it is on this machine; "" when it is not here
+def held_loras(body) -> tuple:
+    """(file names this machine holds, names it does not) of the adapters a request asks for: a missing adapter is left out of the load and said, not a failed answer."""
+    asked = extract_loras(body)
+    return [f for f in map(_lora_file, asked) if f], [n for n in asked if not _lora_file(n)]
 
 def _names(v) -> list:
     """A list of names from what a request carries: a list as is, text as a JSON list when it reads as one, else that one name; nothing or "[]" is none."""
@@ -410,7 +415,7 @@ class MainServer(Service):
 
     def satisfied(self, model: dict, body: dict) -> bool:
         """A running server is reused whenever its configuration sits inside this request's bounds; only a real conflict reloads."""
-        if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(extract_loras(body)) and self.mmproj == _proj_used(model)): return False   # a projector chosen or taken away since it started: started again with it
+        if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(held_loras(body)[0]) and self.mmproj == _proj_used(model)): return False   # a projector chosen or taken away since it started: started again with it
         if parallel(model) > self.most: return False   # more requests at once wanted than it was started for (llama.parallel, a pool's number, a new fit): started again once its running work ends, or a one-at-a-time server would take every later request one by one
         body = _scaled(body, self.slots)
         return optim.satisfies(self.plan, optim.setup(model_meta_sync(model), {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": self.slots}, model["name"]))
@@ -421,7 +426,8 @@ class MainServer(Service):
         except Exception as e: print(f"[KV] save before stopping failed: {e}", flush=True)
 
     async def load(self, model: dict, body: dict, session: str, _replanned: bool = False):
-        loras, meta = extract_loras(body), await model_meta(model)
+        (loras, absent), meta = held_loras(body), await model_meta(model)
+        if absent: print(f"""[LLAMA] LoRA(s) not on this machine, loaded without them: {", ".join(absent)} (place them in {lora_dir()})""", flush=True)
         async with self.lock:
             if str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(model["name"]): print(f"""[OPT] requests at once that fit for {model["name"]}: {(await asyncio.to_thread(auto_fit, model, meta, body))[0]} - not more: {AUTO_WHY.get(model["name"], "")}""", flush=True)
             n, s, plan = self.slots_plan(model, meta, body)
@@ -433,7 +439,6 @@ class MainServer(Service):
             print("[OPT] plan:", json.dumps({k: plan[k] for k in ("mode", "goals", "experiments", "rules", "params", "bounds", "est", "fits", "notes") if k in plan}), flush=True)
             if (over := _too_far_over(plan, self.name)): raise HTTPException(status_code=507, detail=over)
             lora_files = [os.path.join(lora_dir(), l) for l in loras]
-            if missing := [l for l in lora_files if not os.path.exists(l)]: raise HTTPException(status_code=404, detail=f"LoRA file(s) not found: {missing}")
             o = body.get("options") if isinstance(body.get("options"), dict) else {}
             if o.get("draft_model") and not os.path.isabs(o["draft_model"]) and os.path.exists(os.path.join(local_dir(), o["draft_model"])): o["draft_model"] = os.path.join(local_dir(), o["draft_model"])
             self.port = int(self.spec.get("port") or os.getenv("INTERNAL_LLAMA_PORT") or services.free_port())
@@ -441,7 +446,7 @@ class MainServer(Service):
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most = model, list(loras), plan, session, "starting", False, n, mm, parallel(model)
-            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], "")}
+            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], ""), "loras": list(loras), "loras_absent": absent}
             print("[LLAMA] cmd:", cmd, "env overrides:", plan["env"], flush=True)
             used_before, self.oom_before = optim.gpu_used_bytes(), _oom_kills()
             self.spawn(cmd, plan["env"])
