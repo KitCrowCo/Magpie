@@ -30,6 +30,7 @@ class Job:
         self.id = clean_id(rid) or uuid.uuid4().hex[:12]
         self.capability, self.adapter, self.body, self.model, self.session, self.priority, self.key = capability, adapter, body, model, session, int(priority), key
         self.phase, self.t0, self.t_grant, self.t_first, self.out, self.task, self.outcome, self.reason = "queued", time.time(), None, None, asyncio.Queue(), None, None, ""
+        self.t_moved, self.stalled = time.time(), ""   # when it last gave anything (the stall check), and why it was ended as stalled
         self.out_n = 0
         self.pieces, self.timings, self.service, self.need, self.cancelled, self.result, self.record, self.granted, self.wait_load, self.background, self.holds_slot = 0, {}, None, None, False, None, {}, asyncio.Event(), None, False, False
         JOBS[self.id] = self
@@ -56,6 +57,7 @@ async def _run(job: Job):
             job.service.last_use = time.time()
         else: job.phase, job.t_grant = "running", time.time()
         async for ev in job.adapter.run(job, job.service):
+            job.t_moved = time.time()
             if job.t_first is None and ev.get("type") in ("text", "thinking", "tool_calls", "result"): job.t_first = time.time()
             if ev.get("type") in ("text", "thinking"): job.out_n += 1   # pieces streamed so far: about one token each from the model programs here, so a running job's speed can be seen before its own figures come at the end
             t = ev.get("type")
@@ -69,8 +71,12 @@ async def _run(job: Job):
             await job.out.put(ev)
         job.outcome = "served"
     except asyncio.CancelledError:
-        job.outcome, job.reason = "cancelled", job.reason or "cancelled"
-        await job.out.put({"type": "done", "reason": "cancelled", "error": "cancelled through the control channel"})
+        if job.stalled:   # ended by the stall check: a failure its caller can send again, not a cancel
+            job.outcome, job.reason = "failed", job.stalled
+            await job.out.put({"type": "error", "message": job.stalled, "status": 503})
+        else:
+            job.outcome, job.reason = "cancelled", job.reason or "cancelled"
+            await job.out.put({"type": "done", "reason": "cancelled", "error": "cancelled through the control channel"})
     except Exception as e:
         job.outcome, job.reason = "failed", str(getattr(e, "detail", "") or f"{type(e).__name__}: {e}")
         await job.out.put({"type": "error", "message": job.reason, "status": getattr(e, "status_code", 500)})
@@ -220,9 +226,25 @@ async def _stop(s, why: str):
         _LOADING.pop(s.name, None)
         kick()
 
+def _stalls():
+    """A program whose running requests have all given nothing for scheduler.stall_s (a hung server: tokens stopped, the GPU stuck) is ended: its requests fail with the reason, so callers and pools send them again, and the next request starts it afresh."""
+    if (lim := float(settings.get("scheduler.stall_s", 1200))) <= 0: return
+    by = {}
+    for j in JOBS.values():
+        if j.phase == "running" and j.service and j.task: by.setdefault(j.service.name, (j.service, []))[1].append(j)
+    for s, js in by.values():
+        if s.name in _LOADING or (quiet := time.time() - max(max(j.t_moved, j.t_grant or 0) for j in js)) <= lim: continue
+        why = f"stalled: none of the {len(js)} request(s) running on {s.name} gave anything for {quiet:.0f} s (scheduler.stall_s {lim:.0f}); the program was ended so they can be sent again"
+        journal.event("service.stalled", name=s.name, requests=len(js), quiet_s=round(quiet), limit_s=lim)
+        for j in js:
+            j.stalled = why
+            j.task.cancel()
+        _LOADING[s.name] = spawn(_stop(s, why))
+
 async def scheduler():
     while True:
         _KICK.clear()
+        _stalls()
         _close_idle()
         _tick()
         try: await asyncio.wait_for(_KICK.wait(), 2.0)

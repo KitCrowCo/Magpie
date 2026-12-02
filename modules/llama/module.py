@@ -267,10 +267,20 @@ def auto_fit(model: dict, meta: dict, body: dict, keep: bool = True) -> tuple:
         return optim.plan(model["size"], meta, optim.setup(meta, req, model["name"]), model["name"])
     kv = o.get("kv_cache_type") or planned(1)["params"].get("kv_cache_type")   # the context precision one request alone gets: more at once never lowers it
     ok = lambda n: bool((p := planned(n, kv)).get("fits")) and int(p["params"].get("ctx") or 0) >= per * n and p["params"].get("kv_cache_type") == kv
-    lo, hi = 1, max(1, most)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        lo, hi = (mid, hi) if ok(mid) else (lo, mid - 1)
+    def search(ok) -> int:
+        lo, hi = 1, max(1, most)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            lo, hi = (mid, hi) if ok(mid) else (lo, mid - 1)
+        return lo
+    lo, floor = search(ok), str(settings.get("llama.parallel_kv_floor", "q8_0") or "")
+    if floor and kv in ("f16", "bf16", "f32") and floor != kv and not o.get("kv_cache_type") and lo < most:   # more at once with the context stored at the floor's precision, when that fits more (llama.parallel_kv_floor; empty: never lowered)
+        ok2 = lambda n: bool((p := planned(n, floor)).get("fits")) and int(p["params"].get("ctx") or 0) >= per * n
+        if (lo2 := search(ok2)) > lo:
+            why = (_why_more(planned(lo2 + 1, floor), lo2 + 1, per, floor) if lo2 < most else f"""{most} is llama.parallel_most""") + f""" (context stored as {floor} so that {lo2} fit; {kv} gave {lo}: llama.parallel_kv_floor)"""
+            FIT_SEEN[key] = (time.time(), lo2, why)
+            if keep: AUTO[model["name"]], AUTO_WHY[model["name"]] = lo2, why
+            return lo2, why
     why = _why_more(planned(lo + 1, kv), lo + 1, per, kv) if lo < most else f"""{most} is llama.parallel_most"""
     FIT_SEEN[key] = (time.time(), lo, why)
     if keep: AUTO[model["name"]], AUTO_WHY[model["name"]] = lo, why

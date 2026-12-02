@@ -1,0 +1,294 @@
+{
+ "name": "voice_train",
+ "for": [
+  "speech"
+ ],
+ "label": "Voice training (Piper): a fast voice of your own, fine-tuned on recordings of one speaker, used like any Piper voice. PyTorch in its own environment; days on an integrated GPU, longer on a CPU",
+ "provides": [
+  "voice_train",
+  "voice_train_prepare",
+  "voice_train_export",
+  "voice_train_add",
+  "voice_train_rows",
+  "voice_train_edit",
+  "voice_train_clip"
+ ],
+ "needs": [],
+ "drivers": [
+  {
+   "name": "torch_rocm",
+   "requires": {
+    "os": [
+     "linux"
+    ],
+    "needs_kfd": true,
+    "min_ram_gb": 12
+   },
+   "programs": [
+    "git",
+    "ffmpeg",
+    "gcc",
+    "cmake"
+   ],
+   "system": {
+    "apt-get": [
+     "git",
+     "ffmpeg",
+     "libsndfile1",
+     "build-essential",
+     "cmake",
+     "ninja-build",
+     "python3-dev",
+     "espeak-ng"
+    ]
+   },
+   "options": {
+    "torch_index": {
+     "default": "https://download.pytorch.org/whl/rocm6.3",
+     "hint": "PyTorch's wheel index"
+    },
+    "piper_ref": {
+     "default": "main",
+     "hint": "Branch or tag of piper1-gpl to fetch"
+    },
+    "stt": {
+     "default": "small",
+     "hint": "The Whisper model that writes each clip's words (faster-whisper format, already in audio_models/whisper: the speech program's speech-to-text fetches it)"
+    }
+   },
+   "install": [
+    {
+     "git": "https://github.com/OHF-Voice/piper1-gpl.git",
+     "ref": "{opt:piper_ref}",
+     "to": "piper1-gpl"
+    },
+    {
+     "pip": [
+      "torch",
+      "torchaudio"
+     ],
+     "index": "{opt:torch_index}",
+     "_doc": "first, so the training extras below keep this build of PyTorch"
+    },
+    {
+     "pip": [
+      "-e",
+      "{src}/piper1-gpl[train]"
+     ]
+    },
+    {
+     "run": [
+      "bash",
+      "build_monotonic_align.sh"
+     ],
+     "cwd": "{src}/piper1-gpl",
+     "_doc": "the training's Cython part (its own instructions)"
+    },
+    {
+     "run": [
+      "{python}",
+      "setup.py",
+      "build_ext",
+      "--inplace"
+     ],
+     "cwd": "{src}/piper1-gpl"
+    },
+    {
+     "pip": [
+      "faster-whisper",
+      "huggingface_hub",
+      "librosa",
+      "soundfile",
+      "fastapi",
+      "uvicorn"
+     ],
+     "_doc": "clip transcription (local Whisper models only), the base checkpoints, and this program's own web server"
+    }
+   ],
+   "credits": {
+    "project": "piper1-gpl (Piper), faster-whisper",
+    "url": "https://github.com/OHF-Voice/piper1-gpl",
+    "license": "GPL-3.0 (piper1-gpl), MIT (faster-whisper); base checkpoints from rhasspy/piper-checkpoints carry their voices' own licenses - a voice trained here is for personal use"
+   },
+   "_doc": "AMD graphics through ROCm: training on the GPU when PyTorch finds it, else the CPU"
+  },
+  {
+   "name": "torch_cpu",
+   "requires": {
+    "os": [
+     "linux"
+    ],
+    "min_ram_gb": 12
+   },
+   "programs": [
+    "git",
+    "ffmpeg",
+    "gcc",
+    "cmake"
+   ],
+   "system": {
+    "apt-get": [
+     "git",
+     "ffmpeg",
+     "libsndfile1",
+     "build-essential",
+     "cmake",
+     "ninja-build",
+     "python3-dev",
+     "espeak-ng"
+    ]
+   },
+   "options": {
+    "torch_index": {
+     "default": "https://download.pytorch.org/whl/cpu",
+     "hint": "PyTorch's wheel index"
+    },
+    "piper_ref": {
+     "default": "main",
+     "hint": "Branch or tag of piper1-gpl to fetch"
+    },
+    "stt": {
+     "default": "small",
+     "hint": "The Whisper model that writes each clip's words (faster-whisper format, already in audio_models/whisper: the speech program's speech-to-text fetches it)"
+    }
+   },
+   "install": [
+    {
+     "git": "https://github.com/OHF-Voice/piper1-gpl.git",
+     "ref": "{opt:piper_ref}",
+     "to": "piper1-gpl"
+    },
+    {
+     "pip": [
+      "torch",
+      "torchaudio"
+     ],
+     "index": "{opt:torch_index}",
+     "_doc": "first, so the training extras below keep this build of PyTorch"
+    },
+    {
+     "pip": [
+      "-e",
+      "{src}/piper1-gpl[train]"
+     ]
+    },
+    {
+     "run": [
+      "bash",
+      "build_monotonic_align.sh"
+     ],
+     "cwd": "{src}/piper1-gpl",
+     "_doc": "the training's Cython part (its own instructions)"
+    },
+    {
+     "run": [
+      "{python}",
+      "setup.py",
+      "build_ext",
+      "--inplace"
+     ],
+     "cwd": "{src}/piper1-gpl"
+    },
+    {
+     "pip": [
+      "faster-whisper",
+      "huggingface_hub",
+      "librosa",
+      "soundfile",
+      "fastapi",
+      "uvicorn"
+     ],
+     "_doc": "clip transcription (local Whisper models only), the base checkpoints, and this program's own web server"
+    }
+   ],
+   "credits": {
+    "project": "piper1-gpl (Piper), faster-whisper",
+    "url": "https://github.com/OHF-Voice/piper1-gpl",
+    "license": "GPL-3.0 (piper1-gpl), MIT (faster-whisper); base checkpoints from rhasspy/piper-checkpoints carry their voices' own licenses - a voice trained here is for personal use"
+   },
+   "_doc": "CPU only: works, very slowly"
+  }
+ ],
+ "defaults": {
+  "adapters": {
+   "voice_train": {
+    "capabilities": {
+     "voice_train": {
+      "path": "/api/train",
+      "stream": true
+     },
+     "voice_train_prepare": {
+      "path": "/api/prepare",
+      "stream": true
+     },
+     "voice_train_export": {
+      "path": "/api/export"
+     },
+     "voice_train_add": {
+      "path": "/api/add"
+     },
+     "voice_train_rows": {
+      "path": "/api/rows"
+     },
+     "voice_train_edit": {
+      "path": "/api/edit"
+     },
+     "voice_train_clip": {
+      "path": "/api/clip"
+     }
+    },
+    "runtime": {
+     "cmd": [
+      "{python}",
+      "-m",
+      "uvicorn",
+      "worker:app",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "{port}"
+     ],
+     "cwd": "{dir}",
+     "env": {
+      "VOICE_TRAIN_DATA": "{loc:audio_models}/voice_training",
+      "PIPER_VOICES_DIR": "{loc:audio_models}/piper",
+      "WHISPER_DIR": "{loc:audio_models}/whisper",
+      "PIPER_SRC": "{src}/piper1-gpl",
+      "VOICE_TRAIN_STT": "{opt:stt}",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "HSA_OVERRIDE_GFX_VERSION": "11.0.0",
+      "PYTORCH_ROCM_ARCH": "{gfx}"
+     },
+     "health": "/health",
+     "start_timeout_s": 60
+    },
+    "memory": {
+     "ram_gb": 8
+    },
+    "idle_stop_s": 600,
+    "models": {
+     "call": "modules.voice_train.listing:trainers"
+    },
+    "info": {
+     "voice_train_status": {
+      "path": "/api/state",
+      "remember": true,
+      "stopped": {
+       "status": "stopped",
+       "note": "the trainer program is not running; it starts with a prepare or a training"
+      }
+     },
+     "voice_train_bases": {
+      "path": "/api/bases",
+      "remember": true
+     }
+    },
+    "actions": {
+     "voice_train_stop": {
+      "path": "/api/stop"
+     }
+    }
+   }
+  }
+ }
+}

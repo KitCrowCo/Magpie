@@ -3,6 +3,7 @@ A pool is a node setting, written by the portal from its own pools (Corvid sprea
 A program on this node names "pool~<name>" as its model (a knowledge server is given it through its group's standing name). Each request is sent, as it arrives, to a candidate that can do what the request asks (chat, embed, ...) where it would finish first (its requests here per slot, times how long one has taken there lately: took_s), and carries the pool's class as its priority to wherever it runs (a remote candidate's node applies the same class rules to it). So one pool may hold chat and embedding models together (an ingestion pool): a knowledge server given it for both gets each request answered by a member that does that.
 A candidate of this node with its own "slots" asks that many requests at once of the model here: wanted() is what its program serves it with (llama: parallel slots), whatever the machine's general rule says.
 Classes: interactive is priority 1, normal 0, background -1. The scheduler (core/jobs.py) runs a background request only while no other request waits for the same program, and only up to scheduler.background_share of that program's slots (0 pauses background work; what is running finishes)."""
+import time
 from core import settings, jobs
 
 CLASS_PRIORITY = {"interactive": 1, "normal": 0, "background": -1}
@@ -24,10 +25,18 @@ def pick(name: str, capability: str = "") -> dict:
     p, have = _pools().get(name), _listing()
     if not p or not _live(p): raise KeyError(f"""no pool {name!r} with an enabled candidate on this node (pools: {", ".join(sorted(_pools())) or "none"}) - the portal sends pools to the machines (Settings, Operations, Resource pools)""")
     if not (able := _able(p, capability, have)): raise KeyError(f"""pool {name!r} has no member that does {capability} as this node lists them now: {", ".join(f"{routed(c)} ({', '.join(sorted(_caps(c, have))) or 'not listed here yet'})" for c in _live(p))}""")
+    able = [c for c in able if not failing(routed(c))] or able   # a member whose latest requests all failed sits out a while (pools.fail_rest_s), or its quick failures would draw the whole queue; with every member failing, all stay in
     took = {routed(c): took_s(routed(c), capability) for c in able}
     guess = min((t for t in took.values() if t), default=1.0)   # a member not measured yet is taken to be as quick as the quickest: it gets work, and so a measure
     best = min(((load(routed(c)) // slots(c, have) + 1) * (took[routed(c)] or guess), i, routed(c)) for i, c in enumerate(able))
     return {"model": best[2], "priority": CLASS_PRIORITY.get(p.get("class", "normal"), 0)}
+
+def failing(model: str) -> str:
+    """Why a member sits out now ("" when it does not): its last pools.fail_count finished requests all failed, the latest less than pools.fail_rest_s ago. After the rest it gets requests again, and one served brings it fully back."""
+    n, rest = int(settings.get("pools.fail_count", 3)), float(settings.get("pools.fail_rest_s", 300))
+    last = [d for d in reversed(jobs.DONE) if d["model"] == model and d["outcome"] != "cancelled"][:n]
+    if len(last) < n or any(d["outcome"] == "served" for d in last) or time.time() - last[0]["ended"] > rest: return ""
+    return f"""its last {n} requests failed (latest: {str(last[0].get("reason") or "")[:160]}); it rests until {int(rest - (time.time() - last[0]["ended"]))} s from now"""
 
 def took_s(model: str, capability: str = "", last: int = 20) -> float:
     """How long a request of this kind took on this member lately (working time, the wait before it left out; mean of its last served ones), 0 when none has finished yet. A pool sends each request where it would finish first - its queue per slot times this - so a slower machine gets less of a flood instead of an equal share that holds everyone up."""
@@ -53,4 +62,4 @@ def listed(models: list, capability: str = "") -> list:
 def view() -> dict:
     """Each pool as it stands: its class, the portal's version of it, and per candidate what it does, its slots (and why not more, when its machine worked them out), how long a request has taken there lately, and the requests here for it now."""
     have = _listing()
-    return {n: {"class": p.get("class", "normal"), "portal": p.get("portal", ""), "tags": p.get("tags") or [], "advertised": advertised(n, "chat") or advertised(n), "candidates": [{"model": routed(c), "does": sorted(_caps(c, have)), "slots": slots(c, have), "auto": not c.get("slots"), "why": have.get(routed(c), {}).get("slots_why", ""), "running": have.get(routed(c), {}).get("running"), "took_s": round(took_s(routed(c), "chat") or took_s(routed(c)), 1), "here": load(routed(c)), "enabled": c.get("enabled", True)} for c in p.get("candidates", [])]} for n, p in _pools().items()}
+    return {n: {"class": p.get("class", "normal"), "portal": p.get("portal", ""), "tags": p.get("tags") or [], "advertised": advertised(n, "chat") or advertised(n), "candidates": [{"model": routed(c), "does": sorted(_caps(c, have)), "slots": slots(c, have), "auto": not c.get("slots"), "resting": failing(routed(c)), "why": have.get(routed(c), {}).get("slots_why", ""), "running": have.get(routed(c), {}).get("running"), "took_s": round(took_s(routed(c), "chat") or took_s(routed(c)), 1), "here": load(routed(c)), "enabled": c.get("enabled", True)} for c in p.get("candidates", [])]} for n, p in _pools().items()}

@@ -124,6 +124,13 @@
    "type": "integer",
    "when": "next load"
   },
+  "parallel_kv_floor": {
+   "type": "text",
+   "default": "q8_0",
+   "label": "Lowest context precision requests at once may use (q8_0, q4_0; empty: never lower than one request alone gets)",
+   "hint": "When one request alone would store its context as f16 and more at once fit only at a lower precision, auto takes that many at this precision. q8_0 costs little quality; q4_0 more.",
+   "when": "next load"
+  },
   "gpu_share": {
    "label": "Share of the GPU's shared memory (GTT) a model may plan on",
    "type": "number",
