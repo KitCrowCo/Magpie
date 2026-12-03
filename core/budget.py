@@ -1,9 +1,10 @@
 """core/budget.py - the node's memory as one account shared by every service, instead of each engine assuming it owns the machine.
 A lease is what a running or starting service holds: its estimate until it is up, what it was measured to hold after that. fits() says whether a new load can go ahead and, if not, which idle services would have to go first.
 node.json "resources": {"mode": "full" | "carve", "reserve_gb": kept for the OS, "carve_gb": kept for things this node does not control (the portal itself on the machine that hosts it, a desktop, other containers)}. Only "full" assumes everything else on the machine is Magpie's. All three are node settings a manager can set (core/plan.py CORE)."""
-import fnmatch
+import fnmatch, time
 from core import settings, hardware
 
+FOCUS: dict = {}   # model or service name -> {"by", "since"}: a person's current main focus (a portal's Prepare), kept loaded and never made to give way until let go
 LEASES: dict = {}   # service name -> {"ram_gb", "gpu_gb", "keep", "stay", "measured", "why"}
 
 def reserve_gb() -> float:
@@ -13,6 +14,7 @@ def reserve_gb() -> float:
 def kept(name: str, model: str = "") -> str:
     """Why a service stays loaded ("" when nothing asks it to): its model or service name matches scheduler.keep (globs), or its model is a member on this node of a pool set to keep its members loaded (pools.<name>.keep).
     A service that stays is never stopped to make room for other work, nor for being idle; it stops by hand, for an update, for work that runs alone, or to restart in a new configuration."""
+    if (f := FOCUS.get(model or "") or FOCUS.get(name)): return f"""the focus of {f["by"]} (Prepare) until let go"""
     for p in settings.get("scheduler.keep", []) or []:
         if fnmatch.fnmatch(model or "", p) or fnmatch.fnmatch(name, p): return f"scheduler.keep {p}"
     return next((f"pool~{n} keeps its members loaded" for n, pl in (settings.get("pools", {}) or {}).items() if pl.get("keep") and any(not c.get("source") and c.get("model") == model and c.get("enabled", True) for c in pl.get("candidates", []))), "")
@@ -25,6 +27,16 @@ def measured(name: str, ram_gb: float, gpu_gb: float = 0.0):
     if name in LEASES: LEASES[name].update(ram_gb=float(ram_gb), gpu_gb=float(gpu_gb), measured=True)
 
 def release(name: str): LEASES.pop(name, None)
+
+def focus(model: str, service: str, by: str, on: bool = True):
+    """A model held as someone's main focus (on) or let go: a running service of it stays (not stopped for room or for being idle) while held."""
+    if on:
+        FOCUS[model] = {"by": by, "since": time.time()}
+        if service in LEASES: LEASES[service].update(stay=kept(service, model), keep=True)
+        return
+    FOCUS.pop(model, None)
+    for ls in LEASES.values():
+        if str(ls.get("stay", "")).startswith("the focus of") and not FOCUS: ls.update(stay="", keep=False)
 
 def free_gb() -> float:
     """What can be promised right now: memory the machine says is available, less the reserve, less what starting services are about to take (a measured lease is already inside the machine's own number)."""

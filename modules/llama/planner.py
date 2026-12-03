@@ -201,6 +201,10 @@ def _cands(n, dom, given, src, mode, explicit, key):
     lo, hi = key(n, dom[0]), key(n, dom[-1])
     g = None if given is None else key(n, given)
     if explicit: lo, hi = max(lo, key(n, explicit[0])), min(hi, key(n, explicit[1]))
+    if n == "ctx" and src == "request" and g is not None:   # a context a request asks for is what it needs: a floor under any mode or goal order; UPPER also stops at the first step holding it
+        lo = max(lo, g)
+        if mode == "UPPER": hi = min(hi, min((key(n, d) for d in dom if key(n, d) >= g), default=hi))
+    elif explicit: pass
     elif g is not None and mode == "SET" and src != "default": return [given]
     elif g is not None and mode == "UPPER": hi = min(hi, g)
     elif g is not None and mode == "LOWER": lo = max(lo, g)
@@ -420,6 +424,7 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
         ctx, kv, ub, ng, gpu, host = min(((ctx, kv, ub, ng, *cost(ctx, kv, ub, ng)[:2]) for ctx in c["ctx"][:1] for kv in c["kv_cache_type"] for ub in c["ubatch_size"][:1] for ng in c["ngl"]), key=lambda t: (over(t), -t[3]))
         best = (None, ctx, kv, ub, ng, gpu, host)
         out["notes"].append("WARNING: nothing fits the estimated budgets - lowest-memory candidate used; the estimate is unverified, the real load decides")
+        if (g := given.get("ctx")) and g[0] and g[1] == "request": out["notes"].append(f"""WARNING: the context this request needs ({g[0]} tokens) does not fit by the estimate - not lowered below it, since a smaller window cannot hold the request; fewer requests at once, a smaller KV type or freeing memory are what make room""")
     _, ctx, kv, ub, ng, gpu, host = best
     p = {**{n: g[0] for n, g in given.items()}, **s["fixed"], "ctx": ctx, "ngl": 99 if ng > L else ng, "kv_cache_type": kv, "ubatch_size": ub}
     p["batch_size"] = max(p.get("batch_size") or 0, ub)

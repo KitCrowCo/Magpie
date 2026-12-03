@@ -496,7 +496,15 @@ async def warm_for(request: Request):
     job = jobs.submit(jobs.Job("warm", a, {**body, "model": b.get("model") or ""}, model=b.get("model") or "", session=body.get("cache_session") or "default"))
     while (ev := await job.out.get()) is not None:
         if ev.get("type") == "error": raise HTTPException(status_code=int(ev.get("status") or 500), detail=ev["message"])
-    return {"seconds": round(time.time() - t0, 2), "how": f"{a.name} brought up by the node's scheduler"}
+    if (h := b.get("hold")) and job.service: budget.focus(b.get("model") or job.model, job.service.name, str(h.get("by") or "someone"))   # "hold": {"by"} - kept as that person's main focus until let go (POST /warm/let_go)
+    return {"seconds": round(time.time() - t0, 2), "how": f"""{a.name} brought up by the node's scheduler{"; held as the main focus until let go" if b.get("hold") else ""}"""}
+
+@router.post("/warm/let_go")
+async def warm_let_go(request: Request):
+    """{"model"} (or none: every focus): no longer held; it gives way and stops when idle as any loaded work does."""
+    b = await request.json()
+    for m in ([b["model"]] if b.get("model") else list(budget.FOCUS)): budget.focus(m, "", "", on=False)
+    return {"held": list(budget.FOCUS)}
 
 async def warm(name: str):
     """Up through the scheduler, so it is counted against the node's memory: an adapter's program, or a model's service."""

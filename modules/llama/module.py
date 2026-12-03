@@ -104,13 +104,36 @@ def _template_efforts(path: str, mtime: float) -> tuple:
     t = str(Reader(path).fields.get("tokenizer.chat_template") or "")
     return tuple(dict.fromkeys(w.lower() for rx in _EFFORT_WORDS for m in rx.finditer(t) for w in (re.findall(r"""["']([\w-]+)["']""", m.group(1)) if rx is _EFFORT_WORDS[-1] else [m.group(1)])))
 
-def effort_levels(m: dict) -> tuple: return _template_efforts(m["path"], os.path.getmtime(m["path"])) if str(m.get("path", "")).endswith(".gguf") else ()
+# --- What a model's template really takes (learned from its answers) ---
+_FACTS: dict = {}   # model name -> {"efforts": [words its template accepted, as it said when refusing], "kwargs": False when it refuses any chat template value}: real answers correct what was read from the template
+_REFUSED = re.compile(r"""Unexpected reasoning effort ([\w-]*)\.?\s*Supported (?:types|values) are ([^"\\\n]*)""")
+
+def _facts_file(): return _crash_file().parent / "template_facts.json"
+def facts(name: str) -> dict:
+    if not _FACTS and _facts_file().is_file(): _FACTS.update(json.loads(_facts_file().read_text()))
+    return _FACTS.get(name, {})
+def learn(name: str, **found):
+    facts(name)
+    _FACTS[name] = {**_FACTS.get(name, {}), **found}
+    _facts_file().write_text(json.dumps(_FACTS, indent=1))
+    print(f"[LLAMA] learned of {name}'s chat template: {found}", flush=True)
+
+def refused_effort(detail: str):
+    """The levels a template said it accepts when it refused one (a list, empty when it named none), or None when the error is about something else."""
+    if not (m := _REFUSED.search(str(detail))): return None
+    return [w for w in (x.strip().lower().replace("(default)", "").strip() for x in re.split(r",|/|\band\b|\bor\b", m.group(2).rstrip(". "))) if re.fullmatch(r"[\w-]+", w)]
+
+def effort_levels(m: dict) -> tuple:
+    """The reasoning levels a model takes: as its own answers said (learned), else as read from its chat template."""
+    if isinstance(facts(m["name"]).get("efforts"), list): return tuple(facts(m["name"])["efforts"])
+    return _template_efforts(m["path"], os.path.getmtime(m["path"])) if str(m.get("path", "")).endswith(".gguf") else ()
 
 def effort_for(m: dict, asked: str):
     """The model's own word for a portal reasoning level: this model's setting first (llama.models.[name].effort: {level: its word}), then the level itself when its template names it, else the template's level nearest on the portal's ladder; None (not sent) when the template takes no level or none of its words can be placed on the ladder."""
     if not asked: return None
     if own := (_own(m).get("effort") or {}).get(asked): return own
     words = effort_levels(m)
+    if facts(m["name"]).get("kwargs") is False: return None   # its template refuses chat template values: nothing is sent
     if asked in words or not words or asked == "none": return asked if asked in words else None   # "none" the template does not name: nothing sent (Thinking off stops reasoning)
     ranked = [w for w in words if w in EFFORTS]
     return min(ranked, key=lambda w: abs(EFFORTS.index(w) - EFFORTS.index(asked))) if ranked and asked in EFFORTS else None
@@ -445,7 +468,7 @@ class MainServer(Service):
         try: print(f"[KV] {await ring_save(self, self.session)}", flush=True)
         except Exception as e: print(f"[KV] save before stopping failed: {e}", flush=True)
 
-    async def load(self, model: dict, body: dict, session: str, _replanned: bool = False):
+    async def load(self, model: dict, body: dict, session: str, _replanned: int = 0):
         (loras, absent), meta = held_loras(body), await model_meta(model)
         if absent: print(f"""[LLAMA] LoRA(s) not on this machine, loaded without them: {", ".join(absent)} (place them in {lora_dir()})""", flush=True)
         async with self.lock:
@@ -477,7 +500,7 @@ class MainServer(Service):
                     if self.proc.poll() is not None:
                         await asyncio.sleep(0.5)
                         kind = self.note_exit(model["name"], plan.get("est", {}).get("gpu_gb", 0))
-                        if kind in ("memory", "memory_host") and not _replanned: replan = True; break   # the budget just learned from this death changes the next plan: one automatic retry
+                        if kind in ("memory", "memory_host") and _replanned < int(os.getenv("LLAMA_START_REPLANS", 3)): replan = True; break   # each memory death lowers the learned budget, so the next plan is smaller: retried up to LLAMA_START_REPLANS times
                         raise HTTPException(status_code=500, detail=f"""llama-server exited during startup ({kind}{": " + EXIT_HINT[kind] if kind in EXIT_HINT else ""}) - {_exit_said(self.proc, self.tail(40))} - full output at /api/optimizer/last_crash""")
                     try:
                         if (await c.get("/health")).status_code == 200:
@@ -502,7 +525,7 @@ class MainServer(Service):
                 await self.kill("no answer during startup")
                 raise HTTPException(status_code=500, detail="llama-server timed out during startup")
         print(f"""[OPT] startup died from memory exhaustion - waiting for its memory to come back, then replanning once under the budget just learned (RAM free {await _settle():.1f} GB)""", flush=True)
-        await self.load(model, body, session, _replanned=True)
+        await self.load(model, body, session, _replanned=_replanned + 1)
 
     def on_exit(self):
         """Died by itself: classified and learned from, as a death during a request is."""
@@ -689,7 +712,9 @@ class LlamaAdapter(Adapter):
         for attempt in range(3):
             got = False
             try:
-                gen = oai.chat_events(sv.client(), {**body, "reasoning_effort": effort_for(sv.model, body.get("reasoning_effort"))}, CHAT, extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, extra, stall, seen)   # a portal level in the model's own word
+                sent = effort_for(sv.model, body.get("reasoning_effort"))
+                spec = {**CHAT, "think": None, "effort_field": None} if facts(name).get("kwargs") is False else CHAT   # a template that refuses chat template values gets none (learned)
+                gen = oai.chat_events(sv.client(), {**body, "reasoning_effort": sent}, spec, extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, extra, stall, seen)   # a portal level in the model's own word
                 async for ev in gen:
                     if ev["type"] in ("text", "thinking", "tool_calls"): got = True
                     if ev["type"] == "usage": _log_stats(job.capability, name, ev)
@@ -698,6 +723,13 @@ class LlamaAdapter(Adapter):
                     yield ev
                 optim.mark(sv.plan.get("model"), "ok" if sv.alive() else "clear", gb, ram_gb=ram)
                 return
+            except HTTPException as e:
+                if got or attempt == 2 or (ok := refused_effort(e.detail)) is None:
+                    optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
+                    raise
+                if sent: learn(name, efforts=ok)   # it refused the level sent: the levels it named are what it takes, the request goes again with the nearest of them (or none)
+                else: learn(name, kwargs=False)   # it refused with no level sent: its template refuses chat template values here; sent none from now on
+                print(f"[LLAMA] {name}: the chat template refused reasoning effort {sent!r} - retrying as learned", flush=True)
             except asyncio.TimeoutError:
                 optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
                 await sv.kill("no output: wedged")
