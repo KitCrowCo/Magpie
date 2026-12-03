@@ -95,6 +95,26 @@ def gguf_info(path: str) -> dict:
     size = sum(_fsize(f) for f in glob.glob(re.sub(r"-\d+-of-(\d+)\.gguf$", r"-*-of-\1.gguf", path))) or _fsize(path)
     return {"general.architecture": arch, "file_type": FILE_TYPES.get(r.fields.get("general.file_type"), r.fields.get("general.file_type")), "block_count": layers, "kv_layers": kv_layers, "mtp": any(".nextn." in t["name"] for t in r.tensors), "nextn_layers": g("nextn_predict_layers"), "head_count": heads, "head_count_kv": kvh, "embedding_length": emb, "context_length": g("context_length"), "pooling_type": g("pooling_type"), "kv_bytes_per_token_f16": 2 * kv_sum * hd * 2 if kv_sum and hd else None, "params_b": round(n_params / 1e9, 2), "experts": g("expert_count"), "experts_used": g("expert_used_count"), "bpw": round(size * 8 / n_params, 2) if n_params else None}
 
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")   # the portal's reasoning levels, least to most: every model is sent its own word for the nearest one
+_EFFORT_WORDS = (re.compile(r"""reasoning_effort\s*(?:==|!=)\s*["']([\w-]+)["']"""), re.compile(r"""["']([\w-]+)["']\s*(?:==|!=)\s*reasoning_effort"""), re.compile(r"""reasoning_effort\s*\|\s*default\(\s*["']([\w-]+)["']"""), re.compile(r"""set\s+reasoning_effort\s*=\s*["']([\w-]+)["']"""), re.compile(r"""reasoning_effort\s+(?:not\s+)?in\s*[\[(]([^\])]*)"""))
+
+@lru_cache(maxsize=64)
+def _template_efforts(path: str, mtime: float) -> tuple:
+    """The reasoning levels a model's chat template names (compared with reasoning_effort, or its default), lower-cased, in the order written; () when the template takes no level."""
+    t = str(Reader(path).fields.get("tokenizer.chat_template") or "")
+    return tuple(dict.fromkeys(w.lower() for rx in _EFFORT_WORDS for m in rx.finditer(t) for w in (re.findall(r"""["']([\w-]+)["']""", m.group(1)) if rx is _EFFORT_WORDS[-1] else [m.group(1)])))
+
+def effort_levels(m: dict) -> tuple: return _template_efforts(m["path"], os.path.getmtime(m["path"])) if str(m.get("path", "")).endswith(".gguf") else ()
+
+def effort_for(m: dict, asked: str):
+    """The model's own word for a portal reasoning level: this model's setting first (llama.models.[name].effort: {level: its word}), then the level itself when its template names it, else the template's level nearest on the portal's ladder; None (not sent) when the template takes no level or none of its words can be placed on the ladder."""
+    if not asked: return None
+    if own := (_own(m).get("effort") or {}).get(asked): return own
+    words = effort_levels(m)
+    if asked in words or not words or asked == "none": return asked if asked in words else None   # "none" the template does not name: nothing sent (Thinking off stops reasoning)
+    ranked = [w for w in words if w in EFFORTS]
+    return min(ranked, key=lambda w: abs(EFFORTS.index(w) - EFFORTS.index(asked))) if ranked and asked in EFFORTS else None
+
 def model_meta_sync(m: dict) -> dict:
     try: return gguf_info(m["path"])
     except Exception as e: return {"error": str(e)}
@@ -197,7 +217,7 @@ def tags_entry(m: dict) -> dict:
 
 # --- Crash classification ---
 
-def standby() -> list: return [{**tags_entry(m), "capabilities": _caps(m), "vision": vision_facts(m), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]   # what this module serves, listed while it is off (reads files only)
+def standby() -> list: return [{**tags_entry(m), "capabilities": _caps(m), "vision": vision_facts(m), "reasoning_levels": list(effort_levels(m)), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]   # what this module serves, listed while it is off (reads files only)
 
 def _oom_kills() -> int:
     """This container's OOM-kill counter (cgroup v2), by any OOM killer. -1 where unavailable."""
@@ -669,7 +689,7 @@ class LlamaAdapter(Adapter):
         for attempt in range(3):
             got = False
             try:
-                gen = oai.chat_events(sv.client(), body, CHAT, extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, extra, stall, seen)
+                gen = oai.chat_events(sv.client(), {**body, "reasoning_effort": effort_for(sv.model, body.get("reasoning_effort"))}, CHAT, extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, extra, stall, seen)   # a portal level in the model's own word
                 async for ev in gen:
                     if ev["type"] in ("text", "thinking", "tool_calls"): got = True
                     if ev["type"] == "usage": _log_stats(job.capability, name, ev)

@@ -461,8 +461,9 @@ def _holder(kind: str, name: str):
 
 @router.get("/info/{name}")
 async def info(request, name: str):
-    """Never starts anything."""
-    return await _holder("info", name).info(name)
+    """Never starts anything. A dict answer also names the program that gave it ("_program"), so the portal can tie what it lists (voices) to that program's assets."""
+    got = await (a := _holder("info", name)).info(name)
+    return {**got, "_program": a.name} if isinstance(got, dict) else got
 
 @router.post("/act/{name}", scope="infer")
 async def act(request, name: str):
