@@ -8,7 +8,7 @@ modules/ ships with the code; node.json "module_dirs" adds more. "always": true 
 The capability registry answers "who can do this, for this model" - the only question the portal needs answered."""
 import sys, json, time, types, inspect, importlib
 from pathlib import Path
-from core import settings, hardware, journal, jobs, drivers, services
+from core import settings, hardware, journal, jobs, drivers, services, contract
 from core.adapters import WorkerAdapter
 
 ALL: dict = {}        # name -> {"dir", "spec", "active", "error"}
@@ -34,13 +34,13 @@ class Ctx:
 def discover():
     for root in [settings.HOME / "modules", *[Path(p) for p in settings.owner("module_dirs", [])]]:
         for f in sorted(root.glob("*/module.json")):
-            spec = json.loads(f.read_text())
-            ALL[spec.get("name", f.parent.name)] = {"dir": f.parent, "spec": spec, "active": False, "error": ""}
-    for name, m in ALL.items(): settings.add_defaults(name, m["spec"].get("defaults", {}))
+            ALL[spec.get("name", f.parent.name)] = {"dir": f.parent, "spec": json.loads(f.read_text()), "active": False, "error": ""}
+    for name, m in ALL.items():
+        settings.add_defaults(name, m["spec"].get("defaults", {}))
+        if isinstance(m["spec"].get("contract"), dict):
+            for cap, entry in m["spec"]["contract"].items(): contract.add(cap, entry)
 
-def wanted() -> list:
-    """What should be active: what needs nothing, what the owner lists, and what was activated here before."""
-    return list(dict.fromkeys([*(n for n, m in ALL.items() if m["spec"].get("always")), *settings.owner("modules", []), *(json.loads(_active_path().read_text()) if _active_path().exists() else [])]))
+def wanted() -> list: return list(dict.fromkeys([*(n for n, m in ALL.items() if m["spec"].get("always")), *settings.owner("modules", []), *(json.loads(_active_path().read_text()) if _active_path().exists() else [])])) # What should be active: what needs nothing, what the owner lists, and what was activated here before.
 
 def _ready(name: str) -> bool: return not ALL[name]["spec"].get("drivers") or bool(drivers.state(name)) or drivers.adopt(name, ALL[name]["spec"])
 

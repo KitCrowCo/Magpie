@@ -33,7 +33,15 @@ def focus(model: str, service: str, by: str, on: bool = True):
     if on:
         FOCUS[model] = {"by": by, "since": time.time()}
         if service in LEASES: LEASES[service].update(stay=kept(service, model), keep=True)
-        return
+        return   
+    else:
+        for k in [k for k, v in list(FOCUS.items()) if (not model or k == model) and (not by or v.get("by") == by)]:
+            FOCUS.pop(k, None)
+        for name, l in LEASES.items():
+            m = l.get("model") or ""
+            still_focused = m in FOCUS
+            l["stay"] = still_focused
+            l["keep"] = still_focused or kept(name, m)   
     FOCUS.pop(model, None)
     for ls in LEASES.values():
         if str(ls.get("stay", "")).startswith("the focus of") and not FOCUS: ls.update(stay="", keep=False)

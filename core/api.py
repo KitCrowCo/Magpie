@@ -490,7 +490,7 @@ async def service_log(request, name: str):
 @router.post("/warm")
 async def warm_for(request: Request):
     """{"capability", "model", "body"}: the program (and model) a request for that capability would use, brought up now through the scheduler and kept as any loaded work is: {"seconds", "how"}. The next request does not wait for the start."""
-    b, t0 = await request.json(), time.time()
+    b, t0 = await json_body(request), time.time()
     if not (a := modules.resolve(b["capability"], b.get("model") or "")): raise HTTPException(status_code=404, detail=f"""nothing active here does {b["capability"]} with {b.get("model") or "its default"}""")
     body = b.get("body") or {}
     job = jobs.submit(jobs.Job("warm", a, {**body, "model": b.get("model") or ""}, model=b.get("model") or "", session=body.get("cache_session") or "default"))
@@ -502,7 +502,7 @@ async def warm_for(request: Request):
 @router.post("/warm/let_go")
 async def warm_let_go(request: Request):
     """{"model"} (or none: every focus): no longer held; it gives way and stops when idle as any loaded work does."""
-    b = await request.json()
+    b = await json_body(request)
     for m in ([b["model"]] if b.get("model") else list(budget.FOCUS)): budget.focus(m, "", "", on=False)
     return {"held": list(budget.FOCUS)}
 
