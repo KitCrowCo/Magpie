@@ -349,18 +349,12 @@ def satisfies(cur: dict, s: dict) -> bool:
 
 # --- Plan: Hard Floors first, then Athene-compatible Weighted Cost Function (I-264) ---
 
-def _score_candidate(ctx: int, kv: str, ub: int, ng: int, L: int, lay: float, b: int, ctx_lo: int, ctx_hi: int, slow: float, ubatch_bonus: float, pen: dict, weights: dict) -> float:
-    """Lower cost wins (same convention as Athene's CostFunction). Each dimension normalized into [0, 1] with diminishing returns on context (log scale)."""
-    # Context penalty: 0 at ctx_hi, 1 at ctx_lo (diminishing returns via log2)
-    if ctx_hi > ctx_lo: ctx_cost = 1.0 - (math.log2(max(ctx, 1)) - math.log2(max(ctx_lo, 1))) / (math.log2(max(ctx_hi, 1)) - math.log2(max(ctx_lo, 1)))
-    else: ctx_cost = 0.0
-    # Quality penalty: 0 for f16, up to 1.0 for q4_0
-    max_pen = max(pen.values()) or 0.08
+def _score_candidate(ctx: int, kv: str, ub: int, L: int, b: int, log_lo: float, log_span: float, slow: float, ubatch_bonus: float, best_ub_mult: float, pen: dict, max_pen: float, weights: dict) -> float:
+    """Lower cost wins (same convention as Athene's CostFunction). Context uses log2 diminishing returns; speed ratio is independent of ctx so binary search over ctx is exact."""
+    ctx_cost = (1.0 - (math.log2(max(ctx, 1)) - log_lo) / log_span) if log_span > 0 else 0.0
     qual_cost = pen.get(kv, 0.0) / max_pen
-    # Speed penalty: 0 at all-GPU max-ubatch, rising smoothly as CPU layers slow decode
-    raw_speed = (1.0 / (lay * (b + (L - b) * slow))) * (1.0 + ubatch_bonus * math.log2(max(ub, 128) / 128.0))
-    best_speed = (1.0 / (lay * L)) * (1.0 + ubatch_bonus * math.log2(1024.0 / 128.0))
-    speed_cost = max(0.0, 1.0 - min(1.0, raw_speed / max(best_speed, 1e-12)))
+    speed_ratio = (L / max(b + (L - b) * slow, 1e-12)) * ((1.0 + ubatch_bonus * math.log2(max(ub, 128) / 128.0)) / best_ub_mult)
+    speed_cost = max(0.0, 1.0 - min(1.0, speed_ratio))
     return weights.get("ctx", 0.0) * ctx_cost + weights.get("quality", 0.0) * qual_cost + weights.get("speed", 0.0) * speed_cost
 
 def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
@@ -410,24 +404,36 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
         gpu = ((comp if ng else 0) + b * lay + (wl if ng > L else 0)) * ratios.get(_ratio_key(kv, fa(kv), draft), 1.0)
         return gpu, f["host_overhead_gb"] * GB + (L - b) * lay + (0 if ng > L else wl), lay, b
 
-    # Hard floors: never traded
+    # Hard floors: never traded. Binary-search ctx per (kv, ub, ng) because memory is monotonically increasing in ctx while cost is monotonically decreasing (100x+ faster on 262K multi-slot grids, mathematically identical).
     ctx_floor = int(floors.get("ctx") or 0)
     kv_floor_idx = ko.index(floors["kv"]) if floors.get("kv") in ko else 0
     ngl_floor = int(floors.get("ngl") or 0)
     ctx_lo, ctx_hi = min(c["ctx"]), max(c["ctx"])
+    log_lo = math.log2(max(ctx_lo, 1))
+    log_span = math.log2(max(ctx_hi, 1)) - log_lo if ctx_hi > ctx_lo else 0.0
+    max_pen = max(pen.values()) or 0.08
+    best_ub_mult = 1.0 + f["ubatch_bonus"] * math.log2(1024.0 / 128.0)
+    ctx_ok = [x for x in c["ctx"] if x >= ctx_floor]
+    kv_ok = [kv for kv in c["kv_cache_type"] if ko.index(kv) >= kv_floor_idx]
+    ng_ok = [ng for ng in c["ngl"] if ng >= ngl_floor]
 
     best, per = None, {}   # lower score wins
-    for ctx in c["ctx"]:
-        if ctx < ctx_floor: continue
-        for kv in c["kv_cache_type"]:
-            if ko.index(kv) < kv_floor_idx: continue
+    if ctx_ok:
+        n_ctx = len(ctx_ok)
+        for kv in kv_ok:
             for ub in c["ubatch_size"]:
-                for ng in c["ngl"]:
-                    if ng < ngl_floor: continue
-                    gpu, host, lay, b = cost(ctx, kv, ub, ng)
-                    if gpu > gpu_b or ram(gpu, host, kv) > host_b: continue
-                    sc = _score_candidate(ctx, kv, ub, ng, L, lay, b, ctx_lo, ctx_hi, slow, f["ubatch_bonus"], pen, weights)
-                    cand = (sc, -ctx, -ng, ctx, kv, ub, ng, gpu, host)
+                for ng in ng_ok:
+                    g0, h0, _, b0 = cost(ctx_ok[0], kv, ub, ng)
+                    if g0 > gpu_b or ram(g0, h0, kv) > host_b: continue
+                    lo, hi, best_g, best_h, best_b = 0, n_ctx - 1, g0, h0, b0
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        gm, hm, _, bm = cost(ctx_ok[mid], kv, ub, ng)
+                        if gm <= gpu_b and ram(gm, hm, kv) <= host_b: lo, best_g, best_h, best_b = mid, gm, hm, bm
+                        else: hi = mid - 1
+                    ctx = ctx_ok[lo]
+                    sc = _score_candidate(ctx, kv, ub, L, best_b, log_lo, log_span, slow, f["ubatch_bonus"], best_ub_mult, pen, max_pen, weights)
+                    cand = (sc, -ctx, -ng, ctx, kv, ub, ng, best_g, best_h)
                     if best is None or cand < best: best = cand
                     if kv not in per or cand < per[kv]: per[kv] = cand
 

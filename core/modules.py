@@ -34,7 +34,8 @@ class Ctx:
 def discover():
     for root in [settings.HOME / "modules", *[Path(p) for p in settings.owner("module_dirs", [])]]:
         for f in sorted(root.glob("*/module.json")):
-            ALL[spec.get("name", f.parent.name)] = {"dir": f.parent, "spec": json.loads(f.read_text()), "active": False, "error": ""}
+            spec = json.loads(f.read_text())
+            ALL[spec.get("name", f.parent.name)] = {"dir": f.parent, "spec": spec, "active": False, "error": ""}
     for name, m in ALL.items():
         settings.add_defaults(name, m["spec"].get("defaults", {}))
         if isinstance(m["spec"].get("contract"), dict):
