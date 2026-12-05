@@ -1,5 +1,5 @@
 {
- "doc": "Node facts, floors, weighted cost-function goals, fit constants and experiments for the Magpie llama planner (I-264). Rules apply in file order (general first, later rules override key by key; args/drop accumulate).",
+ "doc": "Node facts, floors, weighted cost-function goals, fit constants and experiments for the Magpie llama planner (I-264 / Bundle 135). GPU/GTT ceiling is probed from the actual driver (llama-server --list-devices + sysfs TTM/GTT) rather than guessed via static gtt_ram_cap.",
  "vendors": {
   "0x1002": "amd",
   "0x10de": "nvidia",
@@ -458,8 +458,7 @@
     "GGML_CUDA_ENABLE_UNIFIED_MEMORY": "1"
    },
    "fit": {
-    "gtt_frac": 0.8,
-    "gtt_ram_cap": 0.8
+    "gtt_frac": 0.8
    }
   },
   {
@@ -474,8 +473,7 @@
     "GGML_CUDA_ENABLE_UNIFIED_MEMORY": "1"
    },
    "fit": {
-    "gtt_frac": 0.8,
-    "gtt_ram_cap": 0.5
+    "gtt_frac": 0.8
    }
   },
   {
@@ -610,8 +608,7 @@
    ],
    "fit": {
     "gpu_frac": 0.92,
-    "gtt_frac": 0.8,
-    "gtt_ram_cap": 0.5
+    "gtt_frac": 0.8
    }
   },
   {

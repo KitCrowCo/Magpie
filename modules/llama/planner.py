@@ -79,7 +79,7 @@ def _probe(rules: dict) -> dict:
     metrics = {"vram_gb": (gpu["vram"] if gpu else 0) / GB, "ram_gb": mem["MemTotal"] / GB}
     if gpu: tags |= {d["tag"] for d in rules.get("derived_tags", []) if metrics[d["metric"]] >= d.get("ge", -1) and metrics[d["metric"]] < d.get("lt", 1e12)}
     if os.getenv("LLAMA_NODE_TAGS"): tags = {t for t in os.getenv("LLAMA_NODE_TAGS").lower().split(",") if t}
-    return {"tags": sorted(tags | _extra_tags()), "backend": backend, "vendor": vend, "device": gpu["device"] if gpu else None, "apu": apu, "gfx": gfx, "vram": gpu["vram"] if gpu else 0, "gtt": gpu["gtt"] if gpu else 0, "ttm_limit": int(_read("/sys/module/ttm/parameters/pages_limit", "0") or 0) * 4096, "mem_total": mem["MemTotal"], "mem_avail": mem["MemAvailable"], "ram_mts": _ram_speed(), "cpu": cpu.get("model name") or cpu.get("Model", ""), "cores": len(ids) if ids != {("", "")} else os.cpu_count(), "threads": os.cpu_count(), "avx2": "avx2" in flags, "avx512": "avx512f" in flags, "kernel_cmdline": _read("/proc/cmdline"), "disk_free": shutil.disk_usage(settings.DATA).free}
+    return {"tags": sorted(tags | _extra_tags()), "backend": backend, "vendor": vend, "device": gpu["device"] if gpu else None, "apu": apu, "gfx": gfx, "vram": gpu["vram"] if gpu else 0, "gtt": gpu["gtt"] if gpu else 0, "ttm_limit": int(_read("/sys/module/ttm/parameters/pages_limit") or _read("/sys/module/amdttm/parameters/pages_limit") or "0") * 4096, "mem_total": mem["MemTotal"], "mem_avail": mem["MemAvailable"], "ram_mts": _ram_speed(), "cpu": cpu.get("model name") or cpu.get("Model", ""), "cores": len(ids) if ids != {("", "")} else os.cpu_count(), "threads": os.cpu_count(), "avx2": "avx2" in flags, "avx512": "avx512f" in flags, "kernel_cmdline": _read("/proc/cmdline"), "disk_free": shutil.disk_usage(settings.DATA).free}
 
 def info(refresh: bool = False) -> dict:
     global _INFO
@@ -89,7 +89,7 @@ def info(refresh: bool = False) -> dict:
 def gpu_free_gb(ram_avail_gb: float = None):
     cards = [d for d in glob.glob("/sys/class/drm/card[0-9]/device") if _read(f"{d}/vendor") == "0x1002" and os.path.exists(f"{d}/mem_info_gtt_total")]
     if not cards: return None
-    ttm = int(_read("/sys/module/ttm/parameters/pages_limit", "0") or 0) * 4096
+    ttm = int(_read("/sys/module/ttm/parameters/pages_limit") or _read("/sys/module/amdttm/parameters/pages_limit") or "0") * 4096
     return round(sum(int(_read(f"{d}/mem_info_vram_total", "0")) - int(_read(f"{d}/mem_info_vram_used", "0")) + min(max(0, min(int(_read(f"{d}/mem_info_gtt_total", "0")), ttm or 1 << 62) - int(_read(f"{d}/mem_info_gtt_used", "0"))), 1 << 62 if ram_avail_gb is None else max(0.0, ram_avail_gb) * GB) for d in cards) / GB, 2)
 
 def gpu_room(gb): GPU_ROOM.update(gb=gb)
@@ -101,6 +101,42 @@ def node_env() -> dict:
     rules = load_rules()
     cfg = _merge(rules["rules"], set(info()["tags"]), set(enabled_experiments(rules, resolve_constraints(rules, {}).get("experiments", []))))
     return {k: os.environ.get(k, v) for k, v in cfg["env"].items() if v is not None}
+
+# --- Real GPU Allocatable Ceiling Probe (replaces static gtt_ram_cap guessing) ---
+
+_DEV_LINE = re.compile(r"\b(?:Vulkan|ROCm|HIP|CUDA|Metal|SYCL)\d+\s*:.*\((\d+)\s*MiB(?:,\s*(\d+)\s*MiB\s*free)?\)", re.I)
+
+def probe_gpu_heap(server_bin: str = "") -> dict:
+    """Probes the actual GPU-allocatable memory ceiling reported by llama-server --list-devices (and sysfs VRAM/GTT/TTM).
+    Caches result in _INFO and optimizer_learned.json (keyed by boot/hardware sig) so the planner uses measured driver limits instead of static guesses."""
+    inf = info()
+    res = {"total_bytes": 0, "free_bytes": 0, "source": "sysfs", "raw": ""}
+    if server_bin and Path(server_bin).exists():
+        try:
+            env = {**os.environ, **node_env()}
+            out = subprocess.run([server_bin, "--list-devices"], capture_output=True, text=True, timeout=15, env=env)
+            text = (out.stdout or "") + "\n" + (out.stderr or "")
+            matches = _DEV_LINE.findall(text)
+            if matches:
+                totals = [int(t) * 1048576 for t, _ in matches]
+                frees = [int(fr) * 1048576 for _, fr in matches if fr]
+                res.update(total_bytes=max(totals), free_bytes=max(frees) if frees else max(totals), source="llama-server --list-devices", raw=text.strip()[:400])
+        except (OSError, subprocess.SubprocessError) as e:
+            res["error"] = str(e)
+    if res["total_bytes"]:
+        inf["probed_gpu_bytes"] = res["total_bytes"]
+        inf["probed_gpu_source"] = res["source"]
+        d = _db()
+        d["_gpu_probe"] = {**res, "boot": _boot(), "at": time.strftime("%Y-%m-%d %H:%M")}
+        _save(d)
+    else:
+        saved = _db().get("_gpu_probe") or {}
+        if saved.get("boot") == _boot() and saved.get("total_bytes"):
+            inf["probed_gpu_bytes"] = int(saved["total_bytes"])
+            inf["probed_gpu_source"] = saved.get("source", "cached")
+            res = saved
+    return res
+
 
 # --- GPU Kernels ---
 
@@ -350,9 +386,9 @@ def satisfies(cur: dict, s: dict) -> bool:
 # --- Plan: Hard Floors first, then Athene-compatible Weighted Cost Function (I-264) ---
 
 def _score_candidate(ctx: int, kv: str, ub: int, L: int, b: int, log_lo: float, log_span: float, slow: float, ubatch_bonus: float, best_ub_mult: float, pen: dict, max_pen: float, weights: dict) -> float:
-    """Lower cost wins (same convention as Athene's CostFunction). Context uses log2 diminishing returns; speed ratio is independent of ctx so binary search over ctx is exact."""
+    """Lower cost wins (same convention as Athene's CostFunction). Context uses log2 diminishing returns; KV quality loss stays on its true fractional scale (so q8_0's 0.01 loss never outweighs kicking transformer layers onto CPU)."""
     ctx_cost = (1.0 - (math.log2(max(ctx, 1)) - log_lo) / log_span) if log_span > 0 else 0.0
-    qual_cost = pen.get(kv, 0.0) / max_pen
+    qual_cost = pen.get(kv, 0.0) * 4.0
     speed_ratio = (L / max(b + (L - b) * slow, 1e-12)) * ((1.0 + ubatch_bonus * math.log2(max(ub, 128) / 128.0)) / best_ub_mult)
     speed_cost = max(0.0, 1.0 - min(1.0, speed_ratio))
     return weights.get("ctx", 0.0) * ctx_cost + weights.get("quality", 0.0) * qual_cost + weights.get("speed", 0.0) * speed_cost
@@ -367,14 +403,23 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
 
     share = 1 / max(C["models_expected"], 1)
     vram_b = inf["vram"] * f["gpu_frac"] * share
-    gtt_eff = min(inf["gtt"], inf.get("ttm_limit") or inf["gtt"], f.get("gtt_ram_cap", 1.0) * inf["mem_total"])
-    gpu_b, host_b = vram_b + gtt_eff * f["gtt_frac"] * share, (inf["mem_total"] - C["reserve_gb"] * GB) * share
+    host_b = (inf["mem_total"] - C["reserve_gb"] * GB) * share
+    probed = int(inf.get("probed_gpu_bytes") or 0)
+    if probed and (f["gpu_frac"] or f["gtt_frac"]):
+        # Use actual driver-probed allocatable GPU ceiling (capped by host_b + vram_b on unified APUs so OS reserve stays protected)
+        gpu_b = min(probed * f.get("gpu_frac", 0.92), host_b + vram_b) * share
+        out["notes"].append(f"""GPU ceiling probed ({probed / GB:.1f} GB via {inf.get("probed_gpu_source", "probe")})""")
+    else:
+        gtt_cap = f.get("gtt_ram_cap")
+        gtt_eff = min(inf["gtt"], inf.get("ttm_limit") or inf["gtt"], (gtt_cap * inf["mem_total"]) if gtt_cap else inf["mem_total"])
+        gpu_b = min(vram_b + gtt_eff * f["gtt_frac"] * share, host_b + vram_b)
     if EXTERNAL["gpu_gb"] or EXTERNAL["ram_gb"]:
         gpu_b, host_b, vram_b = max(0.0, gpu_b - EXTERNAL["gpu_gb"] * GB), max(0.0, host_b - EXTERNAL["ram_gb"] * GB), min(vram_b, max(0.0, gpu_b - EXTERNAL["gpu_gb"] * GB))
         out["notes"].append(f"""budgets reduced by {EXTERNAL["gpu_gb"]} GB GPU and {EXTERNAL["ram_gb"]} GB RAM held by {EXTERNAL["why"]}""")
     if C.get("budget_gb"):
-        scale = min(1.0, C["budget_gb"] * GB / max(host_b + vram_b, 1))
-        gpu_b, host_b, vram_b = gpu_b * scale, host_b * scale, vram_b * scale
+        # Cap total host RAM without double-taxing gpu_b below what still fits in host_b + vram_b
+        host_b = min(host_b, C["budget_gb"] * GB)
+        gpu_b = min(gpu_b, host_b + vram_b)
     if not f.get("unified") and GPU_ROOM["gb"] is not None and GPU_ROOM["gb"] * GB < gpu_b:
         gpu_b = max(0.0, GPU_ROOM["gb"] * GB); vram_b = min(vram_b, gpu_b)
         out["notes"].append(f"""GPU budget {GPU_ROOM["gb"]:.1f} GB: what the GPU has free now""")
@@ -477,13 +522,16 @@ def experiments_status(listed: list = None) -> dict:
     on = enabled_experiments(rules, listed if listed is not None else resolve_constraints(rules, {}).get("experiments", []))
     return {"enabled": on, "how": "env LLAMA_EXPERIMENTS=name,-name (or request constraints.experiments)", "registry": rules.get("experiments", {})}
 
-async def startup(models: list):
-    """Probes node hardware, indexes models, writes node_profile.json, and checks GPU kernel targets."""
+async def startup(models: list, server_bin: str = ""):
+    """Probes node hardware (including real GPU allocatable ceiling via llama-server --list-devices), indexes models, writes node_profile.json, and checks GPU kernel targets."""
     global _MODELS
     rules = load_rules()
     if str(os.getenv("LLAMA_OPTIMIZE") or rules["constraints"]["mode"]["default"]).upper() == "OFF":
         print("[OPT] startup: LLAMA_OPTIMIZE=OFF - optimizer disabled"); return
     inf = info(True); exps = enabled_experiments(rules, resolve_constraints(rules, {}).get("experiments", []))
+    probe = probe_gpu_heap(server_bin)
+    if probe.get("total_bytes"):
+        print(f"""[OPT] GPU allocatable heap probed: {probe["total_bytes"] / GB:.1f} GB ({probe["source"]})""", flush=True)
     cfg = _merge(rules["rules"], set(inf["tags"]), set(exps))
     _MODELS = [{"name": m["name"], "size_gb": round(m["size"] / GB, 1), "arch": m["meta"].get("general.architecture"), "layers": m["meta"].get("block_count"), "kv_layers": m["meta"].get("kv_layers"), "ctx_train": m["meta"].get("context_length"), "params_b": m["meta"].get("params_b"), "bpw": m["meta"].get("bpw"), "file_type": m["meta"].get("file_type"), "tags": sorted(model_tags(m["meta"]))} for m in models]
     env = {k: os.environ.get(k) for k in rules["report_env"]}
