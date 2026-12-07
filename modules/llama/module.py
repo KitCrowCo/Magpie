@@ -707,19 +707,23 @@ class LlamaAdapter(Adapter):
         return {"model": job.model, "embeddings": [e["embedding"] for e in sorted(d["data"], key=lambda e: e["index"])], "prompt_eval_count": (d.get("usage") or {}).get("prompt_tokens")}
 
     async def _decide(self, job, sv) -> dict:
-        """System One decision call: tries native single-pass /v1/systemone (Kev / Jev pointer-head models) first, falling back to grammar-constrained /v1/chat/completions."""
+        """System One decision call: uses native single-pass POST /v1/systemone (llama.cpp PR #29818: Kev-4B, Kev-9B, OpenJev) first, falling back to grammar-constrained /v1/chat/completions for standard chat models."""
         b, t0 = job.body, time.time()
-        choices = [str(c) for c in (b.get("choices") or [])]
+        raw_choices = b.get("choices") or b.get("criteria") or []
+        criteria = {str(k): (str(v) if v is not None else None) for k, v in raw_choices.items()} if isinstance(raw_choices, dict) else {str(c): (str((b.get("criteria") or {}).get(c)) if isinstance(b.get("criteria"), dict) and (b.get("criteria") or {}).get(c) else None) for c in raw_choices}
+        choices = list(criteria.keys())
         if not choices: raise HTTPException(status_code=400, detail="decide needs choices")
-        msgs = b.get("messages") or [*([{"role": "system", "content": b["system"]}] if b.get("system") else []), {"role": "user", "content": str(b.get("input") or "")}]
+        state = b.get("state") if b.get("state") is not None else (b.get("messages") or str(b.get("input") or ""))
+        instructions = str(b.get("instructions") or b.get("system") or "Select the best matching option for the state.")
         try:
-            rs = await sv.client().post("/v1/systemone", json={"messages": oai.coalesce(msgs), "choices": choices})
+            rs = await sv.client().post("/v1/systemone", json={"state": state, "questions": {"q": {"type": "choice", "instructions": instructions, "criteria": criteria}}})
             if rs.status_code == 200:
-                d = rs.json()
-                ch = d.get("choice") or (choices[int(d["index"])] if d.get("index") is not None else "")
-                if ch: return {"choice": str(ch), "probs": d.get("probs") or d.get("probabilities"), "ms": round((time.time() - t0) * 1000), "model": job.model, "mode": "systemone"}
+                ans = ((rs.json().get("answers") or {}).get("q") or {})
+                if (ch := ans.get("choice")):
+                    return {"choice": str(ch), "probabilities": ans.get("probabilities"), "confidence": ans.get("confidence"), "ms": round((time.time() - t0) * 1000), "model": job.model, "mode": "systemone"}
         except Exception:
             pass
+        msgs = b.get("messages") or [*([{"role": "system", "content": instructions}] if instructions else []), {"role": "user", "content": str(b.get("input") or state)}]
         r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(msgs), "stream": False, "temperature": 0, "n_predict": int(b.get("max_tokens", 32)), "reasoning_budget": 0, "grammar": "root ::= " + " | ".join(json.dumps(c) for c in choices)})
         if r.status_code != 200: raise HTTPException(status_code=r.status_code, detail=r.text)
         return {"choice": ((r.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip(), "ms": round((time.time() - t0) * 1000), "model": job.model, "mode": "grammar"}
