@@ -405,7 +405,7 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
     vram_b = inf["vram"] * f["gpu_frac"] * share
     host_b = (inf["mem_total"] - C["reserve_gb"] * GB) * share
     probed = int(inf.get("probed_gpu_bytes") or 0)
-    if probed and (f["gpu_frac"] or f["gtt_frac"]):
+    if probed and (f["gpu_frac"] or f["gtt_frac"]) and (not inf.get("apu") or probed > inf["vram"] * 1.1):
         # Use actual driver-probed allocatable GPU ceiling (capped by host_b + vram_b on unified APUs so OS reserve stays protected)
         gpu_b = min(probed * f.get("gpu_frac", 0.92), host_b + vram_b) * share
         out["notes"].append(f"""GPU ceiling probed ({probed / GB:.1f} GB via {inf.get("probed_gpu_source", "probe")})""")

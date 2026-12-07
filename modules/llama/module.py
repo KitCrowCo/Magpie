@@ -414,6 +414,28 @@ class MainServer(Service):
 
     def slots_plan(self, model: dict, meta: dict, body: dict, most: int = 0, fresh: bool = True) -> tuple:
         o = {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}
+        # Portal Server override: enact Portal's explicit (parallel, num_ctx, ngl, kv_cache_type) directly instead of overriding with local auto_fit.
+        if o.get("portal_plan"):
+            want_n = max(1, int(o.get("parallel") or 1))
+            per_ctx = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // want_n) or 32768
+            ram, gpu = (0.0, 0.0) if body.get("_empty") else budget.held_by_others(self.name)
+            optim.reserve_external(gpu, ram, "other services on this node")
+            room = budget.can_free(services.REG, self.name, alone=bool(body.get("_empty")))
+            # Enact Portal's plan, gracefully stepping down slots/kv if live RAM is tighter than Portal's snapshot
+            want_kv = o.get("kv_cache_type") or "q8_0"
+            kv_tries = [want_kv] + (["q8_0"] if want_kv in ("f16", "bf16") else [])
+            best_res = None
+            for kv_try in kv_tries:
+                for n_try in range(want_n, 0, -1):
+                    tot = per_ctx * n_try
+                    enacted_opts = {**o, "num_ctx": tot, "kv_cache_type": kv_try, "firm": ["ctx", "kv_cache_type"]}
+                    enacted = {**body, "options": enacted_opts}
+                    s = optim.setup(meta, {**enacted, **enacted_opts, "_slots": n_try, "_ram_room_gb": room}, model["name"])
+                    pl = optim.plan(model["size"], meta, s, model["name"])
+                    best_res = (n_try, s, pl)
+                    if pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= room:
+                        return best_res
+            return best_res
         asked, most = _asked_ctx(body), most or parallel(model)
         if asked and "ctx" in optim.firm_params(optim.load_rules(), o):
             if (n := int(o.get("parallel") or 0)): return n, *self.budget_plan(model, meta, body, n)
@@ -440,9 +462,15 @@ class MainServer(Service):
 
     def satisfied(self, model: dict, body: dict) -> bool:
         if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(held_loras(body)[0]) and self.mmproj == _proj_used(model)): return False
+        o = body.get("options") if isinstance(body.get("options"), dict) else {}
+        if o.get("portal_plan"):
+            want_n = max(1, int(o.get("parallel") or 1))
+            want_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // want_n)
+            have_per = int((self.plan.get("params") or {}).get("ctx") or 0) // max(1, self.slots)
+            return self.slots >= want_n and (not want_per or have_per >= want_per)
         if parallel(model) > self.most: return False
         body = _scaled(body, self.slots)
-        return optim.satisfies(self.plan, optim.setup(model_meta_sync(model), {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": self.slots}, model["name"]))
+        return optim.satisfies(self.plan, optim.setup(model_meta_sync(model), {**body, **o, "_slots": self.slots}, model["name"]))
 
     async def before_stop(self):
         if self.slots > 1: return
@@ -454,7 +482,7 @@ class MainServer(Service):
         if absent: print(f"""[LLAMA] LoRA(s) not on this machine, loaded without them: {", ".join(absent)} (place them in {lora_dir()})""", flush=True)
         async with self.lock:
             room = budget.can_free(services.REG, self.name, alone=False)
-            if str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(model["name"]): print(f"""[OPT] requests at once that fit for {model["name"]}: {(await asyncio.to_thread(auto_fit, model, meta, body, True, room))[0]} - not more: {AUTO_WHY.get(model["name"], "")}""", flush=True)
+            if not opt(body, "portal_plan") and str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(model["name"]): print(f"""[OPT] requests at once that fit for {model["name"]}: {(await asyncio.to_thread(auto_fit, model, meta, body, True, room))[0]} - not more: {AUTO_WHY.get(model["name"], "")}""", flush=True)
             n, s, plan = self.slots_plan(model, meta, body)
             p, asked = plan["params"], _asked_ctx(body)
             self.window = _per_slot(body)
@@ -467,7 +495,7 @@ class MainServer(Service):
             o = body.get("options") if isinstance(body.get("options"), dict) else {}
             if o.get("draft_model") and not os.path.isabs(o["draft_model"]) and os.path.exists(os.path.join(local_dir(), o["draft_model"])): o["draft_model"] = os.path.join(local_dir(), o["draft_model"])
             self.port = int(self.spec.get("port") or os.getenv("INTERNAL_LLAMA_PORT") or services.free_port())
-            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
+            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *(["-sps", "0.0"] if n > 1 else []), "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most = model, list(loras), plan, session, "starting", False, n, mm, parallel(model)
@@ -533,27 +561,40 @@ def _observed(kind: str, t0: float, session: str, res: dict) -> dict:
     journal.event(kind, session=session, seconds=round(time.time() - t0, 3), **{f: v for f, v in res.items() if v is None or isinstance(v, (str, int, float, bool))})
     return res
 
-async def ring_save(sv: MainServer, session: str) -> dict:
+async def ring_save(sv: MainServer, session: str, slot: int = 0, filename: str = "") -> dict:
     t0 = time.time()
     if not (sv.model and sv.alive()): return _observed("kv.save", t0, session, {"saved": False, "reason": "no model loaded"})
     free_gb = shutil.disk_usage(cache_dir()).free / 1e9
     if free_gb < KV_MIN_FREE_GB: return _observed("kv.save", t0, session, {"saved": False, "reason": f"free disk {free_gb:.1f} GB below KV_MIN_FREE_GB={KV_MIN_FREE_GB}"})
-    fn = _ring_file(sv, session)
-    r = await sv.client().post("/slots/0", params={"action": "save"}, json={"filename": f"tmp__{fn}"})
+    fn = os.path.basename(filename) if filename else _ring_file(sv, session)
+    sl = max(0, min(int(slot), max(0, sv.slots - 1)))
+    r = await sv.client().post(f"/slots/{sl}", params={"action": "save"}, json={"filename": f"tmp__{fn}"})
     d = r.json() if r.status_code == 200 else {}
     if not d.get("n_saved"):
         Path(cache_dir(), f"tmp__{fn}").unlink(missing_ok=True)
-        return _observed("kv.save", t0, session, {"saved": False, "reason": f"HTTP {r.status_code} or empty slot", "detail": r.text})
+        return _observed("kv.save", t0, session, {"saved": False, "reason": f"HTTP {r.status_code} or empty slot {sl}", "detail": r.text})
     os.replace(os.path.join(cache_dir(), f"tmp__{fn}"), os.path.join(cache_dir(), fn))
-    _ring_prune(keep=fn)
-    return _observed("kv.save", t0, session, {"saved": True, "file": fn, "n_saved": d["n_saved"], "bytes": d.get("n_written")})
+    if not filename: _ring_prune(keep=fn)
+    return _observed("kv.save", t0, session, {"saved": True, "slot": sl, "file": fn, "n_saved": d["n_saved"], "bytes": d.get("n_written")})
 
-async def ring_restore(sv: MainServer, session: str) -> dict:
-    t0, fn = time.time(), _ring_file(sv, session)
-    if not os.path.exists(os.path.join(cache_dir(), fn)): return _observed("kv.restore", t0, session, {"restored": False, "reason": "no saved context for this model/kv/fa/session"})
-    r = await sv.client().post("/slots/0", params={"action": "restore"}, json={"filename": fn})
+async def ring_restore(sv: MainServer, session: str, slot: int = 0, filename: str = "") -> dict:
+    t0, fn = time.time(), os.path.basename(filename) if filename else _ring_file(sv, session)
+    if not os.path.exists(os.path.join(cache_dir(), fn)): return _observed("kv.restore", t0, session, {"restored": False, "reason": f"no saved context {fn}"})
+    sl = max(0, min(int(slot), max(0, sv.slots - 1)))
+    r = await sv.client().post(f"/slots/{sl}", params={"action": "restore"}, json={"filename": fn})
     if r.status_code == 200: os.utime(os.path.join(cache_dir(), fn))
-    return _observed("kv.restore", t0, session, {"restored": r.status_code == 200, "file": fn, "detail": r.text if r.status_code != 200 else ""})
+    return _observed("kv.restore", t0, session, {"restored": r.status_code == 200, "slot": sl, "file": fn, "detail": r.text if r.status_code != 200 else ""})
+
+async def clone_slot(sv: MainServer, from_slot: int, to_slot: int) -> dict:
+    """Duplicates KV state from one slot (e.g. Slot 0 primary stream) into another slot (e.g. Slot 2 branch)."""
+    if not (sv.model and sv.alive()) or sv.slots <= 1: return {"cloned": False, "reason": "single-slot or not running"}
+    src, dst = max(0, min(int(from_slot), sv.slots - 1)), max(0, min(int(to_slot), sv.slots - 1))
+    if src == dst: return {"cloned": False, "reason": "same slot"}
+    fn = f"branch_clone_{src}_to_{dst}.bin"
+    s_res = await ring_save(sv, f"clone-{src}", slot=src, filename=fn)
+    if not s_res.get("saved"): return {"cloned": False, "reason": s_res.get("reason", "save failed")}
+    r_res = await ring_restore(sv, f"clone-{dst}", slot=dst, filename=fn)
+    return {"cloned": bool(r_res.get("restored")), "from_slot": src, "to_slot": dst, "n_saved": s_res.get("n_saved")}
 
 async def _autosave_after_idle(sv: MainServer, session: str):
     try:
@@ -587,13 +628,14 @@ class LlamaAdapter(Adapter):
         role = self._role(job)
         if role == "main":
             sv = self._main_for(m)
-            s, plan = sv.budget_plan(m, model_meta_sync(m), job.body)
+            _, _, plan = sv.slots_plan(m, model_meta_sync(m), job.body)
             est = plan.get("est") or {}
-            ram = min(float(est.get("ram_gb") or m["size"] / 1e9), budget.can_free(services.REG, sv.name))
+            ram_est = float(est.get("ram_gb") or m["size"] / 1e9)
+            ram = min(ram_est, budget.can_free(services.REG, sv.name))
             async def load(j):
                 self.main = sv
                 await sv.load(m, j.body, extract_session(j.body))
-            return {"service": sv, "est_gb": float(est.get("ram_gb") or m["size"] / 1e9), "ram_gb": ram, "gpu_gb": float(est.get("gpu_gb") or 0), "label": m["name"], "load": load}
+            return {"service": sv, "est_gb": ram, "ram_gb": ram, "gpu_gb": float(est.get("gpu_gb") or 0), "label": m["name"], "load": load}
         sv = self._role_server(role)
         async def load(j):
             sv.meta = {"model": m["name"]}
@@ -677,7 +719,16 @@ class LlamaAdapter(Adapter):
         session = extract_session(body)
         sv.session = session
         if sv.autosave and not sv.autosave.done(): sv.autosave.cancel()
-        extra, seen = {"cache_prompt": bool(opt(body, "cache_prompt", True)), "timings_per_token": True, **sv.plan.get("payload", {})}, _watch(job, sv)
+        req_slot = opt(body, "id_slot")
+        pinned_slot = max(0, min(int(req_slot), max(0, sv.slots - 1))) if req_slot not in (None, "") else None
+        clone_from = opt(body, "kv_clone_from")
+        if pinned_slot is not None and clone_from not in (None, "", -1, "-1") and int(clone_from) != pinned_slot and sv.slots > 1:
+            try: await clone_slot(sv, int(clone_from), pinned_slot)
+            except Exception as e: print(f"[KV] branch clone {clone_from}->{pinned_slot} skipped: {e}", flush=True)
+        think_off = "think" in body and (body["think"] is False or str(body["think"]).strip().lower() in ("false", "off", "none", "0", ""))
+        req_rb = opt(body, "reasoning_budget")
+        rb_extra = {"reasoning_budget": 0} if think_off else ({"reasoning_budget": int(req_rb)} if req_rb not in (None, "") else {})
+        extra, seen = {"cache_prompt": bool(opt(body, "cache_prompt", True)), "timings_per_token": True, **({"id_slot": pinned_slot} if pinned_slot is not None else {}), **rb_extra, **sv.plan.get("payload", {})}, _watch(job, sv)
         gb, ram = sv.plan.get("est", {}).get("gpu_gb", 0), sv.plan.get("est", {}).get("ram_gb", 0)
         features = sv.plan.get("features", {})
         stall = features.get("stall_s") or (INFER_TIMEOUT_S if body.get("stream") is False else None)
@@ -693,6 +744,7 @@ class LlamaAdapter(Adapter):
                     if ev["type"] == "usage": _log_stats(job.capability, name, ev)
                     if ev["type"] == "done":
                         job.record["full"], job.record["calls"] = ev.pop("_full", None), ev.pop("_calls", None)
+                    if think_off and ev.get("type") == "thinking": continue
                     yield ev
                 optim.mark(sv.plan.get("model"), "ok" if sv.alive() else "clear", gb, ram_gb=ram)
                 return
@@ -780,8 +832,25 @@ async def cache_save(request):
 @router.post("/api/cache/restore", scope="infer")
 async def cache_restore(request):
     body, sv = await json_body(request), _main()
-    if body.get("filename"): return (await sv.client().post("/slots/0", params={"action": "restore"}, json={"filename": os.path.basename(body["filename"])})).json()
-    return await ring_restore(sv, extract_session(body))
+    sl = int(body.get("slot") or 0)
+    if body.get("filename"): return await ring_restore(sv, extract_session(body), slot=sl, filename=body["filename"])
+    return await ring_restore(sv, extract_session(body), slot=sl)
+
+@router.post("/api/cache/clone", scope="infer")
+async def cache_clone(request):
+    body, sv = await json_body(request), _main()
+    return await clone_slot(sv, int(body.get("from_slot", 0)), int(body.get("to_slot", 2)))
+
+@router.post("/api/cache/core_finalize", scope="infer")
+async def cache_core_finalize(request):
+    """Pre-fills Tessa's core identity prompt on Slot 0 (1 token) and serializes it as a reusable Core KV block."""
+    body, sv = await json_body(request), _main()
+    if not (sv.model and sv.ready()): raise HTTPException(status_code=409, detail="no model loaded on llama:main to finalize core KV")
+    msgs = body.get("messages") or []
+    fn = os.path.basename(str(body.get("filename") or f"""core__{sv.model["name"]}.bin"""))
+    if msgs:
+        await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(msgs), "max_tokens": 1, "stream": False, "id_slot": 0, "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}})
+    return await ring_save(sv, "core", slot=0, filename=fn)
 
 @router.get("/api/cache/list")
 async def cache_list(request): return {"ring_size": KV_RING_SIZE, "free_gb": round(shutil.disk_usage(cache_dir()).free / 1e9, 1), "entries": ring_entries()}
