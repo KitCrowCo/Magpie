@@ -707,12 +707,22 @@ class LlamaAdapter(Adapter):
         return {"model": job.model, "embeddings": [e["embedding"] for e in sorted(d["data"], key=lambda e: e["index"])], "prompt_eval_count": (d.get("usage") or {}).get("prompt_tokens")}
 
     async def _decide(self, job, sv) -> dict:
+        """System One decision call: tries native single-pass /v1/systemone (Kev / Jev pointer-head models) first, falling back to grammar-constrained /v1/chat/completions."""
         b, t0 = job.body, time.time()
-        if not b.get("choices"): raise HTTPException(status_code=400, detail="decide needs choices")
+        choices = [str(c) for c in (b.get("choices") or [])]
+        if not choices: raise HTTPException(status_code=400, detail="decide needs choices")
         msgs = b.get("messages") or [*([{"role": "system", "content": b["system"]}] if b.get("system") else []), {"role": "user", "content": str(b.get("input") or "")}]
-        r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(msgs), "stream": False, "temperature": 0, "n_predict": int(b.get("max_tokens", 32)), "grammar": "root ::= " + " | ".join(json.dumps(str(c)) for c in b["choices"]), "chat_template_kwargs": {"enable_thinking": False}})
+        try:
+            rs = await sv.client().post("/v1/systemone", json={"messages": oai.coalesce(msgs), "choices": choices})
+            if rs.status_code == 200:
+                d = rs.json()
+                ch = d.get("choice") or (choices[int(d["index"])] if d.get("index") is not None else "")
+                if ch: return {"choice": str(ch), "probs": d.get("probs") or d.get("probabilities"), "ms": round((time.time() - t0) * 1000), "model": job.model, "mode": "systemone"}
+        except Exception:
+            pass
+        r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(msgs), "stream": False, "temperature": 0, "n_predict": int(b.get("max_tokens", 32)), "reasoning_budget": 0, "grammar": "root ::= " + " | ".join(json.dumps(c) for c in choices)})
         if r.status_code != 200: raise HTTPException(status_code=r.status_code, detail=r.text)
-        return {"choice": ((r.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip(), "ms": round((time.time() - t0) * 1000), "model": job.model}
+        return {"choice": ((r.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip(), "ms": round((time.time() - t0) * 1000), "model": job.model, "mode": "grammar"}
 
     async def _main_stream(self, job, sv):
         body, name = job.body, job.model
@@ -720,7 +730,7 @@ class LlamaAdapter(Adapter):
         sv.session = session
         if sv.autosave and not sv.autosave.done(): sv.autosave.cancel()
         req_slot = opt(body, "id_slot")
-        pinned_slot = max(0, min(int(req_slot), max(0, sv.slots - 1))) if req_slot not in (None, "") else None
+        pinned_slot = max(0, min(int(req_slot), max(0, sv.slots - 1))) if (req_slot not in (None, "") and int(req_slot) >= 0) else None
         clone_from = opt(body, "kv_clone_from")
         if pinned_slot is not None and clone_from not in (None, "", -1, "-1") and int(clone_from) != pinned_slot and sv.slots > 1:
             try: await clone_slot(sv, int(clone_from), pinned_slot)
@@ -843,14 +853,17 @@ async def cache_clone(request):
 
 @router.post("/api/cache/core_finalize", scope="infer")
 async def cache_core_finalize(request):
-    """Pre-fills Tessa's core identity prompt on Slot 0 (1 token) and serializes it as a reusable Core KV block."""
+    """Pre-fills a core or per-stream system prefix on the target slot (default Slot 1) and serializes it as a reusable KV block."""
     body, sv = await json_body(request), _main()
     if not (sv.model and sv.ready()): raise HTTPException(status_code=409, detail="no model loaded on llama:main to finalize core KV")
     msgs = body.get("messages") or []
+    sl = max(0, min(int(body.get("slot") if body.get("slot") is not None else 1), max(0, sv.slots - 1)))
     fn = os.path.basename(str(body.get("filename") or f"""core__{sv.model["name"]}.bin"""))
     if msgs:
-        await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(msgs), "max_tokens": 1, "stream": False, "id_slot": 0, "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}})
-    return await ring_save(sv, "core", slot=0, filename=fn)
+        # Append minimal user turn if only system message was given so chat templates accept it cleanly
+        prefill = list(msgs) + ([{"role": "user", "content": "."}] if all(m.get("role") == "system" for m in msgs) else [])
+        await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, "reasoning_budget": 0})
+    return await ring_save(sv, "core", slot=sl, filename=fn)
 
 @router.get("/api/cache/list")
 async def cache_list(request): return {"ring_size": KV_RING_SIZE, "free_gb": round(shutil.disk_usage(cache_dir()).free / 1e9, 1), "entries": ring_entries()}
