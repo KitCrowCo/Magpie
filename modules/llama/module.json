@@ -78,14 +78,10 @@
    "when": "runtime",
    "hint": "Default decision model"
   },
-  "roles.embed.keep": {
-   "when": "runtime",
-   "hint": "Stay up once started"
-  },
-  "roles.decide.keep": {
-   "when": "runtime",
-   "hint": "Stay up once started"
-  },
+  "roles.embed.keep": { "when": "runtime", "hint": "Stay up once started" },
+    "roles.decide.keep": { "when": "runtime", "hint": "Stay up once started" },
+    "roles.embed.args": { "type": "list", "when": "next load", "label": "Embedding model llama-server args", "hint": "Arguments passed to the embed llama-server." },
+    "roles.decide.args": { "type": "list", "when": "next load", "label": "Decision model llama-server args", "hint": "Arguments passed to the decide llama-server, e.g. [\"-c\", \"8192\", \"-ngl\", \"99\", \"-t\", \"2\", \"--jinja\"]" },
   "parallel": {
    "label": "Requests at once per model",
    "type": "text",
