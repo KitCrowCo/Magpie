@@ -454,7 +454,7 @@ def _since_start(sv: Service, most: int = 4_000_000) -> str:
 class MainServer(Service):
     def __init__(self, name: str = "llama:main"):
         super().__init__(name, {"health": "/health", "slots": 1, "stop_timeout_s": 15}, events="llama", owner="llama")
-        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most, self.window = None, {}, [], "default", -1, set(), None, {}, None, 1, 0
+        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most, self.window, self.req_slots, self.req_per_ctx = None, {}, [], "default", -1, set(), None, {}, None, 1, 0, 0, 0
         self.spec["idle_stop_s"] = 0
 
     def _log_attempt(self, event: str, **extra):
@@ -553,7 +553,7 @@ class MainServer(Service):
             want_n = max(1, int(o.get("parallel") or 1), int(o.get("min_slots") or 0))
             want_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)))
             have_per = int((self.plan.get("params") or {}).get("ctx") or 0) // max(1, self.slots)
-            return self.slots >= want_n and (not want_per or have_per >= want_per)
+            return max(self.slots, self.req_slots) >= want_n and (not want_per or max(have_per, self.req_per_ctx) >= want_per)
         if parallel(model) > self.most: return False
         body = _scaled(body, self.slots)
         return optim.satisfies(self.plan, optim.setup(model_meta_sync(model), {**body, **o, "_slots": self.slots}, model["name"]))
@@ -584,7 +584,9 @@ class MainServer(Service):
             cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *(["-sps", "0.0"] if n > 1 else []), "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
-            self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most = model, list(loras), plan, session, "starting", False, n, mm, parallel(model)
+            req_n = max(n, int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
+            req_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)))
+            self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most, self.req_slots, self.req_per_ctx = model, list(loras), plan, session, "starting", False, n, mm, parallel(model), req_n, req_per
             self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], ""), "loras": list(loras), "loras_absent": absent}
             print("[LLAMA] cmd:", cmd, "env overrides:", plan["env"], flush=True)
             used_before, self.oom_before = optim.gpu_used_bytes(), _oom_kills()
@@ -976,7 +978,9 @@ async def cache_core_finalize(request):
     try:
         if msgs:
             prefill = list(msgs) + ([{"role": "user", "content": "."}] if all(m.get("role") == "system" for m in msgs) else [])
-            r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, "reasoning_budget": 0})
+            think_flag = bool(body.get("think", False))
+            ctk = {"chat_template_kwargs": {"enable_thinking": think_flag}} if facts(sv.model["name"]).get("kwargs") is not False else {}
+            r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, **({"reasoning_budget": 0} if not think_flag else {}), **ctk})
             if r.status_code != 200:
                 return {"saved": False, "slot": sl, "file": fn, "reason": f"prefill HTTP {r.status_code}: {r.text[:500]}"}
         return await ring_save(sv, "core", slot=sl, filename=fn)
