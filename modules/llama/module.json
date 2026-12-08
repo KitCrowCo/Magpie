@@ -11,7 +11,7 @@
   "llm"
  ],
  "defaults": {
-  "_doc": "embed_archs: GGUF architectures that only embed. roles: the small servers beside the main one - their llama-server arguments, whether they stay up once started (keep: the main model plans around them), and the default model when a request names none. parallel: requests one server of a model serves at once (llama-server -np) for a model file of at most parallel_max_gb (GB); each gets its share of the context, never below parallel_min_ctx tokens. Different models get their own servers and can be up side by side as memory allows.",
+  "_doc": "embed_archs: GGUF architectures that only embed. roles: baseline fallbacks when Portal does not pass an explicit plan in body.options (Portal's plan always overrides). parallel: auto lets the optimizer/Portal fit solver size slots from actual memory; parallel_max_gb=0 means no arbitrary model-size cap.",
   "embed_archs": [
    "bert",
    "nomic-bert",
@@ -44,7 +44,7 @@
     "idle_stop_s": 0,
     "args": [
      "-c",
-     "2048",
+     "8192",
      "-ngl",
      "99",
      "-t",
@@ -59,7 +59,7 @@
   "fit_keep_s": 600,
   "parallel_ctx": 8192,
   "parallel_memory": 0.7,
-  "parallel_max_gb": 10,
+  "parallel_max_gb": 0,
   "parallel_min_ctx": 4096
  },
  "auto": true,
@@ -78,10 +78,14 @@
    "when": "runtime",
    "hint": "Default decision model"
   },
-  "roles.embed.keep": { "when": "runtime", "hint": "Stay up once started" },
-    "roles.decide.keep": { "when": "runtime", "hint": "Stay up once started" },
-    "roles.embed.args": { "type": "list", "when": "next load", "label": "Embedding model llama-server args", "hint": "Arguments passed to the embed llama-server." },
-    "roles.decide.args": { "type": "list", "when": "next load", "label": "Decision model llama-server args", "hint": "Arguments passed to the decide llama-server, e.g. [\"-c\", \"8192\", \"-ngl\", \"99\", \"-t\", \"2\", \"--jinja\"]" },
+  "roles.embed.keep": {
+   "when": "runtime",
+   "hint": "Stay up once started"
+  },
+  "roles.decide.keep": {
+   "when": "runtime",
+   "hint": "Stay up once started"
+  },
   "parallel": {
    "label": "Requests at once per model",
    "type": "text",
@@ -113,7 +117,8 @@
   "parallel_max_gb": {
    "label": "Largest model file served several at once (GB)",
    "type": "number",
-   "when": "next load"
+   "when": "next load",
+   "hint": "0 = no arbitrary model-size cap (Portal fit solver / optimizer decides from actual memory)."
   },
   "parallel_min_ctx": {
    "label": "Smallest context share per request",

@@ -19,7 +19,7 @@ def local_dir() -> str: return os.path.join(models_dir(), "gguf_local")
 def lora_dir() -> str: return str(settings.location("loras"))
 def cache_dir() -> str: return str(settings.location("cache"))
 def server_bin() -> str: return drivers.state("llama")["provides"]["server"]
-KV_RING_SIZE, KV_AUTOSAVE_IDLE_S, KV_MIN_FREE_GB = int(os.getenv("KV_RING_SIZE", 3)), int(os.getenv("KV_AUTOSAVE_IDLE_S", 45)), float(os.getenv("KV_MIN_FREE_GB", 20))
+KV_RING_SIZE, KV_AUTOSAVE_IDLE_S, KV_MIN_FREE_GB = int(os.getenv("KV_RING_SIZE", 3)), int(os.getenv("KV_AUTOSAVE_IDLE_S", 45)), float(os.getenv("KV_MIN_FREE_GB", 5))
 INFER_TIMEOUT_S = float(os.getenv("LLAMA_INFER_TIMEOUT_S", 1200))
 CRASH_LOG_MAX_LINES = 2000
 def crash_log() -> str: return str(settings.location("logs") / "llama_launches.jsonl")
@@ -50,6 +50,51 @@ def _names(v) -> list:
 
 # --- Models (Ollama store and local GGUF files, one list; reads files only) ---
 
+def _gguf_roots() -> list:
+    """All directories that may hold local GGUF text/decision models (text_models/gguf_local, text_models, and models/gguf_local if distinct)."""
+    roots = [local_dir(), models_dir()]
+    try:
+        m_root = str(settings.location("models"))
+        alt = os.path.join(m_root, "gguf_local")
+        if os.path.realpath(alt) not in {os.path.realpath(r) for r in roots}:
+            roots.append(alt)
+    except Exception:
+        pass
+    return roots
+
+_NON_GGUF_EXT = (".part", ".incomplete", ".tmp", ".json", ".jsonl", ".txt", ".md", ".log", ".py", ".sh", ".yaml", ".yml", ".bin", ".sha256", ".safetensors", ".onnx", ".pt", ".pth", ".zip", ".tar", ".gz")
+
+def _is_gguf_file(p: str) -> bool:
+    """True if p is a .gguf file OR a regular file whose 4-byte header is b'GGUF' (handles extensionless GGUFs like Kev-9B-Q4_K_M)."""
+    low = os.path.basename(p).lower()
+    if low.startswith(".") or low.endswith(_NON_GGUF_EXT): return False
+    if low.endswith(".gguf"): return True
+    try:
+        with open(p, "rb") as fh:
+            return fh.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+def _gguf_files() -> list:
+    """All GGUF files under gguf_local/**, text_models/** (excluding loras/cache/manifests/blobs), and models/gguf_local/**, symlink-aware, case-insensitive, magic-header-aware, realpath-deduplicated."""
+    found, seen_real = [], set()
+    skip_dirs = {os.path.realpath(d) for d in (lora_dir(), cache_dir(), os.path.join(models_dir(), "manifests"), os.path.join(models_dir(), "blobs"))}
+    def add(p: str):
+        if not os.path.isfile(p): return
+        rp = os.path.realpath(p)
+        if rp not in seen_real:
+            seen_real.add(rp)
+            found.append(p)
+    for base_d in _gguf_roots():
+        if not os.path.isdir(base_d): continue
+        for dp, dns, fns in os.walk(base_d, followlinks=True):
+            dns[:] = [d for d in sorted(dns) if not d.startswith(".") and os.path.realpath(os.path.join(dp, d)) not in skip_dirs]
+            for fn in sorted(fns):
+                p = os.path.join(dp, fn)
+                if _is_gguf_file(p):
+                    add(p)
+    return sorted(found)
+
 def scan_models() -> list:
     out, mdir, bdir = [], os.path.join(models_dir(), "manifests"), os.path.join(models_dir(), "blobs")
     for root, _, files in os.walk(mdir):
@@ -62,7 +107,7 @@ def scan_models() -> list:
                 blob = os.path.join(bdir, layer["digest"].replace(":", "-"))
                 if os.path.exists(blob): out.append({"name": parts[-2] if parts[-1] == "latest" else f"{parts[-2]}:{parts[-1]}", "path": blob, "files": [blob], "size": _fsize(blob), "mtime": os.path.getmtime(mp), "source": "ollama_store", "manifest": mp})
             except Exception: continue
-    for f in sorted(glob.glob(os.path.join(local_dir(), "**", "*.gguf"), recursive=True)):
+    for f in _gguf_files():
         if _is_projector(f): continue
         shard = re.search(r"-(\d+)-of-\d+\.gguf$", f)
         if shard and int(shard.group(1)) != 1: continue
@@ -119,7 +164,7 @@ def refused_effort(detail: str):
 
 def effort_levels(m: dict) -> tuple:
     if isinstance(facts(m["name"]).get("efforts"), list): return tuple(facts(m["name"])["efforts"])
-    return _template_efforts(m["path"], os.path.getmtime(m["path"])) if str(m.get("path", "")).endswith(".gguf") else ()
+    return _template_efforts(m["path"], os.path.getmtime(m["path"])) if _is_gguf_file(str(m.get("path", ""))) else ()
 
 def effort_for(m: dict, asked: str):
     if not asked: return None
@@ -146,7 +191,7 @@ def _ident(path: str, mtime: float) -> dict:
 VISION_ARCHS = ("vl", "gemma3", "llama4", "mistral3", "pixtral", "idefics", "smolvlm", "internvl", "minicpmv", "llava", "glm4v", "moondream")
 
 def ident(path: str) -> dict: return _ident(path, os.path.getmtime(path))
-def projectors() -> list: return sorted(f for f in glob.glob(os.path.join(local_dir(), "**", "*.gguf"), recursive=True) if _is_projector(f))
+def projectors() -> list: return sorted(f for f in _gguf_files() if _is_projector(f))
 def _is_projector(f: str) -> bool: return "mmproj" in os.path.basename(f).lower() or ident(f)["arch"] == "clip"
 def _own(m: dict) -> dict: return settings.get(settings.path("llama", "models", m["name"]), {}) or {}
 def _fit(m: dict, p: str): return fits(ident(m["path"]), ident(p))
@@ -180,6 +225,9 @@ def _proj_used(m: dict): return (_mmproj(m) or [None])[0] if os.getenv("LLAMA_MM
 
 def _caps(m: dict) -> list:
     if own := _own(m).get("capabilities"): return list(own)
+    low_name = str(m.get("name") or "").lower()
+    if any(k in low_name for k in ("kev-", "kev_", "openjev", "systemone", "laya")):
+        return ["decide", "chat", "generate", *(["vision"] if _proj_used(m) else [])]
     meta, embed = model_meta_sync(m), settings.get("llama.embed_archs", [])
     if meta.get("general.architecture") in embed or meta.get("pooling_type"): return ["embed"]
     return ["chat", "generate", "decide", *(["vision"] if _proj_used(m) else [])]
@@ -212,11 +260,18 @@ def tags_entry(m: dict) -> dict:
     up = m["name"].upper()
     ql, ps = re.search(r"(I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32)", up), re.search(r"(\d+(?:\.\d+)?)B", up)
     a = A["adapter"]
-    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": parallel(m), **({"slots_why": AUTO_WHY[m["name"]]} if AUTO_WHY.get(m["name"]) else {}), **({"running": {"slots": sv.slots, "ctx_each": int(sv.plan["params"].get("ctx") or 0) // max(sv.slots, 1), "window": sv.window, "why": sv.meta.get("parallel_why", "")}} if a and (sv := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) and sv.plan else {}), **_held(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
+    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": (sv_run.slots if a and (sv_run := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) else parallel(m)), **({"slots_why": AUTO_WHY[m["name"]]} if AUTO_WHY.get(m["name"]) else {}), **({"running": {"slots": sv.slots, "ctx_each": int(sv.plan["params"].get("ctx") or 0) // max(sv.slots, 1), "window": sv.window, "why": sv.meta.get("parallel_why", "")}} if a and (sv := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) and sv.plan else {}), **_held(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
 
 # --- Crash classification ---
 
-def standby() -> list: return [{**tags_entry(m), "capabilities": _caps(m), "vision": vision_facts(m), "reasoning_levels": list(effort_levels(m)), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]
+def _model_entry(m: dict) -> dict:
+    try:
+        return {**tags_entry(m), "capabilities": _caps(m), "vision": vision_facts(m), "reasoning_levels": list(effort_levels(m)), "format": "gguf", "mtime": m["mtime"]}
+    except Exception as e:
+        print(f"[LLAMA] skipping unreadable metadata for {m.get('name')}: {type(e).__name__}: {e}", flush=True)
+        return {"name": m["name"], "model": m["name"], "size": m.get("size", 0), "source": m.get("source", "local"), "capabilities": ["chat", "generate", "decide"], "format": "gguf", "mtime": m.get("mtime", 0), "error": f"{type(e).__name__}: {e}"}
+
+def standby() -> list: return [_model_entry(m) for m in scan_models()]
 
 def _oom_kills() -> int:
     ev = Path("/sys/fs/cgroup/memory.events")
@@ -268,7 +323,8 @@ AUTO = {}
 def parallel(model: dict) -> int:
     if n := pools.wanted(model["name"]): return n
     v = settings.get("llama.parallel", "auto")
-    if model["size"] / 1e9 > float(settings.get("llama.parallel_max_gb", 10)) and str(v).lower() != "auto": return 1
+    cap_gb = float(settings.get("llama.parallel_max_gb", 0) or 0)
+    if cap_gb > 0 and model["size"] / 1e9 > cap_gb and str(v).lower() != "auto": return 1
     return AUTO.get(model["name"]) or int(settings.get("llama.parallel_guess", 4)) if str(v).lower() == "auto" else max(1, int(v))
 
 def _per_slot(body: dict) -> int:
@@ -336,6 +392,31 @@ def _as_alone(on: bool):
     optim.gpu_room(None)
     try: yield
     finally: optim.EXTERNAL.update(ext); optim.gpu_room(room)
+
+def _set_flag(args: list, flag: str, val) -> list:
+    a = list(args)
+    if flag in a and a.index(flag) + 1 < len(a): a[a.index(flag) + 1] = str(val)
+    else: a.extend([flag, str(val)])
+    return a
+
+def _flag_val(args: list, flag: str, default: str = "") -> str:
+    return str(args[args.index(flag) + 1]) if flag in args and args.index(flag) + 1 < len(args) else default
+
+def _role_args(role: str, body: dict = None) -> tuple:
+    """Baseline role args overlaid with Portal's operational plan (options in body always win over Magpie defaults)."""
+    a = [str(x) for x in (settings.get(f"llama.roles.{role}.args", []) or [])]
+    body = body or {}
+    if (v := opt(body, "num_ctx")) not in (None, "", 0, "0"): a = _set_flag(a, "-c", int(v))
+    if (v := opt(body, "ngl") if opt(body, "ngl") not in (None, "") else opt(body, "num_gpu")) not in (None, ""): a = _set_flag(a, "-ngl", int(v))
+    if (v := opt(body, "threads")) not in (None, "", 0, "0"): a = _set_flag(a, "-t", int(v))
+    if (v := opt(body, "kv_cache_type")) not in (None, ""):
+        a = _set_flag(_set_flag(a, "--cache-type-k", str(v)), "--cache-type-v", str(v))
+    np_val = max(1, int(opt(body, "parallel") or 1))
+    # Strip any duplicate -np from baseline args since load() emits -np explicitly
+    while "-np" in a:
+        idx = a.index("-np")
+        del a[idx:idx + 2]
+    return a, _flag_val(a, "-c", "8192"), np_val
 
 def _whole_input(args: list) -> list:
     a = [str(x) for x in args]
@@ -414,21 +495,26 @@ class MainServer(Service):
 
     def slots_plan(self, model: dict, meta: dict, body: dict, most: int = 0, fresh: bool = True) -> tuple:
         o = {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}
-        # Portal Server override: enact Portal's explicit (parallel, num_ctx, ngl, kv_cache_type) directly instead of overriding with local auto_fit.
+        # Portal Server override: enact Portal's plan (parallel, num_ctx, kv_cache_type, min_slots) directly.
+        # Keep ngl non-firm so Magpie's probed GPU/GTT ceiling tunes layer offload safely instead of forcing fits=False and collapsing to -np 1.
         if o.get("portal_plan"):
-            want_n = max(1, int(o.get("parallel") or 1))
-            per_ctx = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // want_n) or 32768
+            min_n = max(0, int(o.get("min_slots") or 0))
+            want_n = max(1, int(o.get("parallel") or 1), min_n)
+            per_ctx = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1))) or 32768
             ram, gpu = (0.0, 0.0) if body.get("_empty") else budget.held_by_others(self.name)
             optim.reserve_external(gpu, ram, "other services on this node")
             room = budget.can_free(services.REG, self.name, alone=bool(body.get("_empty")))
-            # Enact Portal's plan, gracefully stepping down slots/kv if live RAM is tighter than Portal's snapshot
+            optim.gpu_room(None if body.get("_empty") or (free := optim.gpu_free_gb(room)) is None else free + ((budget.LEASES.get(self.name) or {}).get("gpu_gb", 0.0) if self.alive() else 0.0))
             want_kv = o.get("kv_cache_type") or "q8_0"
-            kv_tries = [want_kv] + (["q8_0"] if want_kv in ("f16", "bf16") else [])
+            kv_floor = str(settings.get("llama.parallel_kv_floor", "q8_0") or "")
+            kv_tries = list(dict.fromkeys([want_kv, *(["q8_0"] if want_kv in ("f16", "bf16") else []), *([kv_floor] if kv_floor and kv_floor != want_kv else [])]))
+            # Strip Portal's ngl estimate when tuning so Magpie's probed GPU ceiling picks max safe GPU layers for n_try slots
+            base_o = {k: v for k, v in o.items() if k not in ("ngl", "num_gpu", "portal_total_ctx")}
             best_res = None
             for kv_try in kv_tries:
                 for n_try in range(want_n, 0, -1):
                     tot = per_ctx * n_try
-                    enacted_opts = {**o, "num_ctx": tot, "kv_cache_type": kv_try, "firm": ["ctx", "kv_cache_type"]}
+                    enacted_opts = {**base_o, "num_ctx": tot, "kv_cache_type": kv_try, "firm": ["ctx", "kv_cache_type"]}
                     enacted = {**body, "options": enacted_opts}
                     s = optim.setup(meta, {**enacted, **enacted_opts, "_slots": n_try, "_ram_room_gb": room}, model["name"])
                     pl = optim.plan(model["size"], meta, s, model["name"])
@@ -464,8 +550,8 @@ class MainServer(Service):
         if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(held_loras(body)[0]) and self.mmproj == _proj_used(model)): return False
         o = body.get("options") if isinstance(body.get("options"), dict) else {}
         if o.get("portal_plan"):
-            want_n = max(1, int(o.get("parallel") or 1))
-            want_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // want_n)
+            want_n = max(1, int(o.get("parallel") or 1), int(o.get("min_slots") or 0))
+            want_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)))
             have_per = int((self.plan.get("params") or {}).get("ctx") or 0) // max(1, self.slots)
             return self.slots >= want_n and (not want_per or have_per >= want_per)
         if parallel(model) > self.most: return False
@@ -615,8 +701,8 @@ class LlamaAdapter(Adapter):
         self.mains, self.roles = {}, {}
         self.main = MainServer()
 
-    def models(self) -> list: return [{**tags_entry(m), "capabilities": _caps(m), "vision": vision_facts(m), "format": "gguf", "mtime": m["mtime"]} for m in scan_models()]
-    def status(self) -> dict: return {"server_bin": server_bin(), "main_speed": SPEED, "last_crash": {k: last_crash().get(k) for k in ("t", "model", "kind")} if last_crash() else None}
+    def models(self) -> list: return [_model_entry(m) for m in scan_models()]
+    def status(self) -> dict: return {"server_bin": server_bin(), "scanned_roots": _gguf_roots(), "scanned_models": [m["name"] for m in scan_models()], "main_speed": SPEED, "last_crash": {k: last_crash().get(k) for k in ("t", "model", "kind")} if last_crash() else None}
     def _role(self, job) -> str: return {"embed": "embed", "decide": "decide"}.get(job.capability, "main")
 
     def _role_server(self, role: str) -> Service:
@@ -637,12 +723,16 @@ class LlamaAdapter(Adapter):
                 await sv.load(m, j.body, extract_session(j.body))
             return {"service": sv, "est_gb": ram, "ram_gb": ram, "gpu_gb": float(est.get("gpu_gb") or 0), "label": m["name"], "load": load}
         sv = self._role_server(role)
+        r_args, r_ctx, r_np = _role_args(role, job.body)
+        sig = f"""{m["name"]}:{r_ctx}:{r_np}"""
+        keep_opt = opt(job.body, "keep")
+        keep_role = bool(keep_opt) if keep_opt is not None else bool(settings.get(f"llama.roles.{role}.keep", True))
         async def load(j):
-            sv.meta = {"model": m["name"]}
-            args = [server_bin(), "--host", "127.0.0.1", "--port", "{port}", "-m", m["path"], "-np", "1", *_whole_input(settings.get(f"llama.roles.{role}.args", []))]
-            if not await sv.start(args, optim.node_env(), sig=m["name"]): raise RuntimeError(f"""llama:{role} did not start ({sv.status}): {" | ".join(sv.tail(3))}""")
+            sv.meta = {"model": m["name"], "ctx": int(r_ctx or 0), "parallel": int(r_np or 1)}
+            args = [server_bin(), "--host", "127.0.0.1", "--port", "{port}", "-m", m["path"], "-np", str(r_np), *_whole_input(r_args)]
+            if not await sv.start(args, optim.node_env(), sig=sig): raise RuntimeError(f"""llama:{role} did not start ({sv.status}): {" | ".join(sv.tail(3))}""")
             sv.measure()
-        return {"service": sv, "est_gb": m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), "ram_gb": min(m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), budget.can_free(services.REG, sv.name)), "keep": bool(settings.get(f"llama.roles.{role}.keep", True)), "label": m["name"], "load": load}
+        return {"service": sv, "est_gb": m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), "ram_gb": min(m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), budget.can_free(services.REG, sv.name)), "keep": keep_role, "label": m["name"], "load": load}
 
     def plan(self, capability: str, model: str, want: dict) -> dict:
         if self._role(types.SimpleNamespace(capability=capability)) != "main": return super().plan(capability, model, want)
@@ -667,7 +757,9 @@ class LlamaAdapter(Adapter):
     def fits(self, service, job) -> bool:
         m = find_model(self._model_for(job))
         if not m: return True
-        if not isinstance(service, MainServer): return service.sig == m["name"]
+        if not isinstance(service, MainServer):
+            _, r_ctx, r_np = _role_args(self._role(job), job.body)
+            return service.sig == f"""{m["name"]}:{r_ctx}:{r_np}"""
         return service.satisfied(m, job.body) and not self._more_for_background(service, m, job)
 
     def _more_for_background(self, sv, m: dict, job) -> bool:
@@ -845,7 +937,8 @@ async def cache_save(request):
 
 @router.post("/api/cache/restore", scope="infer")
 async def cache_restore(request):
-    body, sv = await json_body(request), _main()
+    body = await json_body(request)
+    sv = _server_for_model(str(body.get("model") or ""))
     sl = int(body.get("slot") or 0)
     if body.get("filename"): return await ring_restore(sv, extract_session(body), slot=sl, filename=body["filename"])
     return await ring_restore(sv, extract_session(body), slot=sl)
@@ -855,19 +948,40 @@ async def cache_clone(request):
     body, sv = await json_body(request), _main()
     return await clone_slot(sv, int(body.get("from_slot", 0)), int(body.get("to_slot", 2)))
 
+def _server_for_model(name: str = "") -> MainServer:
+    a = A["adapter"]
+    if name and a:
+        m = find_model(name)
+        if m and m["path"] in a.mains: return a.mains[m["path"]]
+        for sv in a.mains.values():
+            if sv.model and sv.ready() and _tag(sv.model["name"]) == _tag(name): return sv
+    if a:
+        if a.main.model and a.main.ready(): return a.main
+        for sv in a.mains.values():
+            if sv.model and sv.ready(): return sv
+    return _main()
+
 @router.post("/api/cache/core_finalize", scope="infer")
 async def cache_core_finalize(request):
-    """Pre-fills a core or per-stream system prefix on the target slot (default Slot 1) and serializes it as a reusable KV block."""
-    body, sv = await json_body(request), _main()
-    if not (sv.model and sv.ready()): raise HTTPException(status_code=409, detail="no model loaded on llama:main to finalize core KV")
+    """Pre-fills a core or per-stream system prefix on the target slot (default Slot 1) and serializes it as a reusable KV block. Tracked in jobs.JOBS so Asio > Now displays progress live."""
+    body = await json_body(request)
+    sv = _server_for_model(str(body.get("model") or ""))
+    if not (sv.model and sv.ready()): raise HTTPException(status_code=409, detail=f"""no model loaded on llama to finalize core KV (requested: {body.get("model") or "default"})""")
     msgs = body.get("messages") or []
     sl = max(0, min(int(body.get("slot") if body.get("slot") is not None else 1), max(0, sv.slots - 1)))
     fn = os.path.basename(str(body.get("filename") or f"""core__{sv.model["name"]}.bin"""))
-    if msgs:
-        # Append minimal user turn if only system message was given so chat templates accept it cleanly
-        prefill = list(msgs) + ([{"role": "user", "content": "."}] if all(m.get("role") == "system" for m in msgs) else [])
-        await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, "reasoning_budget": 0})
-    return await ring_save(sv, "core", slot=sl, filename=fn)
+    jid = f"corekv-{int(time.time() * 1000) % 100000}"
+    vis = types.SimpleNamespace(id=jid, capability="core_kv_finalize", adapter=A["adapter"], model=sv.model["name"], phase="running", t0=time.time(), out_n=0, record={}, priority=1)
+    jobs.JOBS[jid] = vis
+    try:
+        if msgs:
+            prefill = list(msgs) + ([{"role": "user", "content": "."}] if all(m.get("role") == "system" for m in msgs) else [])
+            r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, "reasoning_budget": 0})
+            if r.status_code != 200:
+                return {"saved": False, "slot": sl, "file": fn, "reason": f"prefill HTTP {r.status_code}: {r.text[:500]}"}
+        return await ring_save(sv, "core", slot=sl, filename=fn)
+    finally:
+        jobs.JOBS.pop(jid, None)
 
 @router.get("/api/cache/list")
 async def cache_list(request): return {"ring_size": KV_RING_SIZE, "free_gb": round(shutil.disk_usage(cache_dir()).free / 1e9, 1), "entries": ring_entries()}
@@ -983,3 +1097,4 @@ def setup(ctx):
     ctx.add_router(router)
     async def startup(): await optim.startup([{"name": m["name"], "size": m["size"], "meta": await model_meta(m)} for m in scan_models()], server_bin=server_bin())
     return startup()
+
