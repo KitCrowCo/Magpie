@@ -581,7 +581,9 @@ class MainServer(Service):
             o = body.get("options") if isinstance(body.get("options"), dict) else {}
             if o.get("draft_model") and not os.path.isabs(o["draft_model"]) and os.path.exists(os.path.join(local_dir(), o["draft_model"])): o["draft_model"] = os.path.join(local_dir(), o["draft_model"])
             self.port = int(self.spec.get("port") or os.getenv("INTERNAL_LLAMA_PORT") or services.free_port())
-            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *(["-sps", "0.0"] if n > 1 else []), "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
+            kv_u_opt = opt(body, "kv_unified")
+            use_kvu = bool(kv_u_opt) if kv_u_opt is not None else bool(settings.get("llama.kv_unified", False))
+            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *(["-sps", "0.0"] if n > 1 else []), *(["--kv-unified", "--no-cache-idle-slots"] if n > 1 and use_kvu else []), "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             req_n = max(n, int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
@@ -705,7 +707,9 @@ class LlamaAdapter(Adapter):
 
     def models(self) -> list: return [_model_entry(m) for m in scan_models()]
     def status(self) -> dict: return {"server_bin": server_bin(), "scanned_roots": _gguf_roots(), "scanned_models": [m["name"] for m in scan_models()], "main_speed": SPEED, "last_crash": {k: last_crash().get(k) for k in ("t", "model", "kind")} if last_crash() else None}
-    def _role(self, job) -> str: return {"embed": "embed", "decide": "decide"}.get(job.capability, "main")
+    def _role(self, job) -> str:
+        cap = job.body.get("_warm_role") if job.capability == "warm" and isinstance(job.body, dict) else job.capability
+        return {"embed": "embed", "decide": "decide"}.get(cap, "main")
 
     def _role_server(self, role: str) -> Service:
         if role not in self.roles: self.roles[role] = Service(f"llama:{role}", {"health": "/health", "slots": 1, "idle_stop_s": settings.get(f"llama.roles.{role}.idle_stop_s", 0), "stop_timeout_s": 15}, events="engine", owner="llama")
