@@ -607,8 +607,8 @@
     "apu"
    ],
    "fit": {
-    "gpu_frac": 0.92,
-    "gtt_frac": 0.8
+    "gpu_frac": 0.88,
+    "gtt_frac": 0.78
    }
   },
   {
@@ -618,8 +618,47 @@
     "gfx1103"
    ],
    "fit": {
-    "gpu_frac": 0.92,
-    "gtt_frac": 0.8,
+    "gpu_frac": 0.88,
+    "gtt_frac": 0.78,
+    "max_ubatch": 256
+   }
+  },
+  {
+   "id": "windows_vulkan",
+   "when_all": [
+    "windows",
+    "vulkan"
+   ],
+   "doc": "Windows Vulkan baseline: unlocks GPU offload using probed WDDM heap ceiling.",
+   "set": {
+    "flash_attn": "on"
+   },
+   "fit": {
+    "gpu_frac": 0.9,
+    "gtt_frac": 0.85,
+    "max_ubatch": 256
+   }
+  },
+  {
+   "id": "windows_apu_vulkan",
+   "when_all": [
+    "windows",
+    "vulkan",
+    "apu"
+   ],
+   "doc": "Windows APU (e.g. 16 GB Ryzen + 780M): uses full WDDM shared GPU pool (~half of RAM) with safe KV/compute margin.",
+   "set": {
+    "flash_attn": "on"
+   },
+   "allow": {
+    "kv_cache_type": [
+     "q8_0",
+     "f16"
+    ]
+   },
+   "fit": {
+    "gpu_frac": 0.9,
+    "gtt_frac": 0.85,
     "max_ubatch": 256
    }
   }

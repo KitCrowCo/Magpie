@@ -33,7 +33,7 @@ def facts(refresh: bool = False) -> dict:
     _FACTS.clear()
     _FACTS.update({"os": platform.system().lower(), "arch": platform.machine(), "kernel": platform.release(), "cpu": cpu.get("model name") or cpu.get("Hardware") or cpu.get("Model") or (_win_cpu() if os.name == "nt" else platform.processor()), "cores": len(ids) if ids and ids != {("", "")} else os.cpu_count(), "threads": os.cpu_count(),
                    "cpu_features": sorted(flags & {"avx2", "avx512f", "avx_vnni", "asimd", "neon", "sve", "i8mm"}), "ram_gb": round(mem.get("MemTotal", 0) / 1e9 or _total_gb(), 1), "swap_gb": round(mem.get("SwapTotal", 0) / 1e9, 1), "gpus": _win_gpus() if os.name == "nt" else _gpus(), "gfx": gfx,
-                   "vulkan": bool(glob.glob("/usr/share/vulkan/icd.d/*") or glob.glob("/etc/vulkan/icd.d/*")), "rocm": os.path.exists("/opt/rocm"), "kfd": os.path.exists("/dev/kfd"), "cgroup_mem_limit_gb": _cgroup_limit(), "phone": "com.termux" in os.environ.get("PREFIX", ""), "container": os.path.exists("/.dockerenv"), "python": platform.python_version()})
+                   "vulkan": _has_vulkan(), "rocm": os.path.exists("/opt/rocm"), "kfd": os.path.exists("/dev/kfd"), "cgroup_mem_limit_gb": _cgroup_limit(), "phone": "com.termux" in os.environ.get("PREFIX", ""), "container": os.path.exists("/.dockerenv"), "python": platform.python_version()})
     return _FACTS
 
 def _total_gb() -> float: return _win_mem()[0] if os.name == "nt" else os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
@@ -52,12 +52,63 @@ def _win_cpu() -> str:
     import winreg
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k: return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
 
+def _has_vulkan() -> bool:
+    if os.name == "nt":
+        sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+        return os.path.exists(os.path.join(sysroot, "System32", "vulkan-1.dll")) or bool(shutil.which("vulkaninfo"))
+    return bool(glob.glob("/usr/share/vulkan/icd.d/*") or glob.glob("/etc/vulkan/icd.d/*"))
+
+def _win_is_apu(vendor: str, gpu_name: str, vram_gb: float, cpu_name: str) -> bool:
+    gn, cn = gpu_name.lower(), cpu_name.lower()
+    if vendor == "amd":
+        if any(k in gn for k in ("780m", "760m", "740m", "890m", "880m", "680m", "660m", "vega", "radeon(tm) graphics", "radeon graphics")):
+            return True
+        if "radeon" in cn and vram_gb <= 4.3:
+            return True
+    if vendor == "intel" and any(k in gn for k in ("uhd", "iris", "hd graphics", "arc(tm) graphics")) and vram_gb <= 4.3:
+        return True
+    return False
+
 def _win_gpus() -> list:
-    """Graphics adapters as Windows lists them (Win32_VideoController). Its AdapterRAM is a 32-bit figure: above 4 GB it reads 4 GB or less, so a card's own memory is only a lower bound here; Ollama's /api/ps says what a loaded model holds on it."""
+    """Graphics adapters on Windows (Win32_VideoController) with WDDM shared memory (~half of system RAM) reported as gtt_gb for integrated APUs."""
     try: got = json.loads(subprocess.run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,PNPDeviceID | ConvertTo-Json"], capture_output=True, text=True, timeout=20).stdout or "[]")
-    except (OSError, ValueError, subprocess.TimeoutExpired): return []   # no PowerShell: no adapters listed
+    except (OSError, ValueError, subprocess.TimeoutExpired): return []
     vendors = {"VEN_1002": "amd", "VEN_10DE": "nvidia", "VEN_8086": "intel", "VEN_5143": "qualcomm"}
-    return [{"vendor": next((v for k, v in vendors.items() if k in str(g.get("PNPDeviceID") or "")), ""), "device": g.get("Name") or "", "vram_gb": round(int(g.get("AdapterRAM") or 0) / 1e9, 2), "gtt_gb": 0, "integrated": None, "name": g.get("Name") or ""} for g in (got if isinstance(got, list) else [got]) if not str(g.get("Name") or "").startswith("Microsoft")]
+    try: cpu_name = _win_cpu()
+    except Exception: cpu_name = ""
+    try: ram_gb = _win_mem()[0]
+    except Exception: ram_gb = 0.0
+    out = []
+    for g in (got if isinstance(got, list) else [got]):
+        nm = str(g.get("Name") or "")
+        if not nm or nm.startswith("Microsoft"): continue
+        vend = next((v for k, v in vendors.items() if k in str(g.get("PNPDeviceID") or "")), "")
+        vram = round(int(g.get("AdapterRAM") or 0) / 1e9, 2)
+        apu = _win_is_apu(vend, nm, vram, cpu_name)
+        gtt = round(ram_gb / 2.0, 2) if (apu and ram_gb > 0) else 0.0
+        out.append({"vendor": vend, "device": nm, "vram_gb": vram, "gtt_gb": gtt, "integrated": apu, "name": nm})
+    return out
+
+def _win_net() -> list:
+    """Windows network interfaces (IPv4 + link speed) via PowerShell so Portal Server can map routes cleanly to Windows nodes."""
+    cmd = "Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*'} | ForEach-Object { $a = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; [PSCustomObject]@{name=$_.InterfaceAlias; ip=$_.IPAddress; prefix=$_.PrefixLength; status=if($a){[string]$a.Status}else{'Up'}; speed=if($a -and $a.LinkSpeed){[string]$a.LinkSpeed}else{''}; desc=if($a){[string]$a.InterfaceDescription}else{''}} } | ConvertTo-Json"
+    try: raw = json.loads(subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=15).stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired): return []
+    items = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+    by_if = {}
+    for x in items:
+        nm = str(x.get("name") or "")
+        if not nm: continue
+        sp_s = str(x.get("speed") or "")
+        m_sp = re.search(r"([\d.]+)\s*(Gbps|Mbps)", sp_s, re.I)
+        sp_m = int(float(m_sp.group(1)) * (1000 if m_sp.group(2).lower() == "gbps" else 1)) if m_sp else None
+        low = (nm + " " + str(x.get("desc") or "")).lower()
+        kind = "wifi" if ("wi-fi" in low or "wireless" in low or "wlan" in low) else "thunderbolt" if "thunderbolt" in low else "ethernet"
+        row = by_if.setdefault(nm, {"name": nm, "kind": kind, "speed_mbit": sp_m, "duplex": None, "state": "up" if str(x.get("status") or "").lower() == "up" else "down", "mtu": None, "addrs": [], "driver": None, "qdisc": None, "default_route": False, "rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0})
+        if x.get("ip"):
+            addr = f"""{x["ip"]}/{x.get("prefix") or 24}"""
+            if addr not in row["addrs"]: row["addrs"].append(addr)
+    return list(by_if.values())
 
 def _cgroup_limit():
     v = _read("/sys/fs/cgroup/memory.max")
@@ -107,6 +158,7 @@ def _nm_link(name: str) -> dict:
 
 def net() -> list:
     """This machine's network interfaces as lanes to other machines: name, kind, link speed (Mbit/s, as the driver negotiated it), duplex, state, MTU, its IPv4 addresses (with prefix length, so a portal can tell which addresses share a network), the driver, whether it carries the default route, the queue it sends through (a shaping queue such as tbf or htb limits what leaves), and error and drop counts since boot. A link that negotiated 10 or 100 Mbit, half duplex, or errors that keep growing are the usual causes of a slow path. Linux only; elsewhere empty."""
+    if os.name == "nt": return _win_net()
     out, addrs = [], {}
     try: addrs = {i["ifname"]: [f"""{a["local"]}/{a["prefixlen"]}""" for a in i.get("addr_info", []) if a.get("family") == "inet"] for i in json.loads(subprocess.run(["ip", "-j", "addr", "show"], capture_output=True, text=True, timeout=5).stdout or "[]")}
     except (OSError, ValueError, subprocess.TimeoutExpired): pass   # no ip tool (not Linux, or a minimal system): interfaces are listed without addresses
@@ -162,8 +214,25 @@ def disk(path) -> dict:
     u = shutil.disk_usage(p)
     return {"free_gb": round(u.free / 1e9, 1), "total_gb": round(u.total / 1e9, 1), "dev": p.stat().st_dev}   # dev: which disk (places on one disk share it, so their free space is one figure)
 
+def _win_rss_gb(pid: int) -> float:
+    try:
+        class PMC(ctypes.Structure):
+            _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong), ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t), ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t), ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t), ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+        h = ctypes.windll.kernel32.OpenProcess(0x0400 | 0x0010, False, int(pid))
+        if not h: return 0.0
+        try:
+            pmc = PMC(); pmc.cb = ctypes.sizeof(PMC)
+            if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                return pmc.WorkingSetSize / 1e9
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        pass
+    return 0.0
+
 def rss_gb(pid: int, field: str = "VmRSS") -> float:
-    """A process's resident memory (VmRSS now, VmHWM peak). On unified-memory machines this includes GPU buffers. 0 when the process is gone."""
+    """A process's resident memory (VmRSS now, VmHWM peak). Works on Linux and Windows (WorkingSetSize). 0 when the process is gone."""
+    if os.name == "nt": return _win_rss_gb(pid)
     return next((int(l.split()[1]) * 1024 / 1e9 for l in _read(f"/proc/{pid}/status").splitlines() if l.startswith(f"{field}:")), 0.0)
 
 # --- Speed (rough, comparable between this project's nodes; run on request, a few seconds) ---

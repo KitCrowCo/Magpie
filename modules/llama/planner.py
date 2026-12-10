@@ -30,7 +30,15 @@ def _sysctl(k, default=""):
     try: return subprocess.run(["sysctl", "-n", k], capture_output=True, text=True, timeout=5).stdout.strip() or default
     except (OSError, subprocess.SubprocessError): return default
 
-def _boot() -> str: return _read("/proc/sys/kernel/random/boot_id") or _sysctl("kern.boottime")
+def _boot() -> str:
+    if os.name == "nt":
+        try:
+            import ctypes
+            up_s = ctypes.windll.kernel32.GetTickCount64() / 1000.0
+            return f"win-{int((time.time() - up_s) // 120)}"
+        except Exception:
+            return "win"
+    return _read("/proc/sys/kernel/random/boot_id") or _sysctl("kern.boottime")
 
 def _ram_speed():
     try: out = subprocess.run(["dmidecode", "-t", "memory"], capture_output=True, text=True, timeout=5).stdout
@@ -52,12 +60,22 @@ def _probe_windows(rules: dict) -> dict:
     from core import hardware
     f = hardware.facts()
     gpu = next((g for g in f["gpus"] if g["vendor"] in ("amd", "nvidia", "intel", "qualcomm")), None)
-    apu = bool(gpu) and (gpu.get("integrated") or (gpu["vendor"] == "amd" and "radeon" in str(f.get("cpu") or "").lower() and gpu["vram_gb"] <= 4.3))
+    gn = str((gpu or {}).get("name") or (gpu or {}).get("device") or "").lower()
+    cn = str(f.get("cpu") or "").lower()
+    apu = bool(gpu) and (
+        bool(gpu.get("integrated"))
+        or (gpu["vendor"] == "amd" and (any(k in gn for k in ("780m", "760m", "740m", "890m", "880m", "680m", "660m", "vega", "radeon(tm) graphics", "radeon graphics")) or ("radeon" in cn and gpu["vram_gb"] <= 4.3)))
+        or (gpu["vendor"] == "intel" and any(k in gn for k in ("uhd", "iris", "hd graphics")) and gpu["vram_gb"] <= 4.3)
+    )
     backend = os.getenv("LLAMA_BACKEND") or ("vulkan" if gpu else "cpu")
     tags = {rules["arch_tags"].get(platform.machine().lower().replace("amd64", "x86_64"), platform.machine()), backend, "windows"} | ({gpu["vendor"], "apu" if apu else "discrete_gpu"} if gpu else {"no_gpu"}) | ({"cpu_only"} if backend == "cpu" else set())
-    if os.getenv("LLAMA_NODE_TAGS"): tags = {t for t in os.getenv("LLAMA_NODE_TAGS").lower().split(",") if t}
     total, flags = int(f["ram_gb"] * GB), set(f.get("cpu_features") or [])
-    return {"tags": sorted(tags | _extra_tags()), "backend": backend, "vendor": gpu["vendor"] if gpu else None, "device": gpu.get("device") if gpu else None, "apu": apu, "gfx": [], "vram": int(gpu["vram_gb"] * GB) if gpu else 0, "gtt": total // 2 if apu else 0, "ttm_limit": 0, "mem_total": total, "mem_avail": int(hardware.mem_avail_gb() * GB), "ram_mts": None, "cpu": f.get("cpu") or "", "cores": f.get("cores") or os.cpu_count(), "threads": os.cpu_count(), "avx2": "avx2" in flags, "avx512": "avx512f" in flags, "kernel_cmdline": "", "disk_free": shutil.disk_usage(settings.DATA).free}
+    if gpu:
+        metrics = {"vram_gb": float(gpu.get("vram_gb") or 0), "ram_gb": total / GB}
+        tags |= {d["tag"] for d in rules.get("derived_tags", []) if metrics[d["metric"]] >= d.get("ge", -1) and metrics[d["metric"]] < d.get("lt", 1e12)}
+    if os.getenv("LLAMA_NODE_TAGS"): tags = {t for t in os.getenv("LLAMA_NODE_TAGS").lower().split(",") if t}
+    gtt_b = int(float(gpu.get("gtt_gb") or 0) * GB) if (gpu and gpu.get("gtt_gb")) else (total // 2 if apu else 0)
+    return {"tags": sorted(tags | _extra_tags()), "backend": backend, "vendor": gpu["vendor"] if gpu else None, "device": gpu.get("device") if gpu else None, "apu": apu, "gfx": [], "vram": int(gpu["vram_gb"] * GB) if gpu else 0, "gtt": gtt_b, "ttm_limit": 0, "mem_total": total, "mem_avail": int(hardware.mem_avail_gb() * GB), "ram_mts": None, "cpu": f.get("cpu") or "", "cores": f.get("cores") or os.cpu_count(), "threads": os.cpu_count(), "avx2": "avx2" in flags, "avx512": "avx512f" in flags, "kernel_cmdline": "", "disk_free": shutil.disk_usage(settings.DATA).free}
 
 def _probe(rules: dict) -> dict:
     if platform.system() == "Darwin": return _probe_darwin(rules)
@@ -111,10 +129,11 @@ def probe_gpu_heap(server_bin: str = "") -> dict:
     Caches result in _INFO and optimizer_learned.json (keyed by boot/hardware sig) so the planner uses measured driver limits instead of static guesses."""
     inf = info()
     res = {"total_bytes": 0, "free_bytes": 0, "source": "sysfs", "raw": ""}
-    if server_bin and Path(server_bin).exists():
+    resolved_bin = server_bin if (server_bin and Path(server_bin).exists()) else (shutil.which(server_bin) if server_bin else "")
+    if resolved_bin:
         try:
             env = {**os.environ, **node_env()}
-            out = subprocess.run([server_bin, "--list-devices"], capture_output=True, text=True, timeout=15, env=env)
+            out = subprocess.run([resolved_bin, "--list-devices"], capture_output=True, text=True, timeout=15, env=env)
             text = (out.stdout or "") + "\n" + (out.stderr or "")
             matches = _DEV_LINE.findall(text)
             if matches:

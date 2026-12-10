@@ -305,7 +305,7 @@ def _oom_kills() -> int:
 def classify_exit(tail: list, returncode: int = 0, oom_killed: bool = False) -> str:
     if oom_killed: return "memory_host"
     t = "\n".join(tail).lower()
-    if any(k in t for k in ("out of memory", "failed to allocate", "unable to allocate", "std::bad_alloc", "alloc_buffer", "outofdevicememory", "out_of_device_memory", "erroroutofhostmemory")): return "memory"
+    if any(k in t for k in ("out of memory", "failed to allocate", "unable to allocate", "std::bad_alloc", "alloc_buffer", "outofdevicememory", "out_of_device_memory", "erroroutofhostmemory", "radv/amdgpu: failed", "failed to load model", "erroroutofdevicememory")): return "memory"
     if any(k in t for k in ("rocm error", "invalid device function", "hiperror", "illegal memory access", "hsa_status", "gpu hang", "hw exception", "devicelost", "device_lost", "device lost")): return "gpu_fault"
     if "unknown model architecture" in t or "unknown architecture" in t: return "unsupported"
     return {-9: "killed", 137: "killed", -15: "stopped", 143: "stopped", -11: "crashed", 139: "crashed", -6: "aborted", 134: "aborted", -4: "illegal_instruction", 132: "illegal_instruction"}.get(returncode, "unknown")
@@ -333,11 +333,18 @@ def _too_far_over(plan: dict, own: str = "") -> str:
 def _exit_said(proc, tail: list) -> str: return f"""exit {proc.returncode}{" (" + signal.Signals(-proc.returncode).name + ")" if proc.returncode is not None and proc.returncode < 0 and -proc.returncode in signal.valid_signals() else ""}; its last lines: {" | ".join(l.strip() for l in tail[-3:] if l.strip()) or "none"}"""
 
 async def smoke_test(c: httpx.AsyncClient) -> dict:
-    try:
-        r = await c.post("/completion", json={"prompt": "The capital of France is", "n_predict": 12, "temperature": 0, "cache_prompt": False})
-        text = (r.json().get("content") or "").strip()
-    except Exception as e: return {"ok": None, "detail": str(e)}
-    return {"ok": not (len(text) < 2 or (len(text) >= 6 and len(set(text.replace(" ", ""))) <= 2)), "text": text[:60]}
+    for _ in range(10):
+        try:
+            r = await c.post("/completion", json={"prompt": "The capital of France is", "n_predict": 12, "temperature": 0, "cache_prompt": False})
+            if r.status_code == 503 and "loading model" in r.text.lower():
+                await asyncio.sleep(1.0)
+                continue
+            text = (r.json().get("content") or "").strip() if r.status_code == 200 else ""
+            if r.status_code != 200: return {"ok": None, "detail": f"HTTP {r.status_code}: {r.text[:120]}"}
+            return {"ok": not (len(text) < 2 or (len(text) >= 6 and len(set(text.replace(" ", ""))) <= 2)), "text": text[:60]}
+        except Exception as e:
+            return {"ok": None, "detail": str(e)}
+    return {"ok": None, "detail": "still loading model after 10s"}
 
 # --- The main server & real joint fit ---
 
@@ -1012,6 +1019,10 @@ class LlamaAdapter(Adapter):
                 optim.mark(sv.plan.get("model"), "ok" if sv.alive() else "clear", gb, ram_gb=ram)
                 return
             except HTTPException as e:
+                if not got and e.status_code == 503 and "loading model" in str(e.detail).lower() and attempt < 2:
+                    print(f"[LLAMA] {name}: llama-server returned 503 Loading model (attempt {attempt + 1}) - waiting 2s and retrying", flush=True)
+                    await asyncio.sleep(2.0)
+                    continue
                 if got or attempt == 2 or (ok := refused_effort(e.detail)) is None:
                     optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
                     raise
