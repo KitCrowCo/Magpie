@@ -1,6 +1,6 @@
 """modules/llama/module.py - llama.cpp as one adapter: chat (vision through a projector file), completion, embeddings and decision models, each on a llama-server of its own that the node's scheduler starts, stops and accounts for.
 The main server is planned per request from the machine and the model (planner.py, optimizer_rules.json), probes the real GPU allocatable ceiling via llama-server --list-devices, and learns from failures. Its KV state is saved to a ring on disk, its LoRA scales change live."""
-import os, re, copy, contextlib, glob, json, time, types, shutil, signal, asyncio
+import os, re, copy, contextlib, glob, json, time, types, shutil, signal, asyncio, subprocess
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone
@@ -19,6 +19,30 @@ def local_dir() -> str: return os.path.join(models_dir(), "gguf_local")
 def lora_dir() -> str: return str(settings.location("loras"))
 def cache_dir() -> str: return str(settings.location("cache"))
 def server_bin() -> str: return drivers.state("llama")["provides"]["server"]
+
+_BIN_FEAT_CACHE: dict = {}
+
+def _binary_features(bin_path: str = "") -> dict:
+    """Informant probe: inspects installed llama-server --help once (cached by path + mtime) so Magpie reports real binary capabilities instead of guessing flags."""
+    bp = bin_path or server_bin()
+    if not bp or not os.path.exists(bp):
+        return {"kv_unified": False, "no_cache_idle_slots": False, "slot_save_path": False}
+    try: mt = os.path.getmtime(bp)
+    except OSError: mt = 0.0
+    key = (bp, mt)
+    if key in _BIN_FEAT_CACHE: return dict(_BIN_FEAT_CACHE[key])
+    try:
+        p = subprocess.run([bp, "--help"], capture_output=True, text=True, timeout=5.0)
+        txt = (p.stdout or "") + "\n" + (p.stderr or "")
+    except Exception:
+        txt = ""
+    feats = {
+        "kv_unified": "--kv-unified" in txt or "-kvu" in txt,
+        "no_cache_idle_slots": "--no-cache-idle-slots" in txt,
+        "slot_save_path": "--slot-save-path" in txt,
+    }
+    _BIN_FEAT_CACHE[key] = feats
+    return dict(feats)
 KV_RING_SIZE, KV_AUTOSAVE_IDLE_S, KV_MIN_FREE_GB = int(os.getenv("KV_RING_SIZE", 3)), int(os.getenv("KV_AUTOSAVE_IDLE_S", 45)), float(os.getenv("KV_MIN_FREE_GB", 5))
 INFER_TIMEOUT_S = float(os.getenv("LLAMA_INFER_TIMEOUT_S", 1200))
 CRASH_LOG_MAX_LINES = 2000
@@ -454,7 +478,7 @@ def _since_start(sv: Service, most: int = 4_000_000) -> str:
 class MainServer(Service):
     def __init__(self, name: str = "llama:main"):
         super().__init__(name, {"health": "/health", "slots": 1, "stop_timeout_s": 15}, events="llama", owner="llama")
-        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most, self.window, self.req_slots, self.req_per_ctx = None, {}, [], "default", -1, set(), None, {}, None, 1, 0, 0, 0
+        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most, self.window, self.req_slots, self.req_per_ctx, self.kv_unified = None, {}, [], "default", -1, set(), None, {}, None, 1, 0, 0, 0, False
         self.spec["idle_stop_s"] = 0
 
     def _log_attempt(self, event: str, **extra):
@@ -549,10 +573,13 @@ class MainServer(Service):
     def satisfied(self, model: dict, body: dict) -> bool:
         if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(held_loras(body)[0]) and self.mmproj == _proj_used(model)): return False
         o = body.get("options") if isinstance(body.get("options"), dict) else {}
+        kv_req = str(o.get("kv_pool") or "").strip().lower()
+        if kv_req and (kv_req == "unified") != bool(self.kv_unified): return False
         if o.get("portal_plan"):
             want_n = max(1, int(o.get("parallel") or 1), int(o.get("min_slots") or 0))
             want_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)))
-            have_per = int((self.plan.get("params") or {}).get("ctx") or 0) // max(1, self.slots)
+            total_ctx = int((self.plan.get("params") or {}).get("ctx") or 0)
+            have_per = total_ctx if self.kv_unified else (total_ctx // max(1, self.slots))
             return max(self.slots, self.req_slots) >= want_n and (not want_per or max(have_per, self.req_per_ctx) >= want_per)
         if parallel(model) > self.most: return False
         body = _scaled(body, self.slots)
@@ -581,15 +608,21 @@ class MainServer(Service):
             o = body.get("options") if isinstance(body.get("options"), dict) else {}
             if o.get("draft_model") and not os.path.isabs(o["draft_model"]) and os.path.exists(os.path.join(local_dir(), o["draft_model"])): o["draft_model"] = os.path.join(local_dir(), o["draft_model"])
             self.port = int(self.spec.get("port") or os.getenv("INTERNAL_LLAMA_PORT") or services.free_port())
-            kv_u_opt = opt(body, "kv_unified")
-            use_kvu = bool(kv_u_opt) if kv_u_opt is not None else bool(settings.get("llama.kv_unified", False))
-            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *(["-sps", "0.0"] if n > 1 else []), *(["--kv-unified", "--no-cache-idle-slots"] if n > 1 and use_kvu else []), "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
+            kv_req = str(opt(body, "kv_pool") or "").strip().lower()
+            use_kvu = (kv_req == "unified") and n > 1
+            kvu_flags = []
+            if use_kvu:
+                feats = _binary_features(server_bin())
+                if not feats.get("kv_unified"):
+                    raise HTTPException(status_code=400, detail="Portal requested kv_pool='unified', but this node's llama-server binary does not support --kv-unified.")
+                kvu_flags = ["--kv-unified", *(["--no-cache-idle-slots"] if feats.get("no_cache_idle_slots") else [])]
+            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *(["-sps", "0.0"] if n > 1 else []), *kvu_flags, "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             req_n = max(n, int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
             req_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)))
-            self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most, self.req_slots, self.req_per_ctx = model, list(loras), plan, session, "starting", False, n, mm, parallel(model), req_n, req_per
-            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], ""), "loras": list(loras), "loras_absent": absent}
+            self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most, self.req_slots, self.req_per_ctx, self.kv_unified = model, list(loras), plan, session, "starting", False, n, mm, parallel(model), req_n, req_per, use_kvu
+            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "kv_pool": "unified" if use_kvu else "split", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], ""), "loras": list(loras), "loras_absent": absent}
             print("[LLAMA] cmd:", cmd, "env overrides:", plan["env"], flush=True)
             used_before, self.oom_before = optim.gpu_used_bytes(), _oom_kills()
             self.spawn(cmd, plan["env"])
@@ -669,11 +702,18 @@ async def ring_save(sv: MainServer, session: str, slot: int = 0, filename: str =
 
 async def ring_restore(sv: MainServer, session: str, slot: int = 0, filename: str = "") -> dict:
     t0, fn = time.time(), os.path.basename(filename) if filename else _ring_file(sv, session)
-    if not os.path.exists(os.path.join(cache_dir(), fn)): return _observed("kv.restore", t0, session, {"restored": False, "reason": f"no saved context {fn}"})
+    topo = {"slots": sv.slots, "kv_pool": "unified" if sv.kv_unified else "split"}
+    if not os.path.exists(os.path.join(cache_dir(), fn)):
+        return _observed("kv.restore", t0, session, {"restored": False, "missing": True, "reason": f"no saved context {fn}", **topo})
     sl = max(0, min(int(slot), max(0, sv.slots - 1)))
     r = await sv.client().post(f"/slots/{sl}", params={"action": "restore"}, json={"filename": fn})
-    if r.status_code == 200: os.utime(os.path.join(cache_dir(), fn))
-    return _observed("kv.restore", t0, session, {"restored": r.status_code == 200, "slot": sl, "file": fn, "detail": r.text if r.status_code != 200 else ""})
+    if r.status_code == 200:
+        os.utime(os.path.join(cache_dir(), fn))
+        return _observed("kv.restore", t0, session, {"restored": True, "slot": sl, "file": fn, **topo})
+    tail_txt = "\n".join(sv.tail(15)) if hasattr(sv, "tail") else ""
+    mismatch = ("n_stream mismatch" in tail_txt) or ("invalid slot save file" in r.text.lower()) or ("no available space" in r.text.lower())
+    reason = f"""n_stream mismatch (saved under different slot count / kv_pool; live is {sv.slots} slot(s), {topo["kv_pool"]})""" if mismatch else f"HTTP {r.status_code}: {r.text[:240]}"
+    return _observed("kv.restore", t0, session, {"restored": False, "mismatch": mismatch, "reason": reason, "slot": sl, "file": fn, "detail": r.text[:400], **topo})
 
 async def clone_slot(sv: MainServer, from_slot: int, to_slot: int) -> dict:
     """Duplicates KV state from one slot (e.g. Slot 0 primary stream) into another slot (e.g. Slot 2 branch)."""
@@ -706,7 +746,7 @@ class LlamaAdapter(Adapter):
         self.main = MainServer()
 
     def models(self) -> list: return [_model_entry(m) for m in scan_models()]
-    def status(self) -> dict: return {"server_bin": server_bin(), "scanned_roots": _gguf_roots(), "scanned_models": [m["name"] for m in scan_models()], "main_speed": SPEED, "last_crash": {k: last_crash().get(k) for k in ("t", "model", "kind")} if last_crash() else None}
+    def status(self) -> dict: return {"server_bin": server_bin(), "features": _binary_features(), "scanned_roots": _gguf_roots(), "scanned_models": [m["name"] for m in scan_models()], "main_speed": SPEED, "last_crash": {k: last_crash().get(k) for k in ("t", "model", "kind")} if last_crash() else None}
     def _role(self, job) -> str:
         cap = job.body.get("_warm_role") if job.capability == "warm" and isinstance(job.body, dict) else job.capability
         return {"embed": "embed", "decide": "decide"}.get(cap, "main")
@@ -769,7 +809,7 @@ class LlamaAdapter(Adapter):
         return service.satisfied(m, job.body) and not self._more_for_background(service, m, job)
 
     def _more_for_background(self, sv, m: dict, job) -> bool:
-        if job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
+        if opt(job.body, "portal_plan") or job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
         return auto_fit(m, model_meta_sync(m), job.body, keep=False, room_gb=budget.can_free(services.REG, sv.name, alone=False))[0] > sv.slots
 
     def on_job_end(self, job):
@@ -980,14 +1020,49 @@ async def cache_core_finalize(request):
     vis = types.SimpleNamespace(id=jid, capability="core_kv_finalize", adapter=A["adapter"], model=sv.model["name"], phase="running", t0=time.time(), out_n=0, record={}, priority=1)
     jobs.JOBS[jid] = vis
     try:
+        method_used = "existing_slot"
         if msgs:
-            prefill = list(msgs) + ([{"role": "user", "content": "."}] if all(m.get("role") == "system" for m in msgs) else [])
             think_flag = bool(body.get("think", False))
             ctk = {"chat_template_kwargs": {"enable_thinking": think_flag}} if facts(sv.model["name"]).get("kwargs") is not False else {}
+            sys_only = all(m.get("role") == "system" for m in msgs)
+            exact_prefix = ""
+            if sys_only:
+                # Model-agnostic exact system boundary via /apply-template LCP: stops right before the user's first word
+                # so Hybrid SSM/DeltaNet models (e.g. Qwen3.5 / Inkling-2) never have to roll back recurrent state past a fake "." token!
+                try:
+                    ma = oai.coalesce([*msgs, {"role": "user", "content": "ALPHA_BOUNDARY_PROBE"}])
+                    mb = oai.coalesce([*msgs, {"role": "user", "content": "OMEGA_BOUNDARY_PROBE"}])
+                    ra = await sv.client().post("/apply-template", json={"messages": ma, **ctk})
+                    rb = await sv.client().post("/apply-template", json={"messages": mb, **ctk})
+                    if ra.status_code == 200 and rb.status_code == 200:
+                        pa, pb = str((ra.json() or {}).get("prompt") or ""), str((rb.json() or {}).get("prompt") or "")
+                        if pa and pb and "ALPHA_BOUNDARY_PROBE" in pa and "OMEGA_BOUNDARY_PROBE" in pb:
+                            n_eq = 0
+                            lim = min(len(pa), len(pb))
+                            while n_eq < lim and pa[n_eq] == pb[n_eq]: n_eq += 1
+                            exact_prefix = pa[:n_eq]
+                except Exception as e:
+                    print(f"[KV] apply-template prefix probe skipped: {e}", flush=True)
+            if exact_prefix:
+                rc = await sv.client().post("/completion", json={"prompt": exact_prefix, "n_predict": 0, "stream": False, "id_slot": sl, "cache_prompt": True})
+                if rc.status_code == 200:
+                    saved = await ring_save(sv, "core", slot=sl, filename=fn)
+                    if saved.get("saved"):
+                        topo = {"slots": sv.slots, "kv_pool": "unified" if sv.kv_unified else "split", "kv": sv.meta.get("kv", "")}
+                        print(f"""[KV] core_finalize: {fn} saved ({saved.get("n_saved")} tok, method=exact_prefix, {sv.slots} slot(s), {topo["kv_pool"]})""", flush=True)
+                        return {**saved, **topo, "method": "exact_prefix", "prefix_chars": len(exact_prefix)}
+                    print(f"[KV] exact_prefix n_predict=0 produced empty save ({saved}); falling back", flush=True)
+            # Fallback for older builds without /apply-template or n_predict=0 caching
+            prefill = list(msgs) + ([{"role": "user", "content": "."}] if sys_only else [])
             r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, **({"reasoning_budget": 0} if not think_flag else {}), **ctk})
             if r.status_code != 200:
                 return {"saved": False, "slot": sl, "file": fn, "reason": f"prefill HTTP {r.status_code}: {r.text[:500]}"}
-        return await ring_save(sv, "core", slot=sl, filename=fn)
+            method_used = "chat_fallback"
+        saved = await ring_save(sv, "core", slot=sl, filename=fn)
+        topo = {"slots": sv.slots, "kv_pool": "unified" if sv.kv_unified else "split", "kv": sv.meta.get("kv", "")}
+        if saved.get("saved"):
+            print(f"""[KV] core_finalize: {fn} saved ({saved.get("n_saved")} tok, method={method_used}, {sv.slots} slot(s), {topo["kv_pool"]})""", flush=True)
+        return {**saved, **topo, "method": method_used}
     finally:
         jobs.JOBS.pop(jid, None)
 
