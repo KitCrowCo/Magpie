@@ -35,7 +35,27 @@ class Job:
         self.pieces, self.timings, self.service, self.need, self.cancelled, self.result, self.record, self.granted, self.wait_load, self.background, self.holds_slot = 0, {}, None, None, False, None, {}, asyncio.Event(), None, False, False
         JOBS[self.id] = self
 
-    def public(self) -> dict: return {"id": self.id, "capability": self.capability, "kind": self.capability, "adapter": self.adapter.name, "model": self.model, "session": self.session, "phase": self.phase, "priority": self.priority, "age_s": round(time.time() - self.t0, 1), "service": self.service.name if self.service else None, "timings": self.timings, "progress": self.record.get("progress"), "out_n": self.out_n, "ctx": self.record.get("ctx"), **({"live_tps": round(self.out_n / max(time.time() - self.t_first, 0.001), 1)} if self.t_first and self.out_n else {})}
+    def public(self) -> dict:
+        now = time.time()
+        wait_s = round(((self.t_grant or now) - self.t0), 1)
+        read_s = round(((self.t_first or now) - self.t_grant), 1) if self.t_grant else 0.0
+        write_s = round((now - self.t_first), 1) if self.t_first else 0.0
+        live_read_tps = self.timings.get("read_tps")
+        if not live_read_tps and self.t_first and self.t_grant and self.record.get("prompt_est"):
+            live_read_tps = round(float(self.record["prompt_est"]) / max(self.t_first - self.t_grant, 0.05), 1)
+        return {
+            "id": self.id, "capability": self.capability, "kind": self.capability,
+            "adapter": self.adapter.name, "model": self.model, "session": self.session,
+            "phase": self.phase, "priority": self.priority,
+            "age_s": round(now - self.t0, 1), "wait_s": wait_s, "read_s": read_s, "write_s": write_s,
+            "service": self.service.name if self.service else None,
+            "timings": self.timings, "progress": self.record.get("progress"),
+            "out_n": self.out_n, "prompt_est": self.record.get("prompt_est"),
+            "ctx": self.record.get("ctx"),
+            **({"why_queued": self.record["why_queued"]} if self.phase == "queued" and self.record.get("why_queued") else {}),
+            **({"live_read_tps": live_read_tps} if live_read_tps else {}),
+            **({"live_tps": round(self.out_n / max(now - self.t_first, 0.001), 1)} if self.t_first and self.out_n else {}),
+        }
 
 # --- Running one job ---
 
@@ -53,12 +73,18 @@ async def _run(job: Job):
             kick()
             await job.granted.wait()
             if job.wait_load: raise job.wait_load   # the load this job waited for failed
-            job.phase, job.t_grant = "running", time.time()
+            job.phase = "reading" if job.capability in ("chat", "generate", "vision", "decide", "embed") else "running"
+            job.t_grant = time.time()
+            job.record.pop("why_queued", None)
             job.service.last_use = time.time()
-        else: job.phase, job.t_grant = "running", time.time()
+        else:
+            job.phase = "reading" if job.capability in ("chat", "generate", "vision", "decide", "embed") else "running"
+            job.t_grant = time.time()
         async for ev in job.adapter.run(job, job.service):
             job.t_moved = time.time()
-            if job.t_first is None and ev.get("type") in ("text", "thinking", "tool_calls", "result"): job.t_first = time.time()
+            if job.t_first is None and ev.get("type") in ("text", "thinking", "tool_calls", "result"):
+                job.t_first = time.time()
+                if ev.get("type") in ("text", "thinking", "tool_calls"): job.phase = "writing"
             if ev.get("type") in ("text", "thinking"): job.out_n += 1   # pieces streamed so far: about one token each from the model programs here, so a running job's speed can be seen before its own figures come at the end
             t = ev.get("type")
             if t == "usage":
@@ -99,7 +125,13 @@ def _timings(job: Job) -> dict:
     if t.get("prompt_ms") is None and job.t_first and job.t_grant: t["prompt_ms"] = round((job.t_first - job.t_grant) * 1000, 1)
     if t.get("gen_n") is None and job.pieces: t["gen_n"] = job.pieces
     if not t.get("gen_ms") and job.pieces: t["gen_ms"] = round(now * 1000 - since, 1)
-    t.update(total_ms=round((now - job.t0) * 1000, 1), wait_ms=round(((job.t_grant or now) - job.t0) * 1000, 1), **({"ttft_ms": round((job.t_first - job.t0) * 1000, 1)} if job.t_first else {}), **({"tps": round(t["gen_n"] / (t["gen_ms"] / 1000), 2)} if t.get("gen_n") and t.get("gen_ms") else {}))
+    t.update(
+        total_ms=round((now - job.t0) * 1000, 1),
+        wait_ms=round(((job.t_grant or now) - job.t0) * 1000, 1),
+        **({"ttft_ms": round((job.t_first - job.t0) * 1000, 1)} if job.t_first else {}),
+        **({"read_tps": round(float(t["prompt_n"]) / (float(t["prompt_ms"]) / 1000.0), 1)} if t.get("prompt_n") and t.get("prompt_ms") and float(t["prompt_ms"]) > 0 else {}),
+        **({"tps": round(float(t["gen_n"]) / (float(t["gen_ms"]) / 1000.0), 2)} if t.get("gen_n") and t.get("gen_ms") and float(t["gen_ms"]) > 0 else {}),
+    )
     return t
 
 def _finish(job: Job):
@@ -183,30 +215,55 @@ def _admits(job: Job, s) -> bool:
     return sum(1 for j in JOBS.values() if j.holds_slot and j.priority < 0 and j.service is s) < max(1, math.ceil(s.slots * min(1.0, share)))
 
 def _tick():
-    """Two passes. First, everything that can run on what is already up runs: that is what keeps two alternating models from reloading per request. Then the jobs left, oldest first, may load - only into memory no running work holds, unless they have waited past max_hold_s (or carry a priority), which closes what stands in the way."""
+    """Two passes. First, everything that can run on what is already up runs: that is what keeps two alternating models from reloading per request. Then the jobs left, oldest first, may load - recording exact `why_queued` whenever a job must wait."""
+    # Reap any completed/stale tasks left in _LOADING so a finished task can never wedge the queue
+    for k in [k for k, t in list(_LOADING.items()) if t is None or t.done()]:
+        _LOADING.pop(k, None)
     hold, now = float(settings.get("scheduler.max_hold_s", 900)), time.time()
     for job in list(QUEUE):
         s = job.need["service"]
-        if s.name not in _LOADING and s.ready() and not s.closing and s.active < s.slots and job.adapter.fits(s, job) and _admits(job, s): _grant(job)
+        if s.name in _LOADING:
+            job.record["why_queued"] = f"loading/stopping {s.name}"
+        elif not s.ready():
+            job.record["why_queued"] = f"{s.name} is {s.status}"
+        elif s.closing:
+            job.record["why_queued"] = f"{s.name} closing (active={s.active})"
+        elif s.active >= s.slots:
+            job.record["why_queued"] = f"all {s.slots} slot(s) busy on {s.name}"
+        elif not job.adapter.fits(s, job):
+            job.record["why_queued"] = f"reconfiguring {s.name} (loaded config does not fit request)"
+        elif not _admits(job, s):
+            job.record["why_queued"] = f"background priority ({job.priority}) yielding/paused"
+        else:
+            job.record.pop("why_queued", None)
+            _grant(job)
     for job in list(QUEUE):
         s = job.need["service"]
         if s.name in _LOADING or (s.ready() and not s.closing and job.adapter.fits(s, job)): continue   # being loaded, or the right service with every slot working
-        if job.priority < 0 and float(settings.get("scheduler.background_share", 1.0)) <= 0: continue   # background work paused: it loads nothing either
+        if job.priority < 0 and float(settings.get("scheduler.background_share", 1.0)) <= 0:
+            job.record["why_queued"] = "background work paused (scheduler.background_share=0)"
+            continue
         urgent = job.priority > 0 or (job.priority == 0 and now - job.t0 > hold)   # background work never makes other work stop, however long it waits
         if s.running() and s.active:                                                                    # the same service in another configuration, still working
+            job.record["why_queued"] = f"waiting for {s.active} active job(s) on {s.name} to finish before reload"
             if urgent: s.closing = True
             continue
-        if s.closing: continue
+        if s.closing:
+            job.record["why_queued"] = f"waiting for {s.name} to finish stopping"
+            continue
         solo = budget.alone(s.name, job.need)
         b = budget.fits(job.need.get("ram_gb", 0.0) - (budget.LEASES.get(s.name, {}).get("ram_gb", 0.0) if s.running() else 0.0), services.REG, exclude=s.name, alone=solo)
         if b["busy"]:
             job.record["blocked"] = b
+            job.record["why_queued"] = f"""waiting on busy {", ".join(b["busy"])} for memory"""
             if urgent:
                 for n in b["busy"]: services.get(n).closing = True
             continue
         if not b["fits"] and not b["evict"]:
+            job.record["why_queued"] = f"""short {b["short_gb"]} GB RAM (wait_for_memory=on)"""
             if not settings.get("scheduler.wait_for_memory", False): _fail_waiting(job, RuntimeError(f"""not enough memory for {s.name}: short {b["short_gb"]} GB with everything stoppable stopped (see resources in node.json, and /budget)"""))
             continue
+        job.record["why_queued"] = f"starting {s.name}"
         budget.lease(s.name, job.need.get("ram_gb", 0.0), job.need.get("gpu_gb", 0.0), keep=job.need.get("keep", False), why=job.capability, model=str(job.need.get("label") or job.model or ""))
         s.alone = solo
         _LOADING[s.name] = spawn(_load(job, b["evict"]))
@@ -231,7 +288,7 @@ def _stalls():
     if (lim := float(settings.get("scheduler.stall_s", 1200))) <= 0: return
     by = {}
     for j in JOBS.values():
-        if j.phase == "running" and j.service and j.task: by.setdefault(j.service.name, (j.service, []))[1].append(j)
+        if j.phase in ("running", "reading", "writing") and j.service and j.task: by.setdefault(j.service.name, (j.service, []))[1].append(j)
     for s, js in by.values():
         if s.name in _LOADING or (quiet := time.time() - max(max(j.t_moved, j.t_grant or 0) for j in js)) <= lim: continue
         why = f"stalled: none of the {len(js)} request(s) running on {s.name} gave anything for {quiet:.0f} s (scheduler.stall_s {lim:.0f}); the program was ended so they can be sent again"

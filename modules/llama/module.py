@@ -246,6 +246,7 @@ def projector(m: dict) -> tuple:
 
 def _mmproj(m: dict) -> list: return [p] if (p := projector(m)[0]) else []
 def _proj_used(m: dict): return (_mmproj(m) or [None])[0] if os.getenv("LLAMA_MMPROJ", "auto") != "off" else None
+def _effective_bytes(m: dict) -> int: return int(m.get("size") or 0) + (_fsize(mm) if (mm := _proj_used(m)) else 0)
 
 def _caps(m: dict) -> list:
     if own := _own(m).get("capabilities"): return list(own)
@@ -515,16 +516,21 @@ class MainServer(Service):
         room = budget.can_free(services.REG, self.name, alone=empty)
         optim.gpu_room(None if empty or (free := optim.gpu_free_gb(room)) is None else free + ((budget.LEASES.get(self.name) or {}).get("gpu_gb", 0.0) if self.alive() else 0.0))
         s = optim.setup(meta, {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {}), "_slots": n, "_ram_room_gb": room}, model["name"])
-        return s, optim.plan(model["size"], meta, s, model["name"])
+        return s, optim.plan(_effective_bytes(model), meta, s, model["name"])
 
     def slots_plan(self, model: dict, meta: dict, body: dict, most: int = 0, fresh: bool = True) -> tuple:
         o = {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}
+        if not optim.info().get("probed_gpu_bytes"):
+            try: optim.probe_gpu_heap(server_bin())
+            except Exception: pass
         # Portal Server override: enact Portal's plan (parallel, num_ctx, kv_cache_type, min_slots) directly.
         # Keep ngl non-firm so Magpie's probed GPU/GTT ceiling tunes layer offload safely instead of forcing fits=False and collapsing to -np 1.
         if o.get("portal_plan"):
             min_n = max(0, int(o.get("min_slots") or 0))
             want_n = max(1, int(o.get("parallel") or 1), min_n)
-            per_ctx = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1))) or 32768
+            kv_pool_req = str(o.get("kv_pool") or "").strip().lower()
+            portal_tot = int(o.get("portal_total_ctx") or 0)
+            per_ctx = int(o.get("num_ctx") or 0) or (portal_tot // max(1, int(o.get("parallel") or 1))) or 32768
             ram, gpu = (0.0, 0.0) if body.get("_empty") else budget.held_by_others(self.name)
             optim.reserve_external(gpu, ram, "other services on this node")
             room = budget.can_free(services.REG, self.name, alone=bool(body.get("_empty")))
@@ -532,20 +538,41 @@ class MainServer(Service):
             want_kv = o.get("kv_cache_type") or "q8_0"
             kv_floor = str(settings.get("llama.parallel_kv_floor", "q8_0") or "")
             kv_tries = list(dict.fromkeys([want_kv, *(["q8_0"] if want_kv in ("f16", "bf16") else []), *([kv_floor] if kv_floor and kv_floor != want_kv else [])]))
-            # Strip Portal's ngl estimate when tuning so Magpie's probed GPU ceiling picks max safe GPU layers for n_try slots
             base_o = {k: v for k, v in o.items() if k not in ("ngl", "num_gpu", "portal_total_ctx")}
-            best_res = None
+            # Measure single-slot baseline GPU offload so multi-slot packing NEVER silently dumps all layers onto CPU (ngl=0)!
+            s1 = optim.setup(meta, {**body, **base_o, "num_ctx": per_ctx, "kv_cache_type": kv_tries[0], "firm": ["ctx", "kv_cache_type"], "_slots": 1, "_ram_room_gb": room}, model["name"])
+            eff_b = _effective_bytes(model)
+            pl1 = optim.plan(eff_b, meta, s1, model["name"])
+            base_ngl = _ngl_of(pl1, meta)
+            best_gpu, best_partial, best_any = None, None, None
             for kv_try in kv_tries:
                 for n_try in range(want_n, 0, -1):
-                    tot = per_ctx * n_try
+                    tot = portal_tot if (kv_pool_req == "unified" and portal_tot >= per_ctx) else (per_ctx * n_try)
+                    # Pass 1: try with GPU floor preserved when GPU offload is possible
+                    for ngl_fl in ([base_ngl] if base_ngl > 0 else [0]):
+                        floors = {**(base_o.get("floors") or {}), **({"ngl": ngl_fl} if ngl_fl > 0 else {})}
+                        enacted_opts = {**base_o, "num_ctx": tot, "kv_cache_type": kv_try, "firm": ["ctx", "kv_cache_type"], **({"floors": floors} if floors else {})}
+                        enacted = {**body, "options": enacted_opts}
+                        s = optim.setup(meta, {**enacted, **enacted_opts, "_slots": n_try, "_ram_room_gb": room}, model["name"])
+                        pl = optim.plan(eff_b, meta, s, model["name"])
+                        ram_ok = pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= room
+                        ng_got = _ngl_of(pl, meta)
+                        if ram_ok and ng_got >= base_ngl and best_gpu is None:
+                            best_gpu = (n_try, s, pl)
+                            return best_gpu
+                    # Pass 2: allow partial GPU offload (>0 layers) before ever accepting CPU-only ngl=0
                     enacted_opts = {**base_o, "num_ctx": tot, "kv_cache_type": kv_try, "firm": ["ctx", "kv_cache_type"]}
                     enacted = {**body, "options": enacted_opts}
                     s = optim.setup(meta, {**enacted, **enacted_opts, "_slots": n_try, "_ram_room_gb": room}, model["name"])
-                    pl = optim.plan(model["size"], meta, s, model["name"])
-                    best_res = (n_try, s, pl)
-                    if pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= room:
-                        return best_res
-            return best_res
+                    pl = optim.plan(eff_b, meta, s, model["name"])
+                    ram_ok = pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= room
+                    ng_got = _ngl_of(pl, meta)
+                    if ram_ok and ng_got > 0 and (best_partial is None or ng_got > _ngl_of(best_partial[2], meta)):
+                        best_partial = (n_try, s, pl)
+                    if best_any is None or (ram_ok and not best_any[2].get("fits")):
+                        best_any = (n_try, s, pl)
+            if best_partial is not None: return best_partial
+            return best_any
         asked, most = _asked_ctx(body), most or parallel(model)
         if asked and "ctx" in optim.firm_params(optim.load_rules(), o):
             if (n := int(o.get("parallel") or 0)): return n, *self.budget_plan(model, meta, body, n)
@@ -570,20 +597,27 @@ class MainServer(Service):
         s, plan = self.budget_plan(model, meta, body, lo)
         return lo, s, {**plan, "at_once_why": why or (f"""{most} is the most wanted here ({"the pool's number" if pools.wanted(model["name"]) else "llama.parallel"})""" if lo > 1 else "")}
 
-    def satisfied(self, model: dict, body: dict) -> bool:
+    def satisfied(self, model: dict, body: dict, is_warm: bool = False) -> bool:
+        """True whenever the running server already holds this exact model/LoRAs/mmproj with enough slots and per-slot context.
+        Never rejects a compatible concurrent request (with or without `portal_plan`) over benign `sigc` mismatches, which previously set `s.closing = True` and serialized parallel streams into `1 running, 2 queued`."""
         if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(held_loras(body)[0]) and self.mmproj == _proj_used(model)): return False
         o = body.get("options") if isinstance(body.get("options"), dict) else {}
         kv_req = str(o.get("kv_pool") or "").strip().lower()
-        if kv_req and (kv_req == "unified") != bool(self.kv_unified): return False
-        if o.get("portal_plan"):
-            want_n = max(1, int(o.get("parallel") or 1), int(o.get("min_slots") or 0))
-            want_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)))
-            total_ctx = int((self.plan.get("params") or {}).get("ctx") or 0)
-            have_per = total_ctx if self.kv_unified else (total_ctx // max(1, self.slots))
-            return max(self.slots, self.req_slots) >= want_n and (not want_per or max(have_per, self.req_per_ctx) >= want_per)
-        if parallel(model) > self.most: return False
-        body = _scaled(body, self.slots)
-        return optim.satisfies(self.plan, optim.setup(model_meta_sync(model), {**body, **o, "_slots": self.slots}, model["name"]))
+        if kv_req in ("unified", "split") and (kv_req == "unified") != bool(self.kv_unified): return False
+        want_n = max(int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
+        want_per = int(o.get("num_ctx") or body.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)) if o.get("portal_total_ctx") else 0)
+        total_ctx = int((self.plan.get("params") or {}).get("ctx") or self.meta.get("ctx") or 0)
+        have_per = total_ctx if self.kv_unified else (total_ctx // max(1, self.slots))
+        want_kv = str(o.get("kv_cache_type") or "").strip().lower()
+        have_kv = str((self.plan.get("params") or {}).get("kv_cache_type") or self.meta.get("kv") or "").strip().lower()
+        # Only reload for kv_cache_type if explicitly requested by a portal_plan warm/load call (never mid-session from routine chat/branch turns)
+        if is_warm and o.get("portal_plan") and want_kv and have_kv and want_kv != have_kv and self.active == 0:
+            return False
+        slots_ok = (not want_n) or (max(self.slots, self.req_slots) >= want_n)
+        ctx_ok = (not want_per) or (max(have_per, self.req_per_ctx) >= want_per)
+        if slots_ok and ctx_ok:
+            return True
+        return False
 
     async def before_stop(self):
         if self.slots > 1: return
@@ -746,7 +780,19 @@ class LlamaAdapter(Adapter):
         self.main = MainServer()
 
     def models(self) -> list: return [_model_entry(m) for m in scan_models()]
-    def status(self) -> dict: return {"server_bin": server_bin(), "features": _binary_features(), "scanned_roots": _gguf_roots(), "scanned_models": [m["name"] for m in scan_models()], "main_speed": SPEED, "last_crash": {k: last_crash().get(k) for k in ("t", "model", "kind")} if last_crash() else None}
+    def status(self) -> dict:
+        inf = optim.info()
+        return {
+            "server_bin": server_bin(), "features": _binary_features(),
+            "backend": inf.get("backend"), "tags": inf.get("tags") or [],
+            "vram_gb": round((inf.get("vram") or 0) / 1e9, 2),
+            "gtt_gb": round((inf.get("gtt") or 0) / 1e9, 2),
+            "probed_gpu_gb": round((inf.get("probed_gpu_bytes") or 0) / 1e9, 2),
+            "probed_gpu_source": inf.get("probed_gpu_source") or "",
+            "scanned_roots": _gguf_roots(), "scanned_models": [m["name"] for m in scan_models()],
+            "main_speed": SPEED,
+            "last_crash": {k: last_crash().get(k) for k in ("t", "model", "kind")} if last_crash() else None,
+        }
     def _role(self, job) -> str:
         cap = job.body.get("_warm_role") if job.capability == "warm" and isinstance(job.body, dict) else job.capability
         return {"embed": "embed", "decide": "decide"}.get(cap, "main")
@@ -776,8 +822,9 @@ class LlamaAdapter(Adapter):
         async def load(j):
             sv.meta = {"model": m["name"], "ctx": int(r_ctx or 0), "parallel": int(r_np or 1)}
             args = [server_bin(), "--host", "127.0.0.1", "--port", "{port}", "-m", m["path"], "-np", str(r_np), *_whole_input(r_args)]
+            used_before = optim.gpu_used_bytes()
             if not await sv.start(args, optim.node_env(), sig=sig): raise RuntimeError(f"""llama:{role} did not start ({sv.status}): {" | ".join(sv.tail(3))}""")
-            sv.measure()
+            sv.measure(max(0.0, (optim.gpu_used_bytes() - used_before) / 1e9))
         return {"service": sv, "est_gb": m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), "ram_gb": min(m["size"] / 1e9 * float(settings.get("llama.role_ram_factor", 1.2)), budget.can_free(services.REG, sv.name)), "keep": keep_role, "label": m["name"], "load": load}
 
     def plan(self, capability: str, model: str, want: dict) -> dict:
@@ -805,8 +852,13 @@ class LlamaAdapter(Adapter):
         if not m: return True
         if not isinstance(service, MainServer):
             _, r_ctx, r_np = _role_args(self._role(job), job.body)
+            if service.ready() and (service.meta or {}).get("model") == m["name"]:
+                have_ctx = int((service.meta or {}).get("ctx") or 0)
+                have_np = int((service.meta or {}).get("parallel") or 1)
+                if (not int(r_ctx or 0) or have_ctx >= int(r_ctx or 0)) and have_np >= int(r_np or 1):
+                    return True
             return service.sig == f"""{m["name"]}:{r_ctx}:{r_np}"""
-        return service.satisfied(m, job.body) and not self._more_for_background(service, m, job)
+        return service.satisfied(m, job.body, is_warm=(job.capability == "warm")) and not self._more_for_background(service, m, job)
 
     def _more_for_background(self, sv, m: dict, job) -> bool:
         if opt(job.body, "portal_plan") or job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
@@ -891,13 +943,72 @@ class LlamaAdapter(Adapter):
                 sent = effort_for(sv.model, body.get("reasoning_effort"))
                 spec = {**CHAT, "think": None, "effort_field": None} if facts(name).get("kwargs") is False else CHAT
                 gen = oai.chat_events(sv.client(), {**body, "reasoning_effort": sent}, spec, extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, extra, stall, seen)
-                async for ev in gen:
-                    if ev["type"] in ("text", "thinking", "tool_calls"): got = True
-                    if ev["type"] == "usage": _log_stats(job.capability, name, ev)
-                    if ev["type"] == "done":
-                        job.record["full"], job.record["calls"] = ev.pop("_full", None), ev.pop("_calls", None)
-                    if think_off and ev.get("type") == "thinking": continue
-                    yield ev
+                est_prompt_tok = max(64, len(json.dumps(body.get("messages") or body.get("prompt") or "", default=str)) // 4)
+                job.record["prompt_est"] = est_prompt_tok
+                est_prefill_s = est_prompt_tok / 60.0   # conservative floor for active pace check
+                check_after_s = max(25.0, min(2.0 * max(15.0, est_prefill_s), est_prefill_s + 60.0))
+                hard_prefill_cap_s = max(180.0, est_prefill_s * 4.0)
+                ait = gen.__aiter__()
+                quiet_started = time.time()
+                last_slot_sig, stuck_checks, idle_checks = None, 0, 0
+                next_task = asyncio.create_task(ait.__anext__())
+                try:
+                    while True:
+                        wait_slice = 15.0
+                        done_set, _ = await asyncio.wait({next_task}, timeout=wait_slice)
+                        if not done_set:
+                            # CRITICAL: asyncio.wait() does NOT cancel next_task, so the HTTP stream to llama-server stays 100% intact!
+                            quiet_s = time.time() - quiet_started
+                            if quiet_s < check_after_s:
+                                yield {"type": "progress", "phase": "working", "quiet_s": round(quiet_s, 1)}
+                                continue
+                            probe = await _probe_slot_liveness(sv, pinned_slot)
+                            if probe["dead"]:
+                                raise asyncio.TimeoutError(f"llama-server unresponsive during active check ({probe['why']})")
+                            if probe["processing"]:
+                                idle_checks = 0
+                                if not got:
+                                    # Legitimate prompt prefill: n_decoded stays 0 until first token; allow up to hard_prefill_cap_s while slot reports processing
+                                    if quiet_s > hard_prefill_cap_s:
+                                        raise asyncio.TimeoutError(f"llama-server prefill exceeded {hard_prefill_cap_s:.0f}s with no first token ({probe['detail']})")
+                                    yield {"type": "progress", "phase": "prefilling", "quiet_s": round(quiet_s, 1), "detail": probe["detail"]}
+                                    continue
+                                cur_sig = probe["sig"]
+                                if last_slot_sig is not None and cur_sig == last_slot_sig:
+                                    stuck_checks += 1
+                                else:
+                                    stuck_checks = 0
+                                last_slot_sig = cur_sig
+                                if stuck_checks >= 3:
+                                    raise asyncio.TimeoutError(f"llama-server decode froze on slot {pinned_slot if pinned_slot is not None else 'any'} (0 progress across 3 checks after {quiet_s:.0f}s)")
+                                yield {"type": "progress", "phase": "decoding", "quiet_s": round(quiet_s, 1), "detail": probe["detail"]}
+                                continue
+                            # Server is up, stream open, yet NO slot is processing (orphaned / deadlocked request)
+                            idle_checks += 1
+                            if idle_checks >= 3:
+                                raise asyncio.TimeoutError(f"llama-server reports all slots idle while request waited {quiet_s:.0f}s (orphaned request)")
+                            yield {"type": "progress", "phase": "checking_slot", "quiet_s": round(quiet_s, 1), "detail": probe["detail"]}
+                            continue
+                        try:
+                            ev = next_task.result()
+                        except StopAsyncIteration:
+                            next_task = None
+                            break
+                        next_task = asyncio.create_task(ait.__anext__())
+                        quiet_started = time.time()
+                        stuck_checks, idle_checks = 0, 0
+                        check_after_s = 25.0
+                        if ev["type"] in ("text", "thinking", "tool_calls"): got = True
+                        if ev["type"] == "usage": _log_stats(job.capability, name, ev)
+                        if ev["type"] == "done":
+                            job.record["full"], job.record["calls"] = ev.pop("_full", None), ev.pop("_calls", None)
+                        if think_off and ev.get("type") == "thinking": continue
+                        yield ev
+                finally:
+                    if next_task is not None and not next_task.done():
+                        next_task.cancel()
+                        try: await next_task
+                        except (asyncio.CancelledError, StopAsyncIteration, Exception): pass
                 optim.mark(sv.plan.get("model"), "ok" if sv.alive() else "clear", gb, ram_gb=ram)
                 return
             except HTTPException as e:
@@ -907,11 +1018,12 @@ class LlamaAdapter(Adapter):
                 if sent: learn(name, efforts=ok)
                 else: learn(name, kwargs=False)
                 print(f"[LLAMA] {name}: the chat template refused reasoning effort {sent!r} - retrying as learned", flush=True)
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError as te:
+                why_w = str(te) or f"no output in {stall}s"
                 optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
-                await sv.kill("no output: wedged")
+                await sv.kill(f"active watchdog: {why_w}")
                 sv.note_exit(name, gb, kind="stall")
-                raise HTTPException(status_code=503, detail=f"llama-server gave no output in {stall}s - killed as wedged; retry")
+                raise HTTPException(status_code=503, detail=f"Active pace watchdog killed wedged llama-server ({why_w}); ready to retry")
             except httpx.TransportError as e:
                 await asyncio.sleep(1.5)
                 dead = not sv.alive()
@@ -925,6 +1037,27 @@ class LlamaAdapter(Adapter):
             except BaseException:
                 optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
                 raise
+
+async def _probe_slot_liveness(sv: MainServer, pinned_slot=None) -> dict:
+    """Actively probes llama-server GET /slots to distinguish legitimate slow prefill/decode from a wedged or orphaned request."""
+    if not sv.alive(): return {"dead": True, "processing": False, "sig": None, "why": "process exited", "detail": "exited"}
+    try:
+        r = await sv.client().get("/slots", timeout=5.0)
+        if r.status_code != 200:
+            rh = await sv.client().get("/health", timeout=5.0)
+            return {"dead": rh.status_code != 200, "processing": rh.status_code == 200, "sig": None, "why": f"/slots HTTP {r.status_code}", "detail": f"health {rh.status_code}"}
+        slots = r.json() if isinstance(r.json(), list) else []
+        target = next((s for s in slots if pinned_slot is not None and s.get("id") == pinned_slot), None)
+        proc = [s for s in slots if s.get("is_processing") or s.get("state") in (1, 2, "processing")]
+        chosen = target if (target and (target.get("is_processing") or target.get("state") in (1, 2, "processing"))) else (proc[0] if proc else target)
+        if chosen and (chosen.get("is_processing") or chosen.get("state") in (1, 2, "processing")):
+            nt = chosen.get("next_token") or [{}]
+            nt0 = nt[0] if isinstance(nt, list) and nt else (nt if isinstance(nt, dict) else {})
+            sig = (chosen.get("id"), chosen.get("id_task"), chosen.get("n_decoded"), chosen.get("n_past"), nt0.get("n_decoded"), nt0.get("n_remain"))
+            return {"dead": False, "processing": True, "sig": sig, "why": "", "detail": f"slot {chosen.get('id')} active (sig={sig})"}
+        return {"dead": False, "processing": False, "sig": None, "why": "all slots idle", "detail": f"{len(slots)} slot(s), 0 processing"}
+    except Exception as e:
+        return {"dead": not sv.alive(), "processing": False, "sig": None, "why": f"{type(e).__name__}: {e}", "detail": str(e)}
 
 def _watch(job, sv):
     e = sv.plan.get("est") or {}

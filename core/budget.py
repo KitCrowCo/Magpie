@@ -5,8 +5,7 @@ import fnmatch, time
 from core import settings, hardware
 
 FOCUS: dict = {}   # model or service name -> {"by", "since"}: a person's current main focus (a portal's Prepare), kept loaded and never made to give way until let go
-LEASES: dict = {}   # service name -> {"ram_gb", "gpu_gb", "keep", "stay", "measured", "why", "model"}
-JITTER_GB = 0.25   # OS MemAvailable naturally fluctuates by ~50-150 MB between need() and fits()
+LEASES: dict = {}   # service name -> {"ram_gb", "gpu_gb", "keep", "role_keep", "stay", "model", "measured", "why"}
 
 def reserve_gb() -> float:
     r = settings.get("resources", {}) or {}
@@ -22,7 +21,12 @@ def kept(name: str, model: str = "") -> str:
 
 def lease(name: str, ram_gb: float, gpu_gb: float = 0.0, keep: bool = False, why: str = "", model: str = ""):
     stay = kept(name, model)
-    LEASES[name] = {"ram_gb": float(ram_gb), "gpu_gb": float(gpu_gb), "keep": keep or bool(stay), "stay": stay, "measured": False, "why": why, "model": model}
+    LEASES[name] = {
+        "ram_gb": float(ram_gb), "gpu_gb": float(gpu_gb),
+        "role_keep": bool(keep), "keep": bool(keep) or bool(stay),
+        "stay": stay, "model": str(model or ""),
+        "measured": False, "why": why,
+    }
 
 def measured(name: str, ram_gb: float, gpu_gb: float = 0.0):
     if name in LEASES: LEASES[name].update(ram_gb=float(ram_gb), gpu_gb=float(gpu_gb), measured=True)
@@ -30,18 +34,25 @@ def measured(name: str, ram_gb: float, gpu_gb: float = 0.0):
 def release(name: str): LEASES.pop(name, None)
 
 def focus(model: str, service: str, by: str, on: bool = True):
-    """A model held as someone's main focus (on) or let go: a running service of it stays (not stopped for room or for being idle) while held."""
+    """A model held as someone's main focus (on) or let go: a running service of it stays (not stopped for room or for being idle) while held.
+    Releasing focus cleanly clears FOCUS and recomputes every lease's stay/keep without wiping role_keep (e.g. llama:decide)."""
     if on:
-        FOCUS[model] = {"by": by, "since": time.time()}
+        key = model or service
+        if key: FOCUS[key] = {"by": by or "someone", "since": time.time()}
         if service in LEASES:
-            LEASES[service].update(model=LEASES[service].get("model") or model, stay=kept(service, model), keep=True)
+            m = LEASES[service].get("model") or model
+            if m and not LEASES[service].get("model"): LEASES[service]["model"] = m
+            st = kept(service, m)
+            LEASES[service].update(stay=st, keep=bool(st) or bool(LEASES[service].get("role_keep")))
         return
+    # Release matching focus entries (empty model = release every focus entry)
     for k in [k for k, v in list(FOCUS.items()) if (not model or k == model) and (not by or v.get("by") == by)]:
         FOCUS.pop(k, None)
     for name, l in LEASES.items():
         m = l.get("model") or ""
-        stay = kept(name, m)
-        l.update(stay=stay, keep=bool(stay))
+        st = kept(name, m)
+        l["stay"] = st
+        l["keep"] = bool(st) or bool(l.get("role_keep"))
 
 def free_gb() -> float:
     """What can be promised right now: memory the machine says is available, less the reserve, less what starting services are about to take (a measured lease is already inside the machine's own number)."""
@@ -57,25 +68,24 @@ def alone(name: str, need: dict) -> bool:
     return bool(need.get("alone")) or any(fnmatch.fnmatch(name, p) for p in settings.get("scheduler.alone", []) or [])
 
 def can_free(services: dict, name: str = "", alone: bool = False) -> float:
-    """The most this service could be given: free now, plus what everything stoppable holds (everything, when it runs alone), plus what it holds or is about to take itself. Leaves JITTER_GB headroom so normal OS MemAvailable fluctuations between need() and fits() never trip a false rejection."""
-    return round(max(0.0, free_gb() + (LEASES.get(name) or {}).get("ram_gb", 0.0) + sum(LEASES.get(s.name, {}).get("ram_gb", 0.0) for s in services.values() if s.name != name and s.running() and (alone or not LEASES.get(s.name, {}).get("keep"))) - JITTER_GB), 2)
+    """The most this service could be given: free now, plus what everything stoppable holds (everything, when it runs alone), plus what it holds or is about to take itself."""
+    return round(free_gb() + (LEASES.get(name) or {}).get("ram_gb", 0.0) + sum(LEASES.get(s.name, {}).get("ram_gb", 0.0) for s in services.values() if s.name != name and s.running() and (alone or not LEASES.get(s.name, {}).get("keep"))) - 0.05, 2)
 
 def fits(need_gb: float, services: dict, exclude: str = "", alone: bool = False) -> dict:
-    """{"fits": bool, "evict": [idle service names to stop, oldest use first], "busy": [names that would also have to go but are working or starting]}. A kept service is never chosen for its memory. Credits exclude's own existing lease (freed when it reloads) and allows a small OS MemAvailable jitter tolerance matching can_free()."""
+    """{"fits": bool, "evict": [idle service names to stop, oldest use first], "busy": [names that would also have to go but are working or starting]}. A kept service is never chosen for its memory."""
     run = sorted((s for s in services.values() if s.name != exclude and s.running()), key=lambda s: (s.active > 0, s.last_use))
     must = [s for s in run if alone or s.alone]
     evict, busy = [s.name for s in must if not s.active and s.status == "up"], [s.name for s in must if s.active or s.status != "up"]
-    own_gb = (LEASES.get(exclude) or {}).get("ram_gb", 0.0) if exclude else 0.0
-    short = need_gb - free_gb() - own_gb - sum((LEASES.get(s.name) or {}).get("ram_gb", 0.0) for s in must)
-    if need_gb <= 0 or short <= JITTER_GB: return {"fits": not busy, "evict": evict, "busy": busy, "short_gb": 0}
+    short = need_gb - free_gb() - sum((LEASES.get(s.name) or {}).get("ram_gb", 0.0) for s in must)
+    if need_gb <= 0 or short <= 0: return {"fits": not busy, "evict": evict, "busy": busy, "short_gb": 0}
     for s in (s for s in run if s not in must):
         l = LEASES.get(s.name) or {}
         if l.get("keep"): continue
-        if short <= JITTER_GB: break
+        if short <= 0: break
         (busy if s.active else evict).append(s.name)
         short -= l.get("ram_gb", 0.0)
-    return {"fits": short <= JITTER_GB and not busy, "evict": evict if short <= JITTER_GB else [], "busy": busy, "short_gb": round(max(short, 0), 2)}
+    return {"fits": short <= 0 and not busy, "evict": evict if short <= 0 else [], "busy": busy, "short_gb": round(max(short, 0), 2)}
 
 def view() -> dict:
     r = settings.get("resources", {}) or {}
-    return {"mode": r.get("mode", "full"), "carve_gb": float(r.get("carve_gb", 4)) if r.get("mode") == "carve" else 0.0, "reserve_gb": reserve_gb(), "ram_total_gb": hardware.facts()["ram_gb"], "ram_avail_gb": round(hardware.mem_avail_gb(), 1), "free_to_promise_gb": round(free_gb(), 1), "leases": LEASES}
+    return {"mode": r.get("mode", "full"), "carve_gb": float(r.get("carve_gb", 4)) if r.get("mode") == "carve" else 0.0, "reserve_gb": reserve_gb(), "ram_total_gb": hardware.facts()["ram_gb"], "ram_avail_gb": round(hardware.mem_avail_gb(), 1), "free_to_promise_gb": round(free_gb(), 1), "focus": FOCUS, "leases": LEASES}

@@ -71,7 +71,7 @@ def _probe(rules: dict) -> dict:
     cards = [{"vendor": _read(f"{d}/vendor"), "device": _read(f"{d}/device"), "vram": int(_read(f"{d}/mem_info_vram_total", "0")), "gtt": int(_read(f"{d}/mem_info_gtt_total", "0"))} for d in sorted(glob.glob("/sys/class/drm/card[0-9]/device"))]
     gpu = next((c for c in cards if c["vendor"] in rules["vendors"]), None)
     vend = rules["vendors"][gpu["vendor"]] if gpu else None
-    apu = bool(gpu) and (gpu["device"] in rules["apu_device_ids"] or (vend == "amd" and "radeon" in (cpu.get("model name") or "").lower()))
+    apu = bool(gpu) and (gpu["device"] in rules["apu_device_ids"] or (vend == "amd" and "radeon" in (cpu.get("model name") or "").lower()) or (gpu["gtt"] > max(gpu["vram"] * 2, 4 * GB) and gpu["gtt"] >= mem["MemTotal"] * 0.4))
     backend = os.getenv("LLAMA_BACKEND") or ("hip" if vend == "amd" and os.path.exists("/opt/rocm") else "vulkan" if vend == "amd" and glob.glob("/usr/share/vulkan/icd.d/*") else "cuda" if vend == "nvidia" else "cpu")
     gfx = sorted({f"gfx{v // 10000}{(v // 100) % 100:x}{v % 100:x}" for p in glob.glob("/sys/class/kfd/kfd/topology/nodes/*/properties") for l in _read(p).splitlines() if l.startswith("gfx_target_version") and (v := int(l.split()[1]))})
     ids = {(_read(f"{c}/physical_package_id"), _read(f"{c}/core_id")) for c in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology")}
@@ -361,7 +361,7 @@ def setup(meta: dict, request: dict, name: str = "") -> dict:
     if not (L and kvt): return {**s, "cands": None, "sig": json.dumps([C, fixed, {n: g[0] for n, g in given.items()}], sort_keys=True, default=str)}
     slots = max(1, int(request.get("_slots") or 1))
     trained = (meta.get("context_length") or f["ctx_unknown_cap"]) * slots
-    dom = {"ctx": sorted({*range(f["ctx_min"], trained + 1, f["ctx_step"]), trained, *([given["ctx"][0]] if given["ctx"][0] and given["ctx"][0] <= trained else [])}), "ngl": list(range(L + 2)) if (f["gpu_frac"] or f["gtt_frac"]) else [0], "kv_cache_type": ko,
+    dom = {"ctx": sorted({*range(f["ctx_min"], trained + 1, f["ctx_step"]), trained, *([given["ctx"][0]] if given["ctx"][0] and given["ctx"][0] <= trained else [])}), "ngl": list(range(L + 2)) if (f["gpu_frac"] or f["gtt_frac"] or int(inf.get("probed_gpu_bytes") or 0) > 0) else [0], "kv_cache_type": ko,
            "ubatch_size": [u for u in rules["ubatch_candidates"] if u <= f["max_ubatch"]] or [min(rules["ubatch_candidates"])]}
     for n in dom:
         if n in cfg["allow"]: dom[n] = [d for d in dom[n] if d in cfg["allow"][n]] or dom[n]
@@ -402,12 +402,13 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
     if c is None: return {**out, "params": {**{n: g[0] for n, g in given.items()}, **s["fixed"]}, "notes": ["no gguf metadata - nothing optimized, given values used"]}
 
     share = 1 / max(C["models_expected"], 1)
-    vram_b = inf["vram"] * f["gpu_frac"] * share
+    eff_gpu_frac = float(f["gpu_frac"] or (0.92 if int(inf.get("probed_gpu_bytes") or 0) > 0 else 0.0))
+    vram_b = inf["vram"] * eff_gpu_frac * share
     host_b = (inf["mem_total"] - C["reserve_gb"] * GB) * share
     probed = int(inf.get("probed_gpu_bytes") or 0)
-    if probed and (f["gpu_frac"] or f["gtt_frac"]) and (not inf.get("apu") or probed > inf["vram"] * 1.1):
-        # Use actual driver-probed allocatable GPU ceiling (capped by host_b + vram_b on unified APUs so OS reserve stays protected)
-        gpu_b = min(probed * f.get("gpu_frac", 0.92), host_b + vram_b) * share
+    if probed and (not inf.get("apu") or probed > inf["vram"] * 1.1 or not f["gtt_frac"]):
+        # Derive GPU ceiling directly from empirical driver probe (llama-server --list-devices) even if static rules did not set gpu_frac
+        gpu_b = min(probed * eff_gpu_frac, host_b + vram_b) * share
         out["notes"].append(f"""GPU ceiling probed ({probed / GB:.1f} GB via {inf.get("probed_gpu_source", "probe")})""")
     else:
         gtt_cap = f.get("gtt_ram_cap")

@@ -91,7 +91,11 @@ class Service:
 
     def info(self) -> dict:
         dead = self.proc is not None and not self.alive()
-        return {"name": self.name, "owner": self.owner, "status": f"exited ({self.proc.returncode})" if dead and self.status == "up" else self.status, "detail": self.detail, "pid": self.proc.pid if self.alive() else None, "network": "contained" if self.sock else "host", "sock": self.sock, "port": self.port or None, "active": self.active, "slots": self.slots, "closing": self.closing, "idle_s": round(time.time() - self.last_use) if self.last_use else None, "rss_gb": self.rss_gb(), "uptime_s": round(time.time() - self.t_up) if self.ready() else 0, "starts": self.starts, "last_exits": self.exits[-3:], "lease": budget.LEASES.get(self.name), "sig": self.sig, **self.meta, **({"log_tail": self.tail(8)} if dead or self.status.startswith("failed") else {})}
+        rss = self.rss_gb()
+        lease = budget.LEASES.get(self.name) or {}
+        gpu_gb = round(float(lease.get("gpu_gb") or 0.0), 2)
+        mem_gb = round(max(rss, float(lease.get("ram_gb") or 0.0), gpu_gb), 2)
+        return {"name": self.name, "owner": self.owner, "status": f"exited ({self.proc.returncode})" if dead and self.status == "up" else self.status, "detail": self.detail, "pid": self.proc.pid if self.alive() else None, "network": "contained" if self.sock else "host", "sock": self.sock, "port": self.port or None, "active": self.active, "slots": self.slots, "closing": self.closing, "idle_s": round(time.time() - self.last_use) if self.last_use else None, "rss_gb": rss, "mem_gb": mem_gb, "gpu_gb": gpu_gb, "uptime_s": round(time.time() - self.t_up) if self.ready() else 0, "starts": self.starts, "last_exits": self.exits[-3:], "lease": budget.LEASES.get(self.name), "sig": self.sig, **self.meta, **({"log_tail": self.tail(8)} if dead or self.status.startswith("failed") else {})}
 
     # --- Starting ---
 
@@ -220,5 +224,18 @@ class Service:
         budget.release(self.name)
 
     def measure(self, gpu_gb: float = 0.0):
-        """Replaces this service's estimate with what it was found to hold."""
-        budget.measured(self.name, self.rss_gb(), gpu_gb)
+        """Replaces this service's estimate with what it was found to hold (accounting for unified APU GTT/system-RAM allocations, not just host RSS)."""
+        rss = self.rss_gb()
+        gpu = max(0.0, float(gpu_gb or 0.0))
+        eff_ram = rss
+        if gpu > 0.05:
+            try:
+                gpus = [g for g in (hardware.facts().get("gpus") or []) if isinstance(g, dict)]
+                vram = sum(float(g.get("vram_gb") or 0.0) for g in gpus)
+                gtt = sum(float(g.get("gtt_gb") or 0.0) for g in gpus)
+                is_apu = any(g.get("integrated") for g in gpus) or (gtt > max(vram * 2.0, 4.0))
+                if is_apu:
+                    eff_ram = round(rss + max(0.0, gpu - vram), 2)
+            except Exception:
+                pass
+        budget.measured(self.name, eff_ram, round(gpu, 2))
