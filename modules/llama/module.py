@@ -1159,23 +1159,22 @@ async def cache_core_finalize(request):
             ctk = {"chat_template_kwargs": {"enable_thinking": think_flag}} if facts(sv.model["name"]).get("kwargs") is not False else {}
             sys_only = all(m.get("role") == "system" for m in msgs)
             exact_prefix = ""
-            if sys_only:
-                # Model-agnostic exact system boundary via /apply-template LCP: stops right before the user's first word
-                # so Hybrid SSM/DeltaNet models (e.g. Qwen3.5 / Inkling-2) never have to roll back recurrent state past a fake "." token!
-                try:
-                    ma = oai.coalesce([*msgs, {"role": "user", "content": "ALPHA_BOUNDARY_PROBE"}])
-                    mb = oai.coalesce([*msgs, {"role": "user", "content": "OMEGA_BOUNDARY_PROBE"}])
-                    ra = await sv.client().post("/apply-template", json={"messages": ma, **ctk})
-                    rb = await sv.client().post("/apply-template", json={"messages": mb, **ctk})
-                    if ra.status_code == 200 and rb.status_code == 200:
-                        pa, pb = str((ra.json() or {}).get("prompt") or ""), str((rb.json() or {}).get("prompt") or "")
-                        if pa and pb and "ALPHA_BOUNDARY_PROBE" in pa and "OMEGA_BOUNDARY_PROBE" in pb:
-                            n_eq = 0
-                            lim = min(len(pa), len(pb))
-                            while n_eq < lim and pa[n_eq] == pb[n_eq]: n_eq += 1
-                            exact_prefix = pa[:n_eq]
-                except Exception as e:
-                    print(f"[KV] apply-template prefix probe skipped: {e}", flush=True)
+            # Exact next-turn boundary via /apply-template LCP: works for BOTH Core Identity KV ([system])
+            # AND Current Stream KV ([system, user1, assistant1, ...]) so Hybrid SSM/DeltaNet models never roll back past a fake "." token!
+            try:
+                ma = oai.coalesce([*msgs, {"role": "user", "content": "ALPHA_BOUNDARY_PROBE"}])
+                mb = oai.coalesce([*msgs, {"role": "user", "content": "OMEGA_BOUNDARY_PROBE"}])
+                ra = await sv.client().post("/apply-template", json={"messages": ma, **ctk})
+                rb = await sv.client().post("/apply-template", json={"messages": mb, **ctk})
+                if ra.status_code == 200 and rb.status_code == 200:
+                    pa, pb = str((ra.json() or {}).get("prompt") or ""), str((rb.json() or {}).get("prompt") or "")
+                    if pa and pb and "ALPHA_BOUNDARY_PROBE" in pa and "OMEGA_BOUNDARY_PROBE" in pb:
+                        n_eq = 0
+                        lim = min(len(pa), len(pb))
+                        while n_eq < lim and pa[n_eq] == pb[n_eq]: n_eq += 1
+                        exact_prefix = pa[:n_eq]
+            except Exception as e:
+                print(f"[KV] apply-template prefix probe skipped: {e}", flush=True)
             if exact_prefix:
                 rc = await sv.client().post("/completion", json={"prompt": exact_prefix, "n_predict": 0, "stream": False, "id_slot": sl, "cache_prompt": True})
                 if rc.status_code == 200:
