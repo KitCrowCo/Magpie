@@ -142,6 +142,7 @@ def probe_gpu_heap(server_bin: str = "") -> dict:
                 res.update(total_bytes=max(totals), free_bytes=max(frees) if frees else max(totals), source="llama-server --list-devices", raw=text.strip()[:400])
         except (OSError, subprocess.SubprocessError) as e:
             res["error"] = str(e)
+    inf["_gpu_probed"] = True
     if res["total_bytes"]:
         inf["probed_gpu_bytes"] = res["total_bytes"]
         inf["probed_gpu_source"] = res["source"]
@@ -373,7 +374,7 @@ def setup(meta: dict, request: dict, name: str = "") -> dict:
     for n, sp in rules["params"].items():
         if sp.get("tuned", True): continue
         v = given[n][0] if given[n][0] is not None else cfg["set"].get(n)
-        fixed[n] = inf["cores"] if v == "physical" else v
+        fixed[n] = (max(1, int(inf["cores"] or 1) - 1) if ("cpu_only" in (inf.get("tags") or []) and int(inf["cores"] or 1) >= 4) else inf["cores"]) if v == "physical" else v
     s = {"mode": mode, "C": C, "rules": rules, "given": given, "info": inf, "cfg": cfg, "L": L, "kvt": kvt, "fixed": fixed, "exps": exps, "fallback": fallback}
     s["sigc"], s["room_gb"] = _sigc(C, fixed), float(request.get("_ram_room_gb") or 0)
     hc = meta.get("head_count"); s["heads"] = max(hc) if isinstance(hc, list) else (hc or 0)

@@ -18,21 +18,22 @@ def models_dir() -> str: return str(settings.location("text_models"))
 def local_dir() -> str: return os.path.join(models_dir(), "gguf_local")
 def lora_dir() -> str: return str(settings.location("loras"))
 def cache_dir() -> str: return str(settings.location("cache"))
-def server_bin() -> str: return drivers.state("llama")["provides"]["server"]
+def server_bin() -> str: return str((drivers.state("llama").get("provides") or {}).get("server") or "")
 
 _BIN_FEAT_CACHE: dict = {}
 
 def _binary_features(bin_path: str = "") -> dict:
-    """Informant probe: inspects installed llama-server --help once (cached by path + mtime) so Magpie reports real binary capabilities instead of guessing flags."""
-    bp = bin_path or server_bin()
-    if not bp or not os.path.exists(bp):
-        return {"kv_unified": False, "no_cache_idle_slots": False, "slot_save_path": False}
+    """Informant probe: inspects installed llama-server --help once (cached by resolved path + mtime) so Magpie only passes CLI flags this exact binary supports (crucial for upstream Windows releases vs custom forks)."""
+    raw = bin_path or server_bin()
+    bp = raw if (raw and os.path.exists(raw)) else (shutil.which(raw) if raw else "")
+    if not bp:
+        return {"kv_unified": False, "no_cache_idle_slots": False, "slot_save_path": False, "load_mode": False, "sps": False}
     try: mt = os.path.getmtime(bp)
     except OSError: mt = 0.0
     key = (bp, mt)
     if key in _BIN_FEAT_CACHE: return dict(_BIN_FEAT_CACHE[key])
     try:
-        p = subprocess.run([bp, "--help"], capture_output=True, text=True, timeout=5.0)
+        p = subprocess.run([bp, "--help"], capture_output=True, text=True, timeout=8.0)
         txt = (p.stdout or "") + "\n" + (p.stderr or "")
     except Exception:
         txt = ""
@@ -40,6 +41,8 @@ def _binary_features(bin_path: str = "") -> dict:
         "kv_unified": "--kv-unified" in txt or "-kvu" in txt,
         "no_cache_idle_slots": "--no-cache-idle-slots" in txt,
         "slot_save_path": "--slot-save-path" in txt,
+        "load_mode": "--load-mode" in txt,
+        "sps": "-sps" in txt or "--slot-prompt-similarity" in txt,
     }
     _BIN_FEAT_CACHE[key] = feats
     return dict(feats)
@@ -527,7 +530,7 @@ class MainServer(Service):
 
     def slots_plan(self, model: dict, meta: dict, body: dict, most: int = 0, fresh: bool = True) -> tuple:
         o = {**body, **(body.get("options") if isinstance(body.get("options"), dict) else {})}
-        if not optim.info().get("probed_gpu_bytes"):
+        if not optim.info().get("_gpu_probed"):
             try: optim.probe_gpu_heap(server_bin())
             except Exception: pass
         # Portal Server override: enact Portal's plan (parallel, num_ctx, kv_cache_type, min_slots) directly.
@@ -649,15 +652,18 @@ class MainServer(Service):
             o = body.get("options") if isinstance(body.get("options"), dict) else {}
             if o.get("draft_model") and not os.path.isabs(o["draft_model"]) and os.path.exists(os.path.join(local_dir(), o["draft_model"])): o["draft_model"] = os.path.join(local_dir(), o["draft_model"])
             self.port = int(self.spec.get("port") or os.getenv("INTERNAL_LLAMA_PORT") or services.free_port())
+            feats = _binary_features(server_bin())
             kv_req = str(opt(body, "kv_pool") or "").strip().lower()
             use_kvu = (kv_req == "unified") and n > 1
             kvu_flags = []
             if use_kvu:
-                feats = _binary_features(server_bin())
                 if not feats.get("kv_unified"):
                     raise HTTPException(status_code=400, detail="Portal requested kv_pool='unified', but this node's llama-server binary does not support --kv-unified.")
                 kvu_flags = ["--kv-unified", *(["--no-cache-idle-slots"] if feats.get("no_cache_idle_slots") else [])]
-            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *(["-sps", "0.0"] if n > 1 else []), *kvu_flags, "--load-mode", os.getenv("LLAMA_LOAD_MODE", "none"), "--slot-save-path", cache_dir(), *optim.cli_args(plan)]
+            lm_flags = ["--load-mode", os.getenv("LLAMA_LOAD_MODE", "none")] if feats.get("load_mode") else []
+            sps_flags = ["-sps", "0.0"] if (n > 1 and feats.get("sps")) else []
+            save_flags = ["--slot-save-path", cache_dir()] if feats.get("slot_save_path") else []
+            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *sps_flags, *kvu_flags, *lm_flags, *save_flags, *optim.cli_args(plan)]
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             req_n = max(n, int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
@@ -1209,6 +1215,28 @@ async def cache_core_finalize(request):
     finally:
         jobs.JOBS.pop(jid, None)
 
+@router.get("/api/llama/slots")
+async def llama_slots_live(request):
+    """Live informant endpoint: returns actual llama-server /slots state + service status + GPU used GB so Portal watchdogs never confuse legitimate prefill/loading with a stall."""
+    sv = _server_for_model(request.query_params.get("model", ""))
+    gpu_gb = round(optim.gpu_used_bytes() / 1e9, 2)
+    base = {"service": sv.name, "model": (sv.model or {}).get("name") if sv.model else "", "status": sv.status, "alive": sv.alive(), "ready": sv.ready(), "rss_gb": sv.rss_gb(), "gpu_used_gb": gpu_gb, "slots": [], "processing": 0}
+    if sv.ready():
+        try:
+            r = await sv.client().get("/slots", timeout=4.0)
+            if r.status_code == 200 and isinstance(r.json(), list):
+                out_s = []
+                for s in r.json():
+                    proc = bool(s.get("is_processing") or s.get("state") in (1, 2, "processing"))
+                    nt = s.get("next_token") or [{}]
+                    nt0 = nt[0] if isinstance(nt, list) and nt else (nt if isinstance(nt, dict) else {})
+                    out_s.append({"id": s.get("id"), "processing": proc, "id_task": s.get("id_task"), "n_decoded": s.get("n_decoded") or nt0.get("n_decoded") or 0, "n_past": s.get("n_past") or 0, "n_remain": nt0.get("n_remain")})
+                base["slots"] = out_s
+                base["processing"] = sum(1 for x in out_s if x["processing"])
+        except Exception as e:
+            base["slots_error"] = f"{type(e).__name__}: {e}"
+    return base
+
 @router.get("/api/cache/list")
 async def cache_list(request): return {"ring_size": KV_RING_SIZE, "free_gb": round(shutil.disk_usage(cache_dir()).free / 1e9, 1), "entries": ring_entries()}
 
@@ -1321,6 +1349,8 @@ def setup(ctx):
     A["adapter"] = LlamaAdapter()
     ctx.add_adapter(A["adapter"])
     ctx.add_router(router)
-    async def startup(): await optim.startup([{"name": m["name"], "size": m["size"], "meta": await model_meta(m)} for m in scan_models()], server_bin=server_bin())
+    async def startup():
+        await asyncio.to_thread(_binary_features, server_bin())
+        await optim.startup([{"name": m["name"], "size": m["size"], "meta": await model_meta(m)} for m in scan_models()], server_bin=server_bin())
     return startup()
 
