@@ -332,6 +332,12 @@ def _held_now(own: str = "") -> str:
 def _too_far_over(plan: dict, own: str = "") -> str:
     e, margin = plan.get("est") or {}, float(settings.get("llama.overcommit_gb", 1))
     if plan.get("fits") is not False or not e.get("ram_gb") or e["ram_gb"] - e.get("host_budget_gb", 0) <= margin: return ""
+    # On Windows, WDDM + virtual commit trims standby/idle working sets dynamically (matching Ollama); allow start when GPU heap + commit cover the model
+    if os.name == "nt" and hasattr(hardware, "win_commit_avail_gb"):
+        g_bud = float(e.get("gpu_budget_gb") or 0.0)
+        commit = float(hardware.win_commit_avail_gb() or 0.0)
+        if g_bud > 0 and float(e.get("gpu_gb") or 0.0) <= g_bud + 0.5 and commit >= float(e["ram_gb"]) + 1.5:
+            return ""
     return f"""not started: {plan.get("model")} at context {e.get("ctx")} needs about {e["ram_gb"]} GB of system RAM ({e.get("gpu_gb")} GB on the GPU) and this machine can give it {e.get("host_budget_gb")} GB now (GPU {e.get("gpu_budget_gb")} GB). Holding memory: {_held_now(own)}. A load this far over can stall the whole machine. Free memory (stop what holds it), lower the context window, or raise llama.overcommit_gb in node.json to try anyway."""
 
 def _exit_said(proc, tail: list) -> str:
@@ -934,16 +940,19 @@ class LlamaAdapter(Adapter):
         if not choices: raise HTTPException(status_code=400, detail="decide needs choices")
         state = b.get("state") if b.get("state") is not None else (b.get("messages") or str(b.get("input") or ""))
         instructions = str(b.get("instructions") or b.get("system") or "Select the best matching option for the state.")
-        try:
-            rs = await sv.client().post("/v1/systemone", json={"state": state, "questions": {"q": {"type": "choice", "instructions": instructions, "criteria": criteria}}})
-            if rs.status_code == 200:
-                ans = ((rs.json().get("answers") or {}).get("q") or {})
-                if (ch := ans.get("choice")):
-                    return {"choice": str(ch), "probabilities": ans.get("probabilities"), "confidence": ans.get("confidence"), "ms": round((time.time() - t0) * 1000), "model": job.model, "mode": "systemone"}
-        except Exception:
-            pass
+        if not getattr(sv, "_no_systemone", False):
+            try:
+                rs = await sv.client().post("/v1/systemone", json={"state": state, "questions": {"q": {"type": "choice", "instructions": instructions, "criteria": criteria}}})
+                if rs.status_code == 200:
+                    ans = ((rs.json().get("answers") or {}).get("q") or {})
+                    if (ch := ans.get("choice")):
+                        return {"choice": str(ch), "probabilities": ans.get("probabilities"), "confidence": ans.get("confidence"), "ms": round((time.time() - t0) * 1000), "model": job.model, "mode": "systemone"}
+                elif rs.status_code in (404, 405, 501):
+                    sv._no_systemone = True
+            except Exception:
+                pass
         msgs = b.get("messages") or [*([{"role": "system", "content": instructions}] if instructions else []), {"role": "user", "content": str(b.get("input") or state)}]
-        r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(msgs), "stream": False, "temperature": 0, "n_predict": int(b.get("max_tokens", 32)), "reasoning_budget": 0, "grammar": "root ::= " + " | ".join(json.dumps(c) for c in choices)})
+        r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(msgs), "stream": False, "cache_prompt": True, "id_slot": 0, "temperature": 0, "n_predict": int(b.get("max_tokens", 12)), "reasoning_budget": 0, "grammar": "root ::= " + " | ".join(json.dumps(c) for c in choices)})
         if r.status_code != 200: raise HTTPException(status_code=r.status_code, detail=r.text)
         return {"choice": ((r.json().get("choices") or [{}])[0].get("message", {}).get("content") or "").strip(), "ms": round((time.time() - t0) * 1000), "model": job.model, "mode": "grammar"}
 

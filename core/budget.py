@@ -1,7 +1,7 @@
 """core/budget.py - the node's memory as one account shared by every service, instead of each engine assuming it owns the machine.
 A lease is what a running or starting service holds: its estimate until it is up, what it was measured to hold after that. fits() says whether a new load can go ahead and, if not, which idle services would have to go first.
 node.json "resources": {"mode": "full" | "carve", "reserve_gb": kept for the OS, "carve_gb": kept for things this node does not control (the portal itself on the machine that hosts it, a desktop, other containers)}. Only "full" assumes everything else on the machine is Magpie's. All three are node settings a manager can set (core/plan.py CORE)."""
-import fnmatch, time
+import fnmatch, os, time
 from core import settings, hardware
 
 FOCUS: dict = {}   # model or service name -> {"by", "since"}: a person's current main focus (a portal's Prepare), kept loaded and never made to give way until let go
@@ -10,7 +10,8 @@ JITTER_GB = 0.25   # OS MemAvailable naturally fluctuates by ~50-200 MB between 
 
 def reserve_gb() -> float:
     r = settings.get("resources", {}) or {}
-    return float(r.get("reserve_gb", 2.5)) + (float(r.get("carve_gb", 4)) if r.get("mode") == "carve" else 0.0)
+    default_res = 1.0 if os.name == "nt" else 2.5
+    return float(r.get("reserve_gb", default_res)) + (float(r.get("carve_gb", 4)) if r.get("mode") == "carve" else 0.0)
 
 def kept(name: str, model: str = "") -> str:
     """Why a service stays loaded ("" when nothing asks it to): its model or service name matches scheduler.keep (globs), or its model is a member on this node of a pool set to keep its members loaded (pools.<name>.keep).

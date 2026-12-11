@@ -445,8 +445,23 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
         gpu_b = max(0.0, GPU_ROOM["gb"] * GB); vram_b = min(vram_b, gpu_b)
         out["notes"].append(f"""GPU budget {GPU_ROOM["gb"]:.1f} GB: what the GPU has free now""")
     if s.get("room_gb") and s["room_gb"] * GB < host_b:
-        host_b = s["room_gb"] * GB
-        out["notes"].append(f"""system-RAM budget {s["room_gb"]:.1f} GB: what this server could be given now""")
+        # On Windows APUs, GlobalMemoryStatusEx.ullAvailPhys excludes reclaimable working sets & WSL2/WDDM standby;
+        # when Windows has virtual commit headroom + probed WDDM GPU heap, do not strangle GPU offload down to ngl=0!
+        win_floor_b = 0.0
+        if os.name == "nt" and inf.get("apu") and gpu_b > 0:
+            try:
+                from core import hardware as _hw
+                commit_g = float(_hw.win_commit_avail_gb() if hasattr(_hw, "win_commit_avail_gb") else 0.0)
+                if commit_g >= (gpu_b / GB) + 2.0:
+                    win_floor_b = min(gpu_b + 0.6 * GB, max(0.0, inf["mem_total"] - 2.5 * GB))
+            except Exception:
+                pass
+        if win_floor_b > s["room_gb"] * GB:
+            host_b = min(host_b, win_floor_b)
+            out["notes"].append(f"""Windows WDDM budget {host_b / GB:.1f} GB (phys free {s["room_gb"]:.1f} GB; Windows trims idle working sets into WDDM shared heap)""")
+        else:
+            host_b = s["room_gb"] * GB
+            out["notes"].append(f"""system-RAM budget {s["room_gb"]:.1f} GB: what this server could be given now""")
     learned = _learned(name)
     if bad := learned.get("bad_gpu_gb"):
         gpu_b = min(gpu_b, (bad - f["bad_margin_gb"]) * GB); vram_b = min(vram_b, gpu_b)
@@ -511,7 +526,7 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
         ctx_pool = [x for x in c["ctx"] if x >= ctx_floor][:1] or c["ctx"][:1]
         kv_pool = [x for x in c["kv_cache_type"] if ko.index(x) >= kv_floor_idx] or c["kv_cache_type"]
         ng_pool = [x for x in c["ngl"] if x >= ngl_floor] or c["ngl"]
-        ctx, kv, ub, ng, gpu, host = min(((ctx, kv, ub, ng, *cost(ctx, kv, ub, ng)[:2]) for ctx in ctx_pool for kv in kv_pool for ub in c["ubatch_size"][:1] for ng in ng_pool), key=lambda t: (over(t), -t[3]))
+        ctx, kv, ub, ng, gpu, host = min(((ctx, kv, ub, ng, *cost(ctx, kv, ub, ng)[:2]) for ctx in ctx_pool for kv in kv_pool for ub in c["ubatch_size"][:1] for ng in ng_pool), key=lambda t: (0 if (t[3] > 0 and t[4] <= gpu_b) else 1, over(t), -t[3]))
         best = (float("inf"), -ctx, -ng, ctx, kv, ub, ng, gpu, host)
         ram_need = ram(gpu, host, kv)
         gpu_over, ram_over = round(max(0.0, gpu - gpu_b) / GB, 2), round(max(0.0, ram_need - host_b) / GB, 2)

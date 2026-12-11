@@ -40,13 +40,25 @@ def _total_gb() -> float: return _win_mem()[0] if os.name == "nt" else os.syscon
 
 # --- Windows (a node there passes work to a local Ollama: no /proc, no /sys) ---
 
-def _win_mem() -> tuple:
-    """(total, available) memory in GB from GlobalMemoryStatusEx."""
+def _win_mem_detail() -> tuple:
+    """(total_gb, avail_phys_gb, page_avail_gb) from GlobalMemoryStatusEx."""
     class M(ctypes.Structure): _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), *((n, ctypes.c_ulonglong) for n in ("total", "avail", "page_total", "page_avail", "virt_total", "virt_avail", "ext"))]
     m = M()
     m.len = ctypes.sizeof(M)
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-    return m.total / 1e9, m.avail / 1e9
+    return m.total / 1e9, m.avail / 1e9, m.page_avail / 1e9
+
+def _win_mem() -> tuple:
+    """(total, available) memory in GB from GlobalMemoryStatusEx."""
+    tot, avail, _ = _win_mem_detail()
+    return tot, avail
+
+def win_commit_avail_gb() -> float:
+    """Available virtual commit (RAM + pagefile) on Windows in GB; 0.0 on non-Windows.
+    Windows trims idle working sets & standby/WDDM shared pools dynamically when Vulkan allocates."""
+    if os.name != "nt": return 0.0
+    try: return round(_win_mem_detail()[2], 2)
+    except Exception: return 0.0
 
 def _win_cpu() -> str:
     import winreg
