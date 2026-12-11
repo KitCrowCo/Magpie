@@ -308,7 +308,7 @@ def _oom_kills() -> int:
 def classify_exit(tail: list, returncode: int = 0, oom_killed: bool = False) -> str:
     if oom_killed: return "memory_host"
     t = "\n".join(tail).lower()
-    if any(k in t for k in ("out of memory", "failed to allocate", "unable to allocate", "std::bad_alloc", "alloc_buffer", "outofdevicememory", "out_of_device_memory", "erroroutofhostmemory", "radv/amdgpu: failed", "failed to load model", "erroroutofdevicememory")): return "memory"
+    if any(k in t for k in ("out of memory", "failed to allocate", "unable to allocate", "std::bad_alloc", "alloc_buffer", "outofdevicememory", "out_of_device_memory", "erroroutofhostmemory", "radv/amdgpu: failed", "erroroutofdevicememory", "not enough memory", "vulkan0: failed to allocate")): return "memory"
     if any(k in t for k in ("rocm error", "invalid device function", "hiperror", "illegal memory access", "hsa_status", "gpu hang", "hw exception", "devicelost", "device_lost", "device lost")): return "gpu_fault"
     if "unknown model architecture" in t or "unknown architecture" in t: return "unsupported"
     return {-9: "killed", 137: "killed", -15: "stopped", 143: "stopped", -11: "crashed", 139: "crashed", -6: "aborted", 134: "aborted", -4: "illegal_instruction", 132: "illegal_instruction"}.get(returncode, "unknown")
@@ -333,7 +333,12 @@ def _too_far_over(plan: dict, own: str = "") -> str:
     if plan.get("fits") is not False or not e.get("ram_gb") or e["ram_gb"] - e.get("host_budget_gb", 0) <= margin: return ""
     return f"""not started: {plan.get("model")} at context {e.get("ctx")} needs about {e["ram_gb"]} GB of system RAM ({e.get("gpu_gb")} GB on the GPU) and this machine can give it {e.get("host_budget_gb")} GB now (GPU {e.get("gpu_budget_gb")} GB). Holding memory: {_held_now(own)}. A load this far over can stall the whole machine. Free memory (stop what holds it), lower the context window, or raise llama.overcommit_gb in node.json to try anyway."""
 
-def _exit_said(proc, tail: list) -> str: return f"""exit {proc.returncode}{" (" + signal.Signals(-proc.returncode).name + ")" if proc.returncode is not None and proc.returncode < 0 and -proc.returncode in signal.valid_signals() else ""}; its last lines: {" | ".join(l.strip() for l in tail[-3:] if l.strip()) or "none"}"""
+def _exit_said(proc, tail: list) -> str:
+    sig_s = (" (" + signal.Signals(-proc.returncode).name + ")") if (proc.returncode is not None and proc.returncode < 0 and -proc.returncode in signal.valid_signals()) else ""
+    noise = ("cleaning up before exit", "exiting due to model loading error")
+    useful = [l.strip() for l in tail if l.strip() and not any(n in l.lower() for n in noise)]
+    picked = useful[-8:] if useful else [l.strip() for l in tail[-5:] if l.strip()]
+    return f"""exit {proc.returncode}{sig_s}; cause lines: {" | ".join(picked) or "none"}"""
 
 async def smoke_test(c: httpx.AsyncClient) -> dict:
     for _ in range(10):
@@ -679,8 +684,13 @@ class MainServer(Service):
                 for _ in range(int(os.getenv("LLAMA_START_TIMEOUT_S", 600))):
                     if self.proc.poll() is not None:
                         await asyncio.sleep(0.5)
-                        kind = self.note_exit(model["name"], plan.get("est", {}).get("gpu_gb", 0))
-                        if kind in ("memory", "memory_host") and _replanned < int(os.getenv("LLAMA_START_REPLANS", 3)): replan = True; break
+                        est_gpu = float((plan.get("est") or {}).get("gpu_gb") or 0.0)
+                        kind = self.note_exit(model["name"], est_gpu)
+                        if kind in ("memory", "memory_host") and _replanned < int(os.getenv("LLAMA_START_REPLANS", 3)):
+                            if kind == "memory" and est_gpu > 2.0:
+                                optim.mark(model["name"], "bad", max(1.0, round(est_gpu - max(1.5, est_gpu * 0.15), 2)))
+                            replan = True
+                            break
                         raise HTTPException(status_code=500, detail=f"""llama-server exited during startup ({kind}{": " + EXIT_HINT[kind] if kind in EXIT_HINT else ""}) - {_exit_said(self.proc, self.tail(40))} - full output at /api/optimizer/last_crash""")
                     try:
                         if (await c.get("/health")).status_code == 200:
