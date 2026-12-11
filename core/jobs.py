@@ -2,7 +2,7 @@
 A job runs in a task of its own and writes events to a queue the HTTP answer reads from. So a client going away, a cancel and a kill all work the same way, and none of them relies on the engine.
 The scheduler holds requests here instead of in each engine's own queue. It prefers work for what is already loaded, so two models alternating on one node do not reload for every request; after scheduler.max_hold_s the oldest waiting job wins and what stands in its way finishes its running work and is stopped (nothing running is ever cut off, unless scheduler.drain_max_s says so). A job with priority above 0 does not wait for max_hold_s.
 Events: {"type": "text"|"thinking", "text"} {"type": "tool_calls", "calls"} {"type": "progress", ...} {"type": "result", "data"} {"type": "usage", ...} {"type": "done", "reason"} {"type": "error", "message", "status"}."""
-import re, math, time, uuid, asyncio, collections
+import re, math, time, uuid, asyncio, collections, traceback
 from core import settings, budget, services, journal, contract, hardware
 
 JOBS: dict = {}                            # id -> a job not yet finished
@@ -81,7 +81,7 @@ async def _run(job: Job):
             job.phase = "reading" if job.capability in ("chat", "generate", "vision", "decide", "embed") else "running"
             job.t_grant = time.time()
         async for ev in job.adapter.run(job, job.service):
-            job.t_moved = time.time()
+            if ev.get("type") != "progress": job.t_moved = time.time()
             if job.t_first is None and ev.get("type") in ("text", "thinking", "tool_calls", "result"):
                 job.t_first = time.time()
                 if ev.get("type") in ("text", "thinking", "tool_calls"): job.phase = "writing"
@@ -156,8 +156,8 @@ def cancel(prefix: str) -> list:
     for k in ids:
         j = JOBS[k]
         j.phase, j.cancelled = "cancelling", True
-        j.adapter.on_cancel(j)
-        j.task.cancel()
+        if getattr(j, "adapter", None) and hasattr(j.adapter, "on_cancel"): j.adapter.on_cancel(j)
+        if getattr(j, "task", None): j.task.cancel()
     return ids
 
 async def kill(scope: str = "requests", service: str = "") -> dict:
@@ -171,7 +171,7 @@ async def kill(scope: str = "requests", service: str = "") -> dict:
 
 def cancel_all() -> list: return [i for k in list(JOBS) for i in cancel(k)]
 def busy() -> bool: return bool(JOBS)
-def view() -> list: return [j.public() for j in JOBS.values()]
+def view() -> list: return [j.public() for j in list(JOBS.values()) if hasattr(j, "public")]
 
 # --- Scheduler ---
 # adapter.need(job) answers {"service": Service, "ram_gb", "gpu_gb", "keep", "label", "load": async fn(job) that brings the service up in the configuration this job needs}. A job can run when its service is ready, not closing, has a free slot, and its configuration fits (adapter.fits).
@@ -212,7 +212,7 @@ def _admits(job: Job, s) -> bool:
     if job.priority >= 0: return True
     share = float(settings.get("scheduler.background_share", 1.0))
     if share <= 0 or any(w.priority >= 0 and w.need["service"] is s for w in QUEUE): return False
-    return sum(1 for j in JOBS.values() if j.holds_slot and j.priority < 0 and j.service is s) < max(1, math.ceil(s.slots * min(1.0, share)))
+    return sum(1 for j in list(JOBS.values()) if getattr(j, "holds_slot", False) and getattr(j, "priority", 0) < 0 and getattr(j, "service", None) is s) < max(1, math.ceil(s.slots * min(1.0, share)))
 
 def _tick():
     """Two passes. First, everything that can run on what is already up runs: that is what keeps two alternating models from reloading per request. Then the jobs left, oldest first, may load - recording exact `why_queued` whenever a job must wait."""
@@ -287,10 +287,12 @@ def _stalls():
     """A program whose running requests have all given nothing for scheduler.stall_s (a hung server: tokens stopped, the GPU stuck) is ended: its requests fail with the reason, so callers and pools send them again, and the next request starts it afresh."""
     if (lim := float(settings.get("scheduler.stall_s", 1200))) <= 0: return
     by = {}
-    for j in JOBS.values():
-        if j.phase in ("running", "reading", "writing") and j.service and j.task: by.setdefault(j.service.name, (j.service, []))[1].append(j)
+    for j in list(JOBS.values()):
+        sv, tk = getattr(j, "service", None), getattr(j, "task", None)
+        if getattr(j, "phase", "") in ("running", "reading", "writing") and sv and tk:
+            by.setdefault(sv.name, (sv, []))[1].append(j)
     for s, js in by.values():
-        if s.name in _LOADING or (quiet := time.time() - max(max(j.t_moved, j.t_grant or 0) for j in js)) <= lim: continue
+        if s.name in _LOADING or (quiet := time.time() - max(max(getattr(j, "t_moved", 0), getattr(j, "t_grant", 0) or 0) for j in js)) <= lim: continue
         why = f"stalled: none of the {len(js)} request(s) running on {s.name} gave anything for {quiet:.0f} s (scheduler.stall_s {lim:.0f}); the program was ended so they can be sent again"
         journal.event("service.stalled", name=s.name, requests=len(js), quiet_s=round(quiet), limit_s=lim)
         for j in js:
@@ -301,8 +303,12 @@ def _stalls():
 async def scheduler():
     while True:
         _KICK.clear()
-        _stalls()
-        _close_idle()
-        _tick()
+        try:
+            _stalls()
+            _close_idle()
+            _tick()
+        except Exception as e:
+            print(f"[SCHED] loop error (recovered): {type(e).__name__}: {e}", flush=True)
+            traceback.print_exc()
         try: await asyncio.wait_for(_KICK.wait(), 2.0)
         except asyncio.TimeoutError: pass

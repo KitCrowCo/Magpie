@@ -343,7 +343,7 @@ def _exit_said(proc, tail: list) -> str:
 async def smoke_test(c: httpx.AsyncClient) -> dict:
     for _ in range(10):
         try:
-            r = await c.post("/completion", json={"prompt": "The capital of France is", "n_predict": 12, "temperature": 0, "cache_prompt": False})
+            r = await c.post("/completion", json={"prompt": "The capital of France is", "n_predict": 12, "temperature": 0, "cache_prompt": False}, timeout=45.0)
             if r.status_code == 503 and "loading model" in r.text.lower():
                 await asyncio.sleep(1.0)
                 continue
@@ -687,13 +687,11 @@ class MainServer(Service):
                         est_gpu = float((plan.get("est") or {}).get("gpu_gb") or 0.0)
                         kind = self.note_exit(model["name"], est_gpu)
                         if kind in ("memory", "memory_host") and _replanned < int(os.getenv("LLAMA_START_REPLANS", 3)):
-                            if kind == "memory" and est_gpu > 2.0:
-                                optim.mark(model["name"], "bad", max(1.0, round(est_gpu - max(1.5, est_gpu * 0.15), 2)))
                             replan = True
                             break
                         raise HTTPException(status_code=500, detail=f"""llama-server exited during startup ({kind}{": " + EXIT_HINT[kind] if kind in EXIT_HINT else ""}) - {_exit_said(self.proc, self.tail(40))} - full output at /api/optimizer/last_crash""")
                     try:
-                        if (await c.get("/health")).status_code == 200:
+                        if (await c.get("/health", timeout=5.0)).status_code == 200:
                             smoke = await smoke_test(c)
                             print("[OPT] smoke test:", smoke, flush=True)
                             if smoke["ok"] is False: print("[OPT] WARNING degenerate output right after load - suspect flash_attn / kv type / unified memory:", p, plan["env"], flush=True)
@@ -1177,8 +1175,14 @@ async def cache_core_finalize(request):
     sl = max(0, min(int(body.get("slot") if body.get("slot") is not None else 1), max(0, sv.slots - 1)))
     fn = os.path.basename(str(body.get("filename") or f"""core__{sv.model["name"]}.bin"""))
     jid = f"corekv-{int(time.time() * 1000) % 100000}"
-    vis = types.SimpleNamespace(id=jid, capability="core_kv_finalize", adapter=A["adapter"], model=sv.model["name"], phase="running", t0=time.time(), out_n=0, record={}, priority=1)
-    jobs.JOBS[jid] = vis
+    t_vis = time.time()
+    class _CoreKVVis:
+        id, capability, adapter, model, session, phase, priority = jid, "core_kv_finalize", A["adapter"], sv.model["name"], "core", "reading", 1
+        t0, t_grant, t_first, t_moved, out_n, record, timings, service, task, holds_slot, cancelled = t_vis, t_vis, None, t_vis, 0, {}, {}, sv, None, False, False
+        def public(self) -> dict:
+            now = time.time()
+            return {"id": self.id, "capability": self.capability, "kind": self.capability, "adapter": self.adapter.name, "model": self.model, "session": self.session, "phase": self.phase, "priority": self.priority, "age_s": round(now - self.t0, 1), "wait_s": 0.0, "read_s": round(now - self.t0, 1), "write_s": 0.0, "service": self.service.name if self.service else None, "timings": {}, "progress": None, "out_n": 0, "prompt_est": None, "ctx": None}
+    jobs.JOBS[jid] = _CoreKVVis()
     try:
         method_used = "existing_slot"
         if msgs:
