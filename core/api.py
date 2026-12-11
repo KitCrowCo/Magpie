@@ -542,7 +542,7 @@ async def service_verb(request, name: str, verb: str):
 # --- Modules: what could run here, what it takes, and bringing it about from afar ---
 
 @router.get("/modules")
-async def modules_list(request): return {"modules": modules.view(), "capabilities": modules.capabilities(), "could": modules.could()}
+async def modules_list(request): return await asyncio.to_thread(lambda: {"modules": modules.view(), "capabilities": modules.capabilities(), "could": modules.could()})
 
 @router.get("/modules/{name}")
 async def module_get(request, name: str):

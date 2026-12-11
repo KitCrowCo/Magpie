@@ -89,26 +89,52 @@ def _win_gpus() -> list:
         out.append({"vendor": vend, "device": nm, "vram_gb": vram, "gtt_gb": gtt, "integrated": apu, "name": nm})
     return out
 
+_WIN_NET_CACHE: dict = {"t": 0.0, "val": []}
+
+def _mask_to_prefix(mask: str) -> int:
+    try: return sum(bin(int(o)).count("1") for o in mask.strip().split("."))
+    except Exception: return 24
+
+def _win_net_ipconfig() -> list:
+    """Fast (~40ms, zero PowerShell/WMI overhead) Windows IPv4 interface discovery via ipconfig."""
+    try: txt = subprocess.run(["ipconfig"], capture_output=True, text=True, timeout=4).stdout or ""
+    except (OSError, subprocess.TimeoutExpired): return []
+    out, cur = [], None
+    for ln in txt.splitlines():
+        if ln and not ln[0].isspace() and ln.rstrip().endswith(":"):
+            hdr = ln.rstrip()[:-1].strip()
+            low = hdr.lower()
+            if any(k in low for k in ("wsl", "hyper-v", "loopback", "bluetooth")):
+                cur = None
+                continue
+            nm = re.sub(r"^(?:Ethernet|Wireless LAN|Unknown)\s+adapter\s+", "", hdr, flags=re.I).strip() or hdr
+            kind = "wifi" if ("wireless" in low or "wi-fi" in low or "wlan" in low) else "thunderbolt" if "thunderbolt" in low else "ethernet"
+            cur = {"name": nm, "kind": kind, "speed_mbit": None, "duplex": None, "state": "up", "mtu": None, "addrs": [], "driver": None, "qdisc": None, "default_route": False, "rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0, "_ips": [], "_mask": "255.255.255.0"}
+            out.append(cur)
+        elif cur is not None:
+            m_ip = re.search(r"IPv4 Address[^:]*:\s*([0-9.]+)", ln)
+            if m_ip:
+                ip = m_ip.group(1).strip()
+                if not ip.startswith(("127.", "169.254.")): cur["_ips"].append(ip)
+            m_mk = re.search(r"Subnet Mask[^:]*:\s*([0-9.]+)", ln)
+            if m_mk: cur["_mask"] = m_mk.group(1).strip()
+            if re.search(r"Default Gateway[^:]*:\s*[0-9]+\.", ln): cur["default_route"] = True
+    clean = []
+    for r in out:
+        pfx = _mask_to_prefix(r.pop("_mask", "255.255.255.0"))
+        ips = r.pop("_ips", [])
+        r["addrs"] = [f"{ip}/{pfx}" for ip in dict.fromkeys(ips)]
+        if r["addrs"]: clean.append(r)
+    return clean
+
 def _win_net() -> list:
-    """Windows network interfaces (IPv4 + link speed) via PowerShell so Portal Server can map routes cleanly to Windows nodes."""
-    cmd = "Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*'} | ForEach-Object { $a = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; [PSCustomObject]@{name=$_.InterfaceAlias; ip=$_.IPAddress; prefix=$_.PrefixLength; status=if($a){[string]$a.Status}else{'Up'}; speed=if($a -and $a.LinkSpeed){[string]$a.LinkSpeed}else{''}; desc=if($a){[string]$a.InterfaceDescription}else{''}} } | ConvertTo-Json"
-    try: raw = json.loads(subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=15).stdout or "[]")
-    except (OSError, ValueError, subprocess.TimeoutExpired): return []
-    items = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
-    by_if = {}
-    for x in items:
-        nm = str(x.get("name") or "")
-        if not nm: continue
-        sp_s = str(x.get("speed") or "")
-        m_sp = re.search(r"([\d.]+)\s*(Gbps|Mbps)", sp_s, re.I)
-        sp_m = int(float(m_sp.group(1)) * (1000 if m_sp.group(2).lower() == "gbps" else 1)) if m_sp else None
-        low = (nm + " " + str(x.get("desc") or "")).lower()
-        kind = "wifi" if ("wi-fi" in low or "wireless" in low or "wlan" in low) else "thunderbolt" if "thunderbolt" in low else "ethernet"
-        row = by_if.setdefault(nm, {"name": nm, "kind": kind, "speed_mbit": sp_m, "duplex": None, "state": "up" if str(x.get("status") or "").lower() == "up" else "down", "mtu": None, "addrs": [], "driver": None, "qdisc": None, "default_route": False, "rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0})
-        if x.get("ip"):
-            addr = f"""{x["ip"]}/{x.get("prefix") or 24}"""
-            if addr not in row["addrs"]: row["addrs"].append(addr)
-    return list(by_if.values())
+    """Cached Windows network interfaces (<50ms via ipconfig; cached 120s so GET /node never times out on corporate Windows PCs)."""
+    now = time.time()
+    if _WIN_NET_CACHE["val"] and now - _WIN_NET_CACHE["t"] < 120.0:
+        return list(_WIN_NET_CACHE["val"])
+    res = _win_net_ipconfig()
+    _WIN_NET_CACHE.update(t=now, val=res)
+    return list(res)
 
 def _cgroup_limit():
     v = _read("/sys/fs/cgroup/memory.max")
