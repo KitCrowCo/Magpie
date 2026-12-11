@@ -190,13 +190,32 @@ async def control_kill(request: Request):
 @router.get("/health", scope="open")
 async def health(request: Request): return {"status": "ok"}
 
+
+_MOD_SNAP: dict = {"t": 0.0, "val": None}
+
+def _modules_snapshot(force: bool = False) -> dict:
+    """Caches modules.view()/capabilities()/could() for 30s (invalidated on any module state change) so Windows driver/spec probes do not cause 6-10s ReadTimeouts on GET /modules or GET /node."""
+    now = time.time()
+    if not force and _MOD_SNAP["val"] is not None and (now - _MOD_SNAP["t"]) < 30.0:
+        return _MOD_SNAP["val"]
+    snap = {"modules": modules.view(), "capabilities": modules.capabilities(), "could": modules.could()}
+    _MOD_SNAP.update(t=now, val=snap)
+    return snap
+
+def _modules_stale():
+    _MOD_SNAP["t"] = 0.0
+    _MOD_SNAP["val"] = None
+
 @router.get("/node")
 async def node(request: Request):
-    slow = await asyncio.to_thread(lambda: {"hardware": hardware.facts(), "now": hardware.now(), "net": hardware.net(), "locations": settings.locations(), "capabilities": modules.capabilities(), "could": modules.could()})   # what reads files and runs ip/tc/ethtool, in a thread: work under way and other requests are answered meanwhile; what running work changes (jobs, services) is read here, between its steps
-    return {"node": settings.NODE_ID, "magpie": 2, "uptime_s": round(time.time() - STARTED), "auth_open": auth.is_open(), **slow, "speed": json.loads(p.read_text()) if (p := settings.STATE / "speed.json").exists() else None, "budget": budget.view(), "modules": modules.view(), "services": services.view(), "jobs": jobs.view(), "queued": len(jobs.QUEUE), "counts": jobs.COUNTS, "policy_version": settings.manager_view()["version"], "journal": {"last_id": journal.J["id"], "epoch": journal.J["epoch"], "hook_errors": journal.HOOK_ERRORS}, "adapters": {a.name: a.status() for a in modules.ADAPTERS.values()}}
+    def _gather():
+        ms = _modules_snapshot()
+        return {"hardware": hardware.facts(), "now": hardware.now(), "net": hardware.net(), "locations": settings.locations(), "capabilities": ms["capabilities"], "could": ms["could"], "modules": ms["modules"]}
+    slow = await asyncio.to_thread(_gather)
+    return {"node": settings.NODE_ID, "magpie": 2, "uptime_s": round(time.time() - STARTED), "auth_open": auth.is_open(), **slow, "speed": json.loads(p.read_text()) if (p := settings.STATE / "speed.json").exists() else None, "budget": budget.view(), "services": services.view(), "jobs": jobs.view(), "queued": len(jobs.QUEUE), "counts": jobs.COUNTS, "policy_version": settings.manager_view()["version"], "journal": {"last_id": journal.J["id"], "epoch": journal.J["epoch"], "hook_errors": journal.HOOK_ERRORS}, "adapters": {a.name: a.status() for a in modules.ADAPTERS.values()}}
 
 @router.get("/node/capabilities")
-async def node_caps(request: Request): return await asyncio.to_thread(lambda: {"capabilities": modules.capabilities(), "could": modules.could()})
+async def node_caps(request: Request): return await asyncio.to_thread(lambda: {k: _modules_snapshot()[k] for k in ("capabilities", "could")})
 
 @router.get("/node/log")
 async def node_log(request: Request):
@@ -542,7 +561,7 @@ async def service_verb(request, name: str, verb: str):
 # --- Modules: what could run here, what it takes, and bringing it about from afar ---
 
 @router.get("/modules")
-async def modules_list(request): return await asyncio.to_thread(lambda: {"modules": modules.view(), "capabilities": modules.capabilities(), "could": modules.could()})
+async def modules_list(request): return await asyncio.to_thread(_modules_snapshot, bool(request.query_params.get("refresh")))
 
 @router.get("/modules/{name}")
 async def module_get(request, name: str):

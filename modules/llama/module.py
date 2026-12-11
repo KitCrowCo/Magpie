@@ -43,6 +43,7 @@ def _binary_features(bin_path: str = "") -> dict:
         "slot_save_path": "--slot-save-path" in txt,
         "load_mode": "--load-mode" in txt,
         "sps": "-sps" in txt or "--slot-prompt-similarity" in txt,
+        "ctx_checkpoints": "--ctx-checkpoints" in txt,
     }
     _BIN_FEAT_CACHE[key] = feats
     return dict(feats)
@@ -588,13 +589,18 @@ class MainServer(Service):
                         best_any = (n_try, s, pl)
             if best_partial is not None: return best_partial
             return best_any
-        asked, most = _asked_ctx(body), most or parallel(model)
+        asked, most = _asked_ctx(body), most or min(parallel(model), 4 if str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(model["name"]) else parallel(model))
         if asked and "ctx" in optim.firm_params(optim.load_rules(), o):
             if (n := int(o.get("parallel") or 0)): return n, *self.budget_plan(model, meta, body, n)
         if asked: return self._most_at_once(model, meta, body, most, asked if "ctx" in optim.firm_params(optim.load_rules(), o) else max(asked, int(settings.get("llama.parallel_min_ctx", 4096))), fresh)
-        s, plan = self.budget_plan(model, meta, body, most)
-        p = plan["params"]
-        return (min(most, max(1, int(p.get("ctx") or 0) // max(asked, int(settings.get("llama.parallel_min_ctx", 4096))))) if p.get("ctx") else most), s, plan
+        min_per = int(settings.get("llama.parallel_min_ctx", 4096))
+        for n_try in range(max(1, most), 0, -1):
+            s, plan = self.budget_plan(model, meta, body, n_try)
+            if plan.get("fits"):
+                p = plan["params"]
+                return (min(n_try, max(1, int(p.get("ctx") or 0) // min_per)) if p.get("ctx") else n_try), s, plan
+        s, plan = self.budget_plan(model, meta, body, 1)
+        return 1, s, plan
 
     def _most_at_once(self, model: dict, meta: dict, body: dict, most: int, asked: int, fresh: bool = True) -> tuple:
         o = body.get("options") if isinstance(body.get("options"), dict) else {}
@@ -668,7 +674,9 @@ class MainServer(Service):
             lm_flags = ["--load-mode", os.getenv("LLAMA_LOAD_MODE", "none")] if feats.get("load_mode") else []
             sps_flags = ["-sps", "0.0"] if (n > 1 and feats.get("sps")) else []
             save_flags = ["--slot-save-path", cache_dir()] if feats.get("slot_save_path") else []
-            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *sps_flags, *kvu_flags, *lm_flags, *save_flags, *optim.cli_args(plan)]
+            cli_a = optim.cli_args(plan)
+            ckpt_flags = ["--ctx-checkpoints", "32"] if (feats.get("ctx_checkpoints") and "--ctx-checkpoints" not in cli_a) else []
+            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *sps_flags, *kvu_flags, *lm_flags, *save_flags, *ckpt_flags, *cli_a]
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             req_n = max(n, int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
@@ -958,7 +966,7 @@ class LlamaAdapter(Adapter):
         features = sv.plan.get("features", {})
         stall = features.get("stall_s") or (INFER_TIMEOUT_S if body.get("stream") is False else None)
         optim.mark(sv.plan.get("model"), "pending", gb)
-        for attempt in range(3):
+        for attempt in range(7):
             got = False
             try:
                 sent = effort_for(sv.model, body.get("reasoning_effort"))
@@ -1033,9 +1041,9 @@ class LlamaAdapter(Adapter):
                 optim.mark(sv.plan.get("model"), "ok" if sv.alive() else "clear", gb, ram_gb=ram)
                 return
             except HTTPException as e:
-                if not got and e.status_code == 503 and "loading model" in str(e.detail).lower() and attempt < 2:
-                    print(f"[LLAMA] {name}: llama-server returned 503 Loading model (attempt {attempt + 1}) - waiting 2s and retrying", flush=True)
-                    await asyncio.sleep(2.0)
+                if not got and e.status_code == 503 and "loading model" in str(e.detail).lower() and attempt < 6:
+                    print(f"[LLAMA] {name}: llama-server returned 503 Loading model (attempt {attempt + 1}/6) - waiting 2.5s and retrying", flush=True)
+                    await asyncio.sleep(2.5)
                     continue
                 if got or attempt == 2 or (ok := refused_effort(e.detail)) is None:
                     optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)

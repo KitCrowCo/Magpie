@@ -6,6 +6,7 @@ from core import settings, hardware
 
 FOCUS: dict = {}   # model or service name -> {"by", "since"}: a person's current main focus (a portal's Prepare), kept loaded and never made to give way until let go
 LEASES: dict = {}   # service name -> {"ram_gb", "gpu_gb", "keep", "role_keep", "stay", "model", "measured", "why"}
+JITTER_GB = 0.25   # OS MemAvailable naturally fluctuates by ~50-200 MB between need() and fits()
 
 def reserve_gb() -> float:
     r = settings.get("resources", {}) or {}
@@ -68,23 +69,25 @@ def alone(name: str, need: dict) -> bool:
     return bool(need.get("alone")) or any(fnmatch.fnmatch(name, p) for p in settings.get("scheduler.alone", []) or [])
 
 def can_free(services: dict, name: str = "", alone: bool = False) -> float:
-    """The most this service could be given: free now, plus what everything stoppable holds (everything, when it runs alone), plus what it holds or is about to take itself."""
-    return round(free_gb() + (LEASES.get(name) or {}).get("ram_gb", 0.0) + sum(LEASES.get(s.name, {}).get("ram_gb", 0.0) for s in services.values() if s.name != name and s.running() and (alone or not LEASES.get(s.name, {}).get("keep"))) - 0.05, 2)
+    """The most this service could be given: free now, plus what everything stoppable holds (everything, when it runs alone), plus what it holds or is about to take itself, minus JITTER_GB headroom."""
+    return round(max(0.0, free_gb() + (LEASES.get(name) or {}).get("ram_gb", 0.0) + sum(LEASES.get(s.name, {}).get("ram_gb", 0.0) for s in services.values() if s.name != name and s.running() and (alone or not LEASES.get(s.name, {}).get("keep"))) - JITTER_GB), 2)
 
 def fits(need_gb: float, services: dict, exclude: str = "", alone: bool = False) -> dict:
-    """{"fits": bool, "evict": [idle service names to stop, oldest use first], "busy": [names that would also have to go but are working or starting]}. A kept service is never chosen for its memory."""
+    """{"fits": bool, "evict": [idle service names to stop, oldest use first], "busy": [names that would also have to go but are working or starting]}. Credits `exclude`'s own lease (reloading frees its own RAM) and applies JITTER_GB tolerance so OS MemAvailable jitter never trips `short 0.05 GB`."""
     run = sorted((s for s in services.values() if s.name != exclude and s.running()), key=lambda s: (s.active > 0, s.last_use))
     must = [s for s in run if alone or s.alone]
     evict, busy = [s.name for s in must if not s.active and s.status == "up"], [s.name for s in must if s.active or s.status != "up"]
-    short = need_gb - free_gb() - sum((LEASES.get(s.name) or {}).get("ram_gb", 0.0) for s in must)
-    if need_gb <= 0 or short <= 0: return {"fits": not busy, "evict": evict, "busy": busy, "short_gb": 0}
+    own_credit = (LEASES.get(exclude) or {}).get("ram_gb", 0.0) if exclude else 0.0
+    short = need_gb - free_gb() - own_credit - sum((LEASES.get(s.name) or {}).get("ram_gb", 0.0) for s in must)
+    if need_gb <= 0 or short <= JITTER_GB: return {"fits": not busy, "evict": evict, "busy": busy, "short_gb": 0}
     for s in (s for s in run if s not in must):
         l = LEASES.get(s.name) or {}
         if l.get("keep"): continue
-        if short <= 0: break
+        if short <= JITTER_GB: break
         (busy if s.active else evict).append(s.name)
         short -= l.get("ram_gb", 0.0)
-    return {"fits": short <= 0 and not busy, "evict": evict if short <= 0 else [], "busy": busy, "short_gb": round(max(short, 0), 2)}
+    ok = short <= JITTER_GB
+    return {"fits": ok and not busy, "evict": evict if ok else [], "busy": busy, "short_gb": 0 if ok else round(max(short, 0), 2)}
 
 def view() -> dict:
     r = settings.get("resources", {}) or {}
