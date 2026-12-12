@@ -332,11 +332,12 @@ def _held_now(own: str = "") -> str:
 def _too_far_over(plan: dict, own: str = "") -> str:
     e, margin = plan.get("est") or {}, float(settings.get("llama.overcommit_gb", 1))
     if plan.get("fits") is not False or not e.get("ram_gb") or e["ram_gb"] - e.get("host_budget_gb", 0) <= margin: return ""
-    # On Windows, WDDM + virtual commit trims standby/idle working sets dynamically (matching Ollama); allow start when GPU heap + commit cover the model
-    if os.name == "nt" and hasattr(hardware, "win_commit_avail_gb"):
+    # On Windows, WDDM + system-managed pagefile trims idle desktop working sets dynamically (matching Ollama);
+    # allow start whenever GPU heap covers GPU layers and total RAM stays under 78% of installed RAM (real failures still teach bad_gpu_gb/bad_ram_gb).
+    if os.name == "nt":
         g_bud = float(e.get("gpu_budget_gb") or 0.0)
-        commit = float(hardware.win_commit_avail_gb() or 0.0)
-        if g_bud > 0 and float(e.get("gpu_gb") or 0.0) <= g_bud + 0.5 and commit >= float(e["ram_gb"]) + 1.5:
+        tot_ram = float((hardware.facts() or {}).get("ram_gb") or 0.0)
+        if g_bud > 0 and float(e.get("gpu_gb") or 0.0) <= g_bud + 0.5 and (not tot_ram or float(e["ram_gb"]) <= tot_ram * 0.78):
             return ""
     return f"""not started: {plan.get("model")} at context {e.get("ctx")} needs about {e["ram_gb"]} GB of system RAM ({e.get("gpu_gb")} GB on the GPU) and this machine can give it {e.get("host_budget_gb")} GB now (GPU {e.get("gpu_budget_gb")} GB). Holding memory: {_held_now(own)}. A load this far over can stall the whole machine. Free memory (stop what holds it), lower the context window, or raise llama.overcommit_gb in node.json to try anyway."""
 
@@ -577,7 +578,8 @@ class MainServer(Service):
                         enacted = {**body, "options": enacted_opts}
                         s = optim.setup(meta, {**enacted, **enacted_opts, "_slots": n_try, "_ram_room_gb": room}, model["name"])
                         pl = optim.plan(eff_b, meta, s, model["name"])
-                        ram_ok = pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= room
+                        eff_room = max(room, float((pl.get("est") or {}).get("host_budget_gb") or 0))
+                        ram_ok = pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= eff_room + 0.05
                         ng_got = _ngl_of(pl, meta)
                         if ram_ok and ng_got >= base_ngl and best_gpu is None:
                             best_gpu = (n_try, s, pl)
@@ -587,7 +589,8 @@ class MainServer(Service):
                     enacted = {**body, "options": enacted_opts}
                     s = optim.setup(meta, {**enacted, **enacted_opts, "_slots": n_try, "_ram_room_gb": room}, model["name"])
                     pl = optim.plan(eff_b, meta, s, model["name"])
-                    ram_ok = pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= room
+                    eff_room = max(room, float((pl.get("est") or {}).get("host_budget_gb") or 0))
+                    ram_ok = pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= eff_room + 0.05
                     ng_got = _ngl_of(pl, meta)
                     if ram_ok and ng_got > 0 and (best_partial is None or ng_got > _ngl_of(best_partial[2], meta)):
                         best_partial = (n_try, s, pl)
@@ -1224,14 +1227,27 @@ async def cache_core_finalize(request):
             except Exception as e:
                 print(f"[KV] apply-template prefix probe skipped: {e}", flush=True)
             if exact_prefix:
-                rc = await sv.client().post("/completion", json={"prompt": exact_prefix, "n_predict": 0, "stream": False, "id_slot": sl, "cache_prompt": True})
-                if rc.status_code == 200:
-                    saved = await ring_save(sv, "core", slot=sl, filename=fn)
-                    if saved.get("saved"):
-                        topo = {"slots": sv.slots, "kv_pool": "unified" if sv.kv_unified else "split", "kv": sv.meta.get("kv", "")}
-                        print(f"""[KV] core_finalize: {fn} saved ({saved.get("n_saved")} tok, method=exact_prefix, {sv.slots} slot(s), {topo["kv_pool"]})""", flush=True)
-                        return {**saved, **topo, "method": "exact_prefix", "prefix_chars": len(exact_prefix)}
-                    print(f"[KV] exact_prefix n_predict=0 produced empty save ({saved}); falling back", flush=True)
+                # Tokenize exact_prefix with parse_special=True (and add_special matching GGUF without double-BOS) so token IDs match /v1/chat/completions 100%!
+                prompt_payload = None
+                try:
+                    rtok = await sv.client().post("/tokenize", json={"content": exact_prefix, "add_special": True, "parse_special": True})
+                    if rtok.status_code == 200:
+                        toks = (rtok.json() or {}).get("tokens")
+                        if isinstance(toks, list) and len(toks) >= 2 and toks[0] == toks[1]:
+                            toks = toks[1:]   # strip accidental double-BOS when template already emitted BOS
+                        if isinstance(toks, list) and toks:
+                            prompt_payload = toks
+                except Exception as e:
+                    print(f"[KV] /tokenize probe skipped: {e}", flush=True)
+                if prompt_payload is not None:
+                    rc = await sv.client().post("/completion", json={"prompt": prompt_payload, "n_predict": 0, "stream": False, "id_slot": sl, "cache_prompt": True})
+                    if rc.status_code == 200:
+                        saved = await ring_save(sv, "core", slot=sl, filename=fn)
+                        if saved.get("saved"):
+                            topo = {"slots": sv.slots, "kv_pool": "unified" if sv.kv_unified else "split", "kv": sv.meta.get("kv", "")}
+                            print(f"""[KV] core_finalize: {fn} saved ({saved.get("n_saved")} tok, method=exact_tokens, {sv.slots} slot(s), {topo["kv_pool"]})""", flush=True)
+                            return {**saved, **topo, "method": "exact_tokens", "prefix_tokens": len(prompt_payload)}
+                        print(f"[KV] exact_tokens n_predict=0 produced empty save ({saved}); falling back", flush=True)
             # Fallback for older builds without /apply-template or n_predict=0 caching
             prefill = list(msgs) + ([{"role": "user", "content": "."}] if sys_only else [])
             r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, **({"reasoning_budget": 0} if not think_flag else {}), **ctk})

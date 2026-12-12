@@ -449,13 +449,9 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
         # when Windows has virtual commit headroom + probed WDDM GPU heap, do not strangle GPU offload down to ngl=0!
         win_floor_b = 0.0
         if os.name == "nt" and inf.get("apu") and gpu_b > 0:
-            try:
-                from core import hardware as _hw
-                commit_g = float(_hw.win_commit_avail_gb() if hasattr(_hw, "win_commit_avail_gb") else 0.0)
-                if commit_g >= (gpu_b / GB) + 2.0:
-                    win_floor_b = min(gpu_b + 0.6 * GB, max(0.0, inf["mem_total"] - 2.5 * GB))
-            except Exception:
-                pass
+            # Windows auto-expands system-managed pagefiles and trims idle working sets on demand (just like Ollama);
+            # trust the empirically probed WDDM shared GPU heap (`gpu_b`) rather than clamping to pre-trim ullAvailPhys / ullAvailPageFile!
+            win_floor_b = min(gpu_b + 0.8 * GB, max(0.0, inf["mem_total"] - 2.0 * GB))
         if win_floor_b > s["room_gb"] * GB:
             host_b = min(host_b, win_floor_b)
             out["notes"].append(f"""Windows WDDM budget {host_b / GB:.1f} GB (phys free {s["room_gb"]:.1f} GB; Windows trims idle working sets into WDDM shared heap)""")
