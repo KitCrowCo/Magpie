@@ -111,6 +111,7 @@ async def _run(job: Job):
         if job.holds_slot:
             job.service.active -= 1
             job.service.last_use = time.time()
+            job._assigned_slot = None
             job.adapter.on_job_end(job)
         try: _finish(job)
         finally:   # a fault in the record keeping must not leave a caller waiting
@@ -220,7 +221,7 @@ def _tick():
     for k in [k for k, t in list(_LOADING.items()) if t is None or t.done()]:
         _LOADING.pop(k, None)
     hold, now = float(settings.get("scheduler.max_hold_s", 900)), time.time()
-    for job in list(QUEUE):
+    for job in sorted(list(QUEUE), key=lambda j: (-int(getattr(j, "priority", 0) or 0), float(getattr(j, "t0", 0) or 0))):
         s = job.need["service"]
         if s.name in _LOADING:
             job.record["why_queued"] = f"loading/stopping {s.name}"
@@ -235,6 +236,10 @@ def _tick():
         elif not _admits(job, s):
             job.record["why_queued"] = f"background priority ({job.priority}) yielding/paused"
         else:
+            slot_ok, slot_why = job.adapter.slot_admits(s, job, JOBS) if hasattr(job.adapter, "slot_admits") else (True, "")
+            if not slot_ok:
+                job.record["why_queued"] = slot_why or f"waiting for target slot on {s.name}"
+                continue
             job.record.pop("why_queued", None)
             _grant(job)
     for job in list(QUEUE):

@@ -44,6 +44,7 @@ def _binary_features(bin_path: str = "") -> dict:
         "load_mode": "--load-mode" in txt,
         "sps": "-sps" in txt or "--slot-prompt-similarity" in txt,
         "ctx_checkpoints": "--ctx-checkpoints" in txt,
+        "cache_ram": "--cache-ram" in txt,
     }
     _BIN_FEAT_CACHE[key] = feats
     return dict(feats)
@@ -303,8 +304,18 @@ def _model_entry(m: dict) -> dict:
 def standby() -> list: return [_model_entry(m) for m in scan_models()]
 
 def _oom_kills() -> int:
-    ev = Path("/sys/fs/cgroup/memory.events")
-    return int(next((l.split()[1] for l in ev.read_text().splitlines() if l.startswith("oom_kill ")), 0)) if ev.exists() else -1
+    tot, found = 0, False
+    for p in (Path("/sys/fs/cgroup/memory.events"), Path("/proc/vmstat")):
+        if not p.exists(): continue
+        try:
+            for l in p.read_text().splitlines():
+                if l.startswith("oom_kill "):
+                    tot += int(l.split()[1])
+                    found = True
+                    break
+        except OSError:
+            pass
+    return tot if found else -1
 
 def classify_exit(tail: list, returncode: int = 0, oom_killed: bool = False) -> str:
     if oom_killed: return "memory_host"
@@ -504,6 +515,9 @@ class MainServer(Service):
         super().__init__(name, {"health": "/health", "slots": 1, "stop_timeout_s": 15}, events="llama", owner="llama")
         self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most, self.window, self.req_slots, self.req_per_ctx, self.kv_unified = None, {}, [], "default", -1, set(), None, {}, None, 1, 0, 0, 0, False
         self.spec["idle_stop_s"] = 0
+        self._inter_active = 0
+        self._inter_idle = None
+        self.slot_meta = {}
 
     def _log_attempt(self, event: str, **extra):
         name = self.model["name"] if self.model else None
@@ -684,13 +698,17 @@ class MainServer(Service):
             sps_flags = ["-sps", "0.0"] if (n > 1 and feats.get("sps")) else []
             save_flags = ["--slot-save-path", cache_dir()] if feats.get("slot_save_path") else []
             cli_a = optim.cli_args(plan)
-            ckpt_flags = ["--ctx-checkpoints", "32"] if (feats.get("ctx_checkpoints") and "--ctx-checkpoints" not in cli_a) else []
-            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *sps_flags, *kvu_flags, *lm_flags, *save_flags, *ckpt_flags, *cli_a]
+            ckpt_n = int(settings.get("llama.ctx_checkpoints", 8) or 8)
+            ckpt_flags = ["--ctx-checkpoints", str(ckpt_n)] if (feats.get("ctx_checkpoints") and "--ctx-checkpoints" not in cli_a) else []
+            cram_mib = int(settings.get("llama.cache_ram_mib", 512) if settings.get("llama.cache_ram_mib") is not None else 512)
+            cram_flags = ["--cache-ram", str(cram_mib)] if (feats.get("cache_ram") and "--cache-ram" not in cli_a) else []
+            cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *sps_flags, *kvu_flags, *lm_flags, *save_flags, *ckpt_flags, *cram_flags, *cli_a]
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             req_n = max(n, int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
             req_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)))
             self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most, self.req_slots, self.req_per_ctx, self.kv_unified = model, list(loras), plan, session, "starting", False, n, mm, parallel(model), req_n, req_per, use_kvu
+            self.slot_meta = {}
             self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "kv_pool": "unified" if use_kvu else "split", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], ""), "loras": list(loras), "loras_absent": absent}
             print("[LLAMA] cmd:", cmd, "env overrides:", plan["env"], flush=True)
             used_before, self.oom_before = optim.gpu_used_bytes(), _oom_kills()
@@ -736,7 +754,7 @@ class MainServer(Service):
         self.note_exit(self.model["name"] if self.model else "", self.plan.get("est", {}).get("gpu_gb", 0))
         budget.release(self.name)
 
-    def info(self) -> dict: return {**super().info(), **({"model": self.model["name"], "plan": {k: self.plan.get(k) for k in ("mode", "params", "est", "experiments", "notes")}} if self.model and self.ready() else {})}
+    def info(self) -> dict: return {**super().info(), **({"model": self.model["name"], "slot_meta": dict(self.slot_meta), "plan": {k: self.plan.get(k) for k in ("mode", "params", "est", "experiments", "notes")}} if self.model and self.ready() else {})}
 
 # --- KV ring ---
 
@@ -796,6 +814,9 @@ async def clone_slot(sv: MainServer, from_slot: int, to_slot: int) -> dict:
     s_res = await ring_save(sv, f"clone-{src}", slot=src, filename=fn)
     if not s_res.get("saved"): return {"cloned": False, "reason": s_res.get("reason", "save failed")}
     r_res = await ring_restore(sv, f"clone-{dst}", slot=dst, filename=fn)
+    if r_res.get("restored"):
+        src_m = dict((getattr(sv, "slot_meta", {}) or {}).get(str(src)) or {})
+        sv.slot_meta[str(dst)] = {**src_m, "valid": True, "cloned_from": src, "n_tokens": int(s_res.get("n_saved") or src_m.get("n_tokens") or 0), "updated": round(time.time(), 1)}
     return {"cloned": bool(r_res.get("restored")), "from_slot": src, "to_slot": dst, "n_saved": s_res.get("n_saved")}
 
 async def _autosave_after_idle(sv: MainServer, session: str):
@@ -902,6 +923,43 @@ class LlamaAdapter(Adapter):
         if opt(job.body, "portal_plan") or job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
         return auto_fit(m, model_meta_sync(m), job.body, keep=False, room_gb=budget.can_free(services.REG, sv.name, alone=False))[0] > sv.slots
 
+    def slot_admits(self, sv, job, active_jobs: dict) -> tuple:
+        """Per-slot exclusivity + Interactive Slot 1 reservation for multi-slot MainServer.
+        Guarantees: (1) two branches never double-book Slot 2 inside llama-server (preventing silent 600s internal queuing & false watchdog kills),
+        and (2) Slot 1 stays exclusively reserved for Stream 1 interactive turns so 2 tasks + Slot 0 can never lock out the user."""
+        if not isinstance(sv, MainServer) or sv.slots <= 1 or job.capability == "warm":
+            job._assigned_slot = 0 if (isinstance(sv, MainServer) and sv.slots == 1) else None
+            return True, ""
+        taken = {
+            getattr(j, "_assigned_slot", None)
+            for j in list(active_jobs.values())
+            if j is not job and getattr(j, "holds_slot", False) and getattr(j, "service", None) is sv and getattr(j, "_assigned_slot", None) is not None
+        }
+        req_slot = opt(job.body, "id_slot")
+        prio = int(getattr(job, "priority", 0) or 0)
+        is_interactive = (req_slot in (1, "1")) or (prio >= 1 and req_slot not in (0, "0"))
+        if is_interactive:
+            if 1 in taken:
+                return False, f"waiting for Slot 1 on {sv.name}"
+            job._assigned_slot = 1
+            return True, ""
+        if req_slot in (0, "0"):
+            if 0 in taken:
+                return False, f"waiting for Slot 0 (executive) on {sv.name}"
+            job._assigned_slot = 0
+            return True, ""
+        # Worker branch or unpinned sub-agent: pick any free worker slot (2..sv.slots-1) without stealing Slot 1!
+        worker_pool = list(range(2, sv.slots)) if sv.slots >= 3 else [0]
+        # Prefer requested slot if it's in worker_pool and free (keeps branch KV cache warm!)
+        if req_slot not in (None, "") and int(req_slot) in worker_pool and int(req_slot) not in taken:
+            job._assigned_slot = int(req_slot)
+            return True, ""
+        free_w = next((sl for sl in worker_pool if sl not in taken), None)
+        if free_w is not None:
+            job._assigned_slot = free_w
+            return True, ""
+        return False, f"waiting for a free worker slot (2+) on {sv.name} (Slot 1 reserved for interactive)"
+
     def on_job_end(self, job):
         sv = job.service
         if isinstance(sv, MainServer) and sv.active == 0 and sv.slots == 1: sv.autosave = jobs.spawn(_autosave_after_idle(sv, sv.session))
@@ -965,7 +1023,23 @@ class LlamaAdapter(Adapter):
         sv.session = session
         if sv.autosave and not sv.autosave.done(): sv.autosave.cancel()
         req_slot = opt(body, "id_slot")
-        pinned_slot = max(0, min(int(req_slot), max(0, sv.slots - 1))) if (req_slot not in (None, "") and int(req_slot) >= 0) else None
+        assigned = getattr(job, "_assigned_slot", None)
+        if assigned is not None and 0 <= int(assigned) < max(1, sv.slots):
+            pinned_slot = int(assigned)
+        else:
+            pinned_slot = max(0, min(int(req_slot), max(0, sv.slots - 1))) if (req_slot not in (None, "") and int(req_slot) >= 0) else None
+        is_interactive = (pinned_slot == 1) or (int(getattr(job, "priority", 0) or 0) >= 1)
+        if getattr(sv, "_inter_idle", None) is None:
+            sv._inter_idle = asyncio.Event()
+            sv._inter_idle.set()
+            sv._inter_active = 0
+        if not is_interactive and getattr(sv, "_inter_active", 0) > 0:
+            # Yield briefly so a live Slot 1 interactive reply finishes without prefill starvation!
+            try: await asyncio.wait_for(sv._inter_idle.wait(), timeout=12.0)
+            except asyncio.TimeoutError: pass
+        if is_interactive:
+            sv._inter_active = getattr(sv, "_inter_active", 0) + 1
+            sv._inter_idle.clear()
         clone_from = opt(body, "kv_clone_from")
         if pinned_slot is not None and clone_from not in (None, "", -1, "-1") and int(clone_from) != pinned_slot and sv.slots > 1:
             try: await clone_slot(sv, int(clone_from), pinned_slot)
@@ -978,6 +1052,16 @@ class LlamaAdapter(Adapter):
         features = sv.plan.get("features", {})
         stall = features.get("stall_s") or (INFER_TIMEOUT_S if body.get("stream") is False else None)
         optim.mark(sv.plan.get("model"), "pending", gb)
+        try:
+            async for _ev_out in self._main_stream_inner(job, sv, body, name, session, pinned_slot, extra, seen, gb, ram, stall, think_off):
+                yield _ev_out
+        finally:
+            if is_interactive:
+                sv._inter_active = max(0, getattr(sv, "_inter_active", 1) - 1)
+                if sv._inter_active == 0 and getattr(sv, "_inter_idle", None) is not None:
+                    sv._inter_idle.set()
+
+    async def _main_stream_inner(self, job, sv, body, name, session, pinned_slot, extra, seen, gb, ram, stall, think_off):
         for attempt in range(7):
             got = False
             try:
@@ -988,9 +1072,10 @@ class LlamaAdapter(Adapter):
                 job.record["prompt_est"] = est_prompt_tok
                 est_prefill_s = est_prompt_tok / 60.0   # conservative floor for active pace check
                 check_after_s = max(25.0, min(2.0 * max(15.0, est_prefill_s), est_prefill_s + 60.0))
-                hard_prefill_cap_s = max(180.0, est_prefill_s * 4.0)
+                hard_prefill_cap_s = max(360.0, est_prefill_s * 6.0)
                 ait = gen.__aiter__()
                 quiet_started = time.time()
+                last_prefill_n, last_prefill_move = -1, time.time()
                 last_slot_sig, stuck_checks, idle_checks = None, 0, 0
                 next_task = asyncio.create_task(ait.__anext__())
                 try:
@@ -1009,9 +1094,13 @@ class LlamaAdapter(Adapter):
                             if probe["processing"]:
                                 idle_checks = 0
                                 if not got:
-                                    # Legitimate prompt prefill: n_decoded stays 0 until first token; allow up to hard_prefill_cap_s while slot reports processing
-                                    if quiet_s > hard_prefill_cap_s:
-                                        raise asyncio.TimeoutError(f"llama-server prefill exceeded {hard_prefill_cap_s:.0f}s with no first token ({probe['detail']})")
+                                    pn = int(probe.get("prefill_n") or 0)
+                                    if pn > last_prefill_n:
+                                        last_prefill_n, last_prefill_move = pn, time.time()
+                                    prefill_stalled_s = time.time() - last_prefill_move
+                                    # Only abort a prefill if BOTH hard cap exceeded AND zero prompt-token progress for >=90s!
+                                    if quiet_s > hard_prefill_cap_s and prefill_stalled_s >= 90.0:
+                                        raise asyncio.TimeoutError(f"slot {pinned_slot} prefill stalled ({prefill_stalled_s:.0f}s with no prompt progress after {quiet_s:.0f}s; {probe['detail']})")
                                     yield {"type": "progress", "phase": "prefilling", "quiet_s": round(quiet_s, 1), "detail": probe["detail"]}
                                     continue
                                 cur_sig = probe["sig"]
@@ -1051,6 +1140,11 @@ class LlamaAdapter(Adapter):
                         try: await next_task
                         except (asyncio.CancelledError, StopAsyncIteration, Exception): pass
                 optim.mark(sv.plan.get("model"), "ok" if sv.alive() else "clear", gb, ram_gb=ram)
+                if pinned_slot is not None and sv.alive():
+                    sm = sv.slot_meta.setdefault(str(pinned_slot), {})
+                    sm.update(valid=True, updated=round(time.time(), 1), n_tokens=int((job.record.get("ctx") or {}).get("used") or sm.get("n_tokens") or 0))
+                    if (ssig := opt(body, "stream_sig")):
+                        sm["sig"] = str(ssig)
                 return
             except HTTPException as e:
                 if not got and e.status_code == 503 and "loading model" in str(e.detail).lower() and attempt < 6:
@@ -1066,9 +1160,20 @@ class LlamaAdapter(Adapter):
             except asyncio.TimeoutError as te:
                 why_w = str(te) or f"no output in {stall}s"
                 optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
+                # Surgical containment: if OTHER slots are actively running and llama-server still answers /health,
+                # cancel ONLY this request instead of killing the entire server and wiping out Stream 1 & sibling tasks!
+                server_alive = False
+                if sv.alive() and sv.active > 1:
+                    try:
+                        rh = await sv.client().get("/health", timeout=4.0)
+                        server_alive = (rh.status_code == 200)
+                    except Exception:
+                        server_alive = False
+                if server_alive:
+                    print(f"[LLAMA] watchdog cancelled slot {pinned_slot} only ({why_w}); keeping llama-server up for {sv.active - 1} other active slot(s)", flush=True)
+                    raise HTTPException(status_code=504, detail=f"Request on slot {pinned_slot} timed out ({why_w}); other active slots preserved")
                 await sv.kill(f"active watchdog: {why_w}")
-                sv.note_exit(name, gb, kind="stall")
-                raise HTTPException(status_code=503, detail=f"Active pace watchdog killed wedged llama-server ({why_w}); ready to retry")
+                raise HTTPException(status_code=503, detail=f"Active pace watchdog restarted unresponsive llama-server ({why_w}); ready to retry")
             except httpx.TransportError as e:
                 await asyncio.sleep(1.5)
                 dead = not sv.alive()
@@ -1081,6 +1186,8 @@ class LlamaAdapter(Adapter):
                 optim.mark(sv.plan.get("model"), "pending", gb)
             except BaseException:
                 optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
+                if pinned_slot is not None and hasattr(sv, "slot_meta"):
+                    sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "valid": False, "reason": "interrupted/error", "updated": round(time.time(), 1)}
                 raise
 
 async def _probe_slot_liveness(sv: MainServer, pinned_slot=None) -> dict:
@@ -1098,8 +1205,19 @@ async def _probe_slot_liveness(sv: MainServer, pinned_slot=None) -> dict:
         if chosen and (chosen.get("is_processing") or chosen.get("state") in (1, 2, "processing")):
             nt = chosen.get("next_token") or [{}]
             nt0 = nt[0] if isinstance(nt, list) and nt else (nt if isinstance(nt, dict) else {})
-            sig = (chosen.get("id"), chosen.get("id_task"), chosen.get("n_decoded"), chosen.get("n_past"), nt0.get("n_decoded"), nt0.get("n_remain"))
-            return {"dead": False, "processing": True, "sig": sig, "why": "", "detail": f"slot {chosen.get('id')} active (sig={sig})"}
+            cid_s = chosen.get("id")
+            prefill_n = int(chosen.get("n_past") or 0)
+            try:
+                for ln in reversed(sv.tail(25)):
+                    if f"id  {cid_s} " in ln or f"id {cid_s} " in ln:
+                        m_pn = re.search(r"prompt processing,\s*n_tokens\s*=\s*(\d+)", ln)
+                        if m_pn:
+                            prefill_n = max(prefill_n, int(m_pn.group(1)))
+                            break
+            except Exception:
+                pass
+            sig = (cid_s, chosen.get("id_task"), chosen.get("n_decoded"), prefill_n, nt0.get("n_decoded"), nt0.get("n_remain"))
+            return {"dead": False, "processing": True, "prefill_n": prefill_n, "sig": sig, "why": "", "detail": f"slot {cid_s} active (prefill_n={prefill_n}, sig={sig})"}
         return {"dead": False, "processing": False, "sig": None, "why": "all slots idle", "detail": f"{len(slots)} slot(s), 0 processing"}
     except Exception as e:
         return {"dead": not sv.alive(), "processing": False, "sig": None, "why": f"{type(e).__name__}: {e}", "detail": str(e)}
@@ -1164,8 +1282,31 @@ async def cache_restore(request):
     body = await json_body(request)
     sv = _server_for_model(str(body.get("model") or ""))
     sl = int(body.get("slot") or 0)
-    if body.get("filename"): return await ring_restore(sv, extract_session(body), slot=sl, filename=body["filename"])
-    return await ring_restore(sv, extract_session(body), slot=sl)
+    res = await (ring_restore(sv, extract_session(body), slot=sl, filename=body["filename"]) if body.get("filename") else ring_restore(sv, extract_session(body), slot=sl))
+    if res.get("restored"):
+        sv.slot_meta[str(sl)] = {"valid": True, "sig": str(body.get("stream_sig") or ""), "file": res.get("file", ""), "updated": round(time.time(), 1)}
+    return res
+
+@router.post("/api/cache/invalidate", scope="infer")
+async def cache_invalidate(request):
+    """Portal notifies Magpie that a slot's logical KV state is stale (message deleted/edited, settings changed)."""
+    body = await json_body(request)
+    sv = _server_for_model(str(body.get("model") or ""))
+    sl = str(int(body.get("slot") if body.get("slot") is not None else 1))
+    sv.slot_meta[sl] = {**(sv.slot_meta.get(sl) or {}), "valid": False, "sig": "", "reason": str(body.get("reason") or "invalidated"), "updated": round(time.time(), 1)}
+    return {"ok": True, "slot": int(sl), "slot_meta": sv.slot_meta[sl]}
+
+@router.post("/api/cache/mark_sig", scope="infer")
+async def cache_mark_sig(request):
+    """Records the canonical post-turn stream fingerprint on a slot so Magpie and Portal share exact KV truth."""
+    body = await json_body(request)
+    sv = _server_for_model(str(body.get("model") or ""))
+    sl = str(int(body.get("slot") if body.get("slot") is not None else 1))
+    if not (sv.model and sv.ready()):
+        return {"ok": False, "reason": "server not ready"}
+    cur = sv.slot_meta.get(sl) or {}
+    sv.slot_meta[sl] = {**cur, "valid": True, "sig": str(body.get("sig") or ""), **({"n_tokens": int(body["n_tokens"])} if body.get("n_tokens") is not None else {}), "updated": round(time.time(), 1)}
+    return {"ok": True, "slot": int(sl), "slot_meta": sv.slot_meta[sl]}
 
 @router.post("/api/cache/clone", scope="infer")
 async def cache_clone(request):
@@ -1245,6 +1386,7 @@ async def cache_core_finalize(request):
                         saved = await ring_save(sv, "core", slot=sl, filename=fn)
                         if saved.get("saved"):
                             topo = {"slots": sv.slots, "kv_pool": "unified" if sv.kv_unified else "split", "kv": sv.meta.get("kv", "")}
+                            sv.slot_meta[str(sl)] = {"valid": True, "sig": str(body.get("stream_sig") or ""), "n_tokens": int(saved.get("n_saved") or 0), "file": fn, "updated": round(time.time(), 1)}
                             print(f"""[KV] core_finalize: {fn} saved ({saved.get("n_saved")} tok, method=exact_tokens, {sv.slots} slot(s), {topo["kv_pool"]})""", flush=True)
                             return {**saved, **topo, "method": "exact_tokens", "prefix_tokens": len(prompt_payload)}
                         print(f"[KV] exact_tokens n_predict=0 produced empty save ({saved}); falling back", flush=True)
@@ -1257,6 +1399,7 @@ async def cache_core_finalize(request):
         saved = await ring_save(sv, "core", slot=sl, filename=fn)
         topo = {"slots": sv.slots, "kv_pool": "unified" if sv.kv_unified else "split", "kv": sv.meta.get("kv", "")}
         if saved.get("saved"):
+            sv.slot_meta[str(sl)] = {"valid": True, "sig": str(body.get("stream_sig") or ""), "n_tokens": int(saved.get("n_saved") or 0), "file": fn, "updated": round(time.time(), 1)}
             print(f"""[KV] core_finalize: {fn} saved ({saved.get("n_saved")} tok, method={method_used}, {sv.slots} slot(s), {topo["kv_pool"]})""", flush=True)
         return {**saved, **topo, "method": method_used}
     finally:
@@ -1267,7 +1410,7 @@ async def llama_slots_live(request):
     """Live informant endpoint: returns actual llama-server /slots state + service status + GPU used GB so Portal watchdogs never confuse legitimate prefill/loading with a stall."""
     sv = _server_for_model(request.query_params.get("model", ""))
     gpu_gb = round(optim.gpu_used_bytes() / 1e9, 2)
-    base = {"service": sv.name, "model": (sv.model or {}).get("name") if sv.model else "", "status": sv.status, "alive": sv.alive(), "ready": sv.ready(), "rss_gb": sv.rss_gb(), "gpu_used_gb": gpu_gb, "slots": [], "processing": 0}
+    base = {"service": sv.name, "model": (sv.model or {}).get("name") if sv.model else "", "status": sv.status, "alive": sv.alive(), "ready": sv.ready(), "rss_gb": sv.rss_gb(), "gpu_used_gb": gpu_gb, "slot_meta": dict(getattr(sv, "slot_meta", {}) or {}), "slots": [], "processing": 0}
     if sv.ready():
         try:
             r = await sv.client().get("/slots", timeout=4.0)
