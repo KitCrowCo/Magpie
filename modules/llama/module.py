@@ -204,6 +204,22 @@ def effort_for(m: dict, asked: str):
     ranked = [w for w in words if w in EFFORTS]
     return min(ranked, key=lambda w: abs(EFFORTS.index(w) - EFFORTS.index(asked))) if ranked and asked in EFFORTS else None
 
+def _off_effort(m: dict):
+    """Best reasoning_effort value to disable thinking on models that read reasoning_effort (e.g. Inkling-2-Mini-26B, gpt-oss)."""
+    if not m or facts(m["name"]).get("kwargs") is False: return None
+    if own := (_own(m).get("effort") or {}).get("none"): return own
+    words = effort_levels(m)
+    if "none" in words: return "none"
+    if "minimal" in words: return "minimal"
+    if words: return None
+    # Fallback: if GGUF template mentions reasoning_effort at all (even via a pattern _EFFORT_WORDS didn't enumerate), try "none" (refused_effort auto-learns if rejected)
+    try:
+        if _is_gguf_file(str(m.get("path", ""))) and "reasoning_effort" in str(Reader(m["path"]).fields.get("tokenizer.chat_template") or ""):
+            return "none"
+    except Exception:
+        pass
+    return None
+
 def model_meta_sync(m: dict) -> dict:
     try: return gguf_info(m["path"])
     except Exception as e: return {"error": str(e)}
@@ -1068,9 +1084,10 @@ class LlamaAdapter(Adapter):
         for attempt in range(7):
             got = False
             try:
-                sent = effort_for(sv.model, body.get("reasoning_effort"))
+                sent = effort_for(sv.model, body.get("reasoning_effort")) or (_off_effort(sv.model) if think_off else None)
                 spec = {**CHAT, "think": None, "effort_field": None} if facts(name).get("kwargs") is False else CHAT
-                gen = oai.chat_events(sv.client(), {**body, "reasoning_effort": sent}, spec, extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, extra, stall, seen)
+                req_extra = {**extra, **({"reasoning_effort": sent} if (think_off and sent) else {})}
+                gen = oai.chat_events(sv.client(), {**body, "reasoning_effort": sent}, spec, req_extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, req_extra, stall, seen)
                 est_prompt_tok = max(64, len(json.dumps(body.get("messages") or body.get("prompt") or "", default=str)) // 4)
                 job.record["prompt_est"] = est_prompt_tok
                 est_prefill_s = est_prompt_tok / 60.0   # conservative floor for active pace check
@@ -1079,7 +1096,7 @@ class LlamaAdapter(Adapter):
                 ait = gen.__aiter__()
                 quiet_started = time.time()
                 last_prefill_n, last_prefill_move = -1, time.time()
-                last_slot_sig, stuck_checks, idle_checks = None, 0, 0
+                last_slot_sig, stuck_checks, idle_checks, suppressed_think = None, 0, 0, 0
                 next_task = asyncio.create_task(ait.__anext__())
                 try:
                     while True:
@@ -1131,11 +1148,22 @@ class LlamaAdapter(Adapter):
                         quiet_started = time.time()
                         stuck_checks, idle_checks = 0, 0
                         check_after_s = 25.0
-                        if ev["type"] in ("text", "thinking", "tool_calls"): got = True
+                        if ev["type"] in ("text", "tool_calls"): got = True
                         if ev["type"] == "usage": _log_stats(job.capability, name, ev)
                         if ev["type"] == "done":
                             job.record["full"], job.record["calls"] = ev.pop("_full", None), ev.pop("_calls", None)
-                        if think_off and ev.get("type") == "thinking": continue
+                        if think_off and ev.get("type") == "thinking":
+                            suppressed_think += 1
+                            job.record["progress"] = {"stage": f"model thinking despite think=off ({suppressed_think} chunks)", "suppressed_think": suppressed_think}
+                            if suppressed_think == 1:
+                                print(f"[LLAMA] WARNING {name}: emitted reasoning_content despite think=False (effort={sent!r}, rb={req_extra.get('reasoning_budget')})", flush=True)
+                            if suppressed_think < 64:
+                                continue
+                            # Never hide thousands of tokens for 5+ minutes! Surface after 64 chunks so caller/UI sees activity.
+                            got = True
+                            yield {"type": "text", "text": ev.get("text", "")}
+                            continue
+                        if ev["type"] == "thinking": got = True
                         yield ev
                 finally:
                     if next_task is not None and not next_task.done():
@@ -1351,7 +1379,8 @@ async def cache_core_finalize(request):
         method_used = "existing_slot"
         if msgs:
             think_flag = bool(body.get("think", False))
-            ctk = {"chat_template_kwargs": {"enable_thinking": think_flag}} if facts(sv.model["name"]).get("kwargs") is not False else {}
+            off_e = _off_effort(sv.model) if not think_flag else None
+            ctk = {"chat_template_kwargs": {"enable_thinking": think_flag, **({"reasoning_effort": off_e} if off_e else {})}} if facts(sv.model["name"]).get("kwargs") is not False else {}
             sys_only = all(m.get("role") == "system" for m in msgs)
             exact_prefix = ""
             # Exact next-turn boundary via /apply-template LCP: works for BOTH Core Identity KV ([system])

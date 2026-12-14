@@ -310,9 +310,23 @@ def _save(d: dict):
 
 def _learned(name: str) -> dict:
     d = _db(); e = d.get(name, {})
+    dirty = False
     if "pending" in e:
+        # Cleanly drop stale pending markers across reboots without falsely poisoning bad_gpu_gb!
         p = e.pop("pending")
-        if isinstance(p, list) and p[1] != _boot(): e["bad_gpu_gb"] = min(e.get("bad_gpu_gb", 1e9), p[0])
+        if isinstance(p, list) and p[1] != _boot():
+            dirty = True
+    # Expire old-boot memory caps automatically so past OOM/config crashes never permanently break Core KV builds after a restart/update
+    if e.get("bad_boot") and e.get("bad_boot") != _boot():
+        e.pop("bad_gpu_gb", None)
+        e.pop("bad_ram_gb", None)
+        e.pop("bad_boot", None)
+        dirty = True
+    elif (e.get("bad_gpu_gb") or e.get("bad_ram_gb")) and not e.get("bad_boot"):
+        e.pop("bad_gpu_gb", None)
+        e.pop("bad_ram_gb", None)
+        dirty = True
+    if dirty:
         d[name] = e; _save(d)
     return e
 
@@ -325,8 +339,8 @@ def mark(name: str, event: str, gpu_gb: float = 0, key: str = "", ram_gb: float 
         e["ok_gpu_gb"] = max(e.get("ok_gpu_gb", 0), gpu_gb)
         if gpu_gb >= e.get("bad_gpu_gb", 1e9): e.pop("bad_gpu_gb")
         if ram_gb >= e.get("bad_ram_gb", 1e9): e.pop("bad_ram_gb")
-    if event == "bad": e["bad_gpu_gb"] = min(e.get("bad_gpu_gb", 1e9), gpu_gb)
-    if event == "bad_host": e["bad_ram_gb"] = min(e.get("bad_ram_gb", 1e9), ram_gb)
+    if event == "bad": e["bad_gpu_gb"] = min(e.get("bad_gpu_gb", 1e9), gpu_gb); e["bad_boot"] = _boot()
+    if event == "bad_host": e["bad_ram_gb"] = min(e.get("bad_ram_gb", 1e9), ram_gb); e["bad_boot"] = _boot()
     if event == "fault":
         e.setdefault("faults", {})[key] = e.get("faults", {}).get(key, 0) + 1
         bf = e.get("boot_faults", [None, 0])
