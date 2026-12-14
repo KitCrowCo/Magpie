@@ -698,9 +698,12 @@ class MainServer(Service):
             sps_flags = ["-sps", "0.0"] if (n > 1 and feats.get("sps")) else []
             save_flags = ["--slot-save-path", cache_dir()] if feats.get("slot_save_path") else []
             cli_a = optim.cli_args(plan)
-            ckpt_n = int(settings.get("llama.ctx_checkpoints", 8) or 8)
+            ckpt_n = int(settings.get("llama.ctx_checkpoints", 4) or 4)
             ckpt_flags = ["--ctx-checkpoints", str(ckpt_n)] if (feats.get("ctx_checkpoints") and "--ctx-checkpoints" not in cli_a) else []
-            cram_mib = int(settings.get("llama.cache_ram_mib", 512) if settings.get("llama.cache_ram_mib") is not None else 512)
+            # Adaptive checkpoint RAM: 26B+ hybrid SSM models need ~1.5 GB across 3 slots so Slot 1's checkpoint isn't evicted (causing 50s cold re-prefills), while staying well below 8 GB OOM risk
+            tot_ram_gb = float((hardware.facts() or {}).get("ram_gb") or 0.0)
+            def_cram = 1536 if (model["size"] >= 10e9 and tot_ram_gb >= 24.0) else 512
+            cram_mib = int(settings.get("llama.cache_ram_mib", def_cram) if settings.get("llama.cache_ram_mib") is not None else def_cram)
             cram_flags = ["--cache-ram", str(cram_mib)] if (feats.get("cache_ram") and "--cache-ram" not in cli_a) else []
             cmd = [server_bin(), "--host", "127.0.0.1", "--port", str(self.port), "-m", model["path"], "-np", str(n), *sps_flags, *kvu_flags, *lm_flags, *save_flags, *ckpt_flags, *cram_flags, *cli_a]
             for lf in lora_files: cmd += ["--lora", lf]
@@ -1371,7 +1374,8 @@ async def cache_core_finalize(request):
                 # Tokenize exact_prefix with parse_special=True (and add_special matching GGUF without double-BOS) so token IDs match /v1/chat/completions 100%!
                 prompt_payload = None
                 try:
-                    rtok = await sv.client().post("/tokenize", json={"content": exact_prefix, "add_special": True, "parse_special": True})
+                    starts_special = exact_prefix.startswith(("<|", "<s>", "<bos>", "[BOS]"))
+                    rtok = await sv.client().post("/tokenize", json={"content": exact_prefix, "add_special": not starts_special, "parse_special": True})
                     if rtok.status_code == 200:
                         toks = (rtok.json() or {}).get("tokens")
                         if isinstance(toks, list) and len(toks) >= 2 and toks[0] == toks[1]:
