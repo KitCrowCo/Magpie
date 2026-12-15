@@ -175,7 +175,11 @@ def _template_efforts(path: str, mtime: float) -> tuple:
     return tuple(dict.fromkeys(w.lower() for rx in _EFFORT_WORDS for m in rx.finditer(t) for w in (re.findall(r"""["']([\w-]+)["']""", m.group(1)) if rx is _EFFORT_WORDS[-1] else [m.group(1)])))
 
 _FACTS: dict = {}
-_REFUSED = re.compile(r"""Unexpected reasoning effort ([\w-]*)\.?\s*Supported (?:types|values) are ([^"\\\n]*)""")
+_REFUSED_PATTERNS = (
+    re.compile(r"""Unexpected reasoning effort\s+\\?["']?([\w-]*)\\?["']?\.?\s*Supported (?:types|values|levels)\s*(?:are|:)\s*([^"\\\n}]+)""", re.I),
+    re.compile(r"""reasoning_effort\s+\\?["']?([\w-]*)\\?["']?\s+is not supported[^:\n]*supported (?:levels|values|types)\s*(?:are|:)\s*([^"\\\n}]+)""", re.I),
+    re.compile(r"""reasoning_effort[^\n]*supported (?:levels|values|types)\s*(?:are|:)\s*([^"\\\n}]+)""", re.I),
+)
 
 def _facts_file(): return _crash_file().parent / "template_facts.json"
 def facts(name: str) -> dict:
@@ -188,8 +192,13 @@ def learn(name: str, **found):
     print(f"[LLAMA] learned of {name}'s chat template: {found}", flush=True)
 
 def refused_effort(detail: str):
-    if not (m := _REFUSED.search(str(detail))): return None
-    return [w for w in (x.strip().lower().replace("(default)", "").strip() for x in re.split(r",|/|\band\b|\bor\b", m.group(2).rstrip(". "))) if re.fullmatch(r"[\w-]+", w)]
+    s = str(detail or "")
+    for rx in _REFUSED_PATTERNS:
+        if (m := rx.search(s)):
+            raw_list = m.group(m.lastindex or 1)
+            got = [w for w in (x.strip().lower().replace("(default)", "").strip() for x in re.split(r",|/|\band\b|\bor\b", raw_list.rstrip(". "))) if re.fullmatch(r"[\w-]+", w)]
+            if got: return got
+    return None
 
 def effort_levels(m: dict) -> tuple:
     if isinstance(facts(m["name"]).get("efforts"), list): return tuple(facts(m["name"])["efforts"])
@@ -205,14 +214,15 @@ def effort_for(m: dict, asked: str):
     return min(ranked, key=lambda w: abs(EFFORTS.index(w) - EFFORTS.index(asked))) if ranked and asked in EFFORTS else None
 
 def _off_effort(m: dict):
-    """Best reasoning_effort value to disable thinking on models that read reasoning_effort (e.g. Inkling-2-Mini-26B, gpt-oss)."""
-    if not m or facts(m["name"]).get("kwargs") is False: return None
+    """Lowest supported reasoning_effort value to disable/minimize thinking (none -> minimal -> low -> lowest known) on models whose template reads reasoning_effort."""
+    if not m: return None
     if own := (_own(m).get("effort") or {}).get("none"): return own
     words = effort_levels(m)
-    if "none" in words: return "none"
-    if "minimal" in words: return "minimal"
+    for pref in ("none", "minimal", "low"):
+        if pref in words: return pref
+    ranked = [w for w in words if w in EFFORTS]
+    if ranked: return min(ranked, key=EFFORTS.index)
     if words: return None
-    # Fallback: if GGUF template mentions reasoning_effort at all (even via a pattern _EFFORT_WORDS didn't enumerate), try "none" (refused_effort auto-learns if rejected)
     try:
         if _is_gguf_file(str(m.get("path", ""))) and "reasoning_effort" in str(Reader(m["path"]).fields.get("tokenizer.chat_template") or ""):
             return "none"
@@ -1066,7 +1076,7 @@ class LlamaAdapter(Adapter):
         think_off = "think" in body and (body["think"] is False or str(body["think"]).strip().lower() in ("false", "off", "none", "0", ""))
         req_rb = opt(body, "reasoning_budget")
         rb_extra = {"reasoning_budget": 0} if think_off else ({"reasoning_budget": int(req_rb)} if req_rb not in (None, "") else {})
-        extra, seen = {"cache_prompt": bool(opt(body, "cache_prompt", True)), "timings_per_token": True, **({"id_slot": pinned_slot} if pinned_slot is not None else {}), **rb_extra, **sv.plan.get("payload", {})}, _watch(job, sv)
+        extra, seen = {"cache_prompt": bool(opt(body, "cache_prompt", True)), "timings_per_token": True, **({"id_slot": pinned_slot} if pinned_slot is not None else {}), **rb_extra, **sv.plan.get("payload", {})}, _watch(job, sv, pinned_slot)
         gb, ram = sv.plan.get("est", {}).get("gpu_gb", 0), sv.plan.get("est", {}).get("ram_gb", 0)
         features = sv.plan.get("features", {})
         stall = features.get("stall_s") or (INFER_TIMEOUT_S if body.get("stream") is False else None)
@@ -1084,6 +1094,9 @@ class LlamaAdapter(Adapter):
         for attempt in range(7):
             got = False
             try:
+                if pinned_slot is not None:
+                    per_ctx_s = int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots)
+                    sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "state": "reading", "n_ctx": per_ctx_s, "updated": round(time.time(), 1)}
                 sent = effort_for(sv.model, body.get("reasoning_effort")) or (_off_effort(sv.model) if think_off else None)
                 spec = {**CHAT, "think": None, "effort_field": None} if facts(name).get("kwargs") is False else CHAT
                 req_extra = {**extra, **({"reasoning_effort": sent} if (think_off and sent) else {})}
@@ -1148,20 +1161,36 @@ class LlamaAdapter(Adapter):
                         quiet_started = time.time()
                         stuck_checks, idle_checks = 0, 0
                         check_after_s = 25.0
-                        if ev["type"] in ("text", "tool_calls"): got = True
-                        if ev["type"] == "usage": _log_stats(job.capability, name, ev)
+                        if ev["type"] in ("text", "tool_calls"):
+                            if not got and pinned_slot is not None:
+                                sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "state": "writing", "updated": round(time.time(), 1)}
+                            got = True
+                        if ev["type"] == "usage":
+                            _log_stats(job.capability, name, ev)
+                            if pinned_slot is not None:
+                                sm_u = sv.slot_meta.setdefault(str(pinned_slot), {})
+                                p_n, p_ms = int(ev.get("prompt_n") or 0), float(ev.get("prompt_ms") or 0.0)
+                                g_n, g_ms = int(ev.get("gen_n") or 0), float(ev.get("gen_ms") or 0.0)
+                                c_n = int(ev.get("cache_n") or 0)
+                                per_u = int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots)
+                                sm_u.update(
+                                    cache_n=c_n, prompt_n=p_n, gen_n=g_n, n_ctx=per_u,
+                                    n_tokens=(c_n + p_n + g_n) or int((job.record.get("ctx") or {}).get("used") or sm_u.get("n_tokens") or 0),
+                                    **({"read_tps": round(p_n / (p_ms / 1000.0), 1)} if p_n and p_ms > 0 else {}),
+                                    **({"write_tps": round(float(ev["tps"]), 1)} if ev.get("tps") else ({"write_tps": round(g_n / (g_ms / 1000.0), 1)} if g_n and g_ms > 0 else {})),
+                                    updated=round(time.time(), 1),
+                                )
                         if ev["type"] == "done":
                             job.record["full"], job.record["calls"] = ev.pop("_full", None), ev.pop("_calls", None)
                         if think_off and ev.get("type") == "thinking":
                             suppressed_think += 1
-                            job.record["progress"] = {"stage": f"model thinking despite think=off ({suppressed_think} chunks)", "suppressed_think": suppressed_think}
+                            job.record["progress"] = {"stage": f"brief hidden reasoning ({suppressed_think} tok)", "suppressed_think": suppressed_think}
                             if suppressed_think == 1:
-                                print(f"[LLAMA] WARNING {name}: emitted reasoning_content despite think=False (effort={sent!r}, rb={req_extra.get('reasoning_budget')})", flush=True)
-                            if suppressed_think < 64:
-                                continue
-                            # Never hide thousands of tokens for 5+ minutes! Surface after 64 chunks so caller/UI sees activity.
-                            got = True
-                            yield {"type": "text", "text": ev.get("text", "")}
+                                print(f"[LLAMA] NOTE {name}: model emitted reasoning_content at think=False (effort={sent!r}, rb={req_extra.get('reasoning_budget')}) - keeping hidden from visible text", flush=True)
+                            # NEVER convert hidden thinking into visible text (leaks mid-sentence scratchpad into chat/TTS!).
+                            # Emit lightweight progress heartbeats so Asio shows live activity until clean content arrives.
+                            if suppressed_think == 1 or suppressed_think % 12 == 0:
+                                yield {"type": "progress", "phase": "thinking_hidden", "tokens": suppressed_think}
                             continue
                         if ev["type"] == "thinking": got = True
                         yield ev
@@ -1173,7 +1202,7 @@ class LlamaAdapter(Adapter):
                 optim.mark(sv.plan.get("model"), "ok" if sv.alive() else "clear", gb, ram_gb=ram)
                 if pinned_slot is not None and sv.alive():
                     sm = sv.slot_meta.setdefault(str(pinned_slot), {})
-                    sm.update(valid=True, updated=round(time.time(), 1), n_tokens=int((job.record.get("ctx") or {}).get("used") or sm.get("n_tokens") or 0))
+                    sm.update(valid=True, state="idle", n_ctx=int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots), updated=round(time.time(), 1), n_tokens=int((job.record.get("ctx") or {}).get("used") or sm.get("n_tokens") or 0))
                     if (ssig := opt(body, "stream_sig")):
                         sm["sig"] = str(ssig)
                 return
@@ -1182,12 +1211,19 @@ class LlamaAdapter(Adapter):
                     print(f"[LLAMA] {name}: llama-server returned 503 Loading model (attempt {attempt + 1}/6) - waiting 2.5s and retrying", flush=True)
                     await asyncio.sleep(2.5)
                     continue
-                if got or attempt == 2 or (ok := refused_effort(e.detail)) is None:
-                    optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
-                    raise
-                if sent: learn(name, efforts=ok)
-                else: learn(name, kwargs=False)
-                print(f"[LLAMA] {name}: the chat template refused reasoning effort {sent!r} - retrying as learned", flush=True)
+                ok = refused_effort(e.detail)
+                if not got and attempt < 3 and ok is not None:
+                    learn(name, efforts=ok)
+                    print(f"[LLAMA] {name}: chat template refused reasoning_effort {sent!r} -> learned {ok}, retrying", flush=True)
+                    continue
+                if not got and attempt < 2 and e.status_code == 400 and sent and "reasoning_effort" in str(e.detail).lower():
+                    learn(name, efforts=[], kwargs=False)
+                    print(f"[LLAMA] {name}: chat template rejected reasoning_effort {sent!r} without listing levels -> disabling effort kwarg and retrying", flush=True)
+                    continue
+                optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
+                if pinned_slot is not None:
+                    sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "state": "idle", "updated": round(time.time(), 1)}
+                raise
             except asyncio.TimeoutError as te:
                 why_w = str(te) or f"no output in {stall}s"
                 optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
@@ -1253,7 +1289,7 @@ async def _probe_slot_liveness(sv: MainServer, pinned_slot=None) -> dict:
     except Exception as e:
         return {"dead": not sv.alive(), "processing": False, "sig": None, "why": f"{type(e).__name__}: {e}", "detail": str(e)}
 
-def _watch(job, sv):
+def _watch(job, sv, slot=None):
     e = sv.plan.get("est") or {}
     per, per_tok = int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots), float(e.get("kv_gb") or 0) / max(1, int(e.get("ctx") or 0))
     job.record["ctx"] = {"used": 0, "cached": 0, "of": per, "gb": 0.0}
@@ -1261,8 +1297,20 @@ def _watch(job, sv):
         if '"timings"' not in line: return
         try: t = json.loads(line[6:]).get("timings") or {}
         except json.JSONDecodeError: return
-        n = int(t.get("cache_n") or 0) + int(t.get("prompt_n") or 0) + int(t.get("predicted_n") or 0)
-        job.record["ctx"] = {"used": n, "cached": int(t.get("cache_n") or 0), "of": per, "gb": round(n * per_tok, 2)}
+        c_n, p_n, g_n = int(t.get("cache_n") or 0), int(t.get("prompt_n") or 0), int(t.get("predicted_n") or 0)
+        n = c_n + p_n + g_n
+        job.record["ctx"] = {"used": n, "cached": c_n, "of": per, "gb": round(n * per_tok, 2)}
+        if slot is not None:
+            sm = sv.slot_meta.setdefault(str(slot), {})
+            r_tps = t.get("prompt_per_second") or ((p_n / (float(t["prompt_ms"]) / 1000.0)) if p_n and float(t.get("prompt_ms") or 0) > 0 else None)
+            w_tps = t.get("predicted_per_second") or ((g_n / (float(t["predicted_ms"]) / 1000.0)) if g_n and float(t.get("predicted_ms") or 0) > 0 else None)
+            sm.update(
+                n_tokens=n, n_ctx=per, cache_n=c_n, prompt_n=p_n, gen_n=g_n,
+                state="writing" if g_n > 0 else "reading",
+                **({"read_tps": round(float(r_tps), 1)} if r_tps else {}),
+                **({"write_tps": round(float(w_tps), 1)} if w_tps else {}),
+                updated=round(time.time(), 1),
+            )
     return seen
 
 async def _generate_events(sv, body: dict, extra: dict, stall, on_raw=None):
@@ -1426,6 +1474,11 @@ async def cache_core_finalize(request):
             # Fallback for older builds without /apply-template or n_predict=0 caching
             prefill = list(msgs) + ([{"role": "user", "content": "."}] if sys_only else [])
             r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, **({"reasoning_budget": 0} if not think_flag else {}), **ctk})
+            if r.status_code == 400 and (ok_e := refused_effort(r.text)) is not None:
+                learn(sv.model["name"], efforts=ok_e)
+                off_e2 = _off_effort(sv.model) if not think_flag else None
+                ctk = {"chat_template_kwargs": {"enable_thinking": think_flag, **({"reasoning_effort": off_e2} if off_e2 else {})}} if facts(sv.model["name"]).get("kwargs") is not False else {}
+                r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, **({"reasoning_budget": 0} if not think_flag else {}), **ctk})
             if r.status_code != 200:
                 return {"saved": False, "slot": sl, "file": fn, "reason": f"prefill HTTP {r.status_code}: {r.text[:500]}"}
             method_used = "chat_fallback"
