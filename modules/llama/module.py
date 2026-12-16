@@ -162,9 +162,12 @@ def gguf_info(path: str) -> dict:
     ival = g("full_attention_interval")
     kv_layers = sum(1 for x in kvh if x) if isinstance(kvh, list) else (layers // ival if ival and layers else layers)
     kv_sum = (sum(kvh) if isinstance(kvh, list) else kvh * kv_layers) if kvh and layers else None
+    sw, swp = g("attention.sliding_window"), g("attention.sliding_window_pattern")
+    swa_l = sum(1 for x in swp if x) if isinstance(swp, list) else ((kv_layers - kv_layers // int(swp)) if (isinstance(swp, int) and swp > 1 and kv_layers) else None)
+    full_l = (kv_layers - swa_l) if (swa_l is not None and kv_layers is not None) else None
     n_params = sum(t["n_elements"] for t in r.tensors)
     size = sum(_fsize(f) for f in glob.glob(re.sub(r"-\d+-of-(\d+)\.gguf$", r"-*-of-\1.gguf", path))) or _fsize(path)
-    return {"general.architecture": arch, "file_type": FILE_TYPES.get(r.fields.get("general.file_type"), r.fields.get("general.file_type")), "block_count": layers, "kv_layers": kv_layers, "mtp": any(".nextn." in t["name"] for t in r.tensors), "nextn_layers": g("nextn_predict_layers"), "head_count": heads, "head_count_kv": kvh, "embedding_length": emb, "context_length": g("context_length"), "pooling_type": g("pooling_type"), "kv_bytes_per_token_f16": 2 * kv_sum * hd * 2 if kv_sum and hd else None, "params_b": round(n_params / 1e9, 2), "experts": g("expert_count"), "experts_used": g("expert_used_count"), "bpw": round(size * 8 / n_params, 2) if n_params else None}
+    return {"general.architecture": arch, "file_type": FILE_TYPES.get(r.fields.get("general.file_type"), r.fields.get("general.file_type")), "block_count": layers, "kv_layers": kv_layers, "sliding_window": sw, "full_kv_layers": full_l, "swa_layers": swa_l, "mtp": any(".nextn." in t["name"] for t in r.tensors), "nextn_layers": g("nextn_predict_layers"), "head_count": heads, "head_count_kv": kvh, "embedding_length": emb, "context_length": g("context_length"), "pooling_type": g("pooling_type"), "kv_bytes_per_token_f16": 2 * kv_sum * hd * 2 if kv_sum and hd else None, "params_b": round(n_params / 1e9, 2), "experts": g("expert_count"), "experts_used": g("expert_used_count"), "bpw": round(size * 8 / n_params, 2) if n_params else None}
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _EFFORT_WORDS = (re.compile(r"""reasoning_effort\s*(?:==|!=)\s*["']([\w-]+)["']"""), re.compile(r"""["']([\w-]+)["']\s*(?:==|!=)\s*reasoning_effort"""), re.compile(r"""reasoning_effort\s*\|\s*default\(\s*["']([\w-]+)["']"""), re.compile(r"""set\s+reasoning_effort\s*=\s*["']([\w-]+)["']"""), re.compile(r"""reasoning_effort\s+(?:not\s+)?in\s*[\[(]([^\])]*)"""))
@@ -422,6 +425,10 @@ def _ngl_of(plan: dict, meta: dict) -> int:
     ng = int((plan.get("params") or {}).get("ngl") or 0)
     return (L + 1) if ng >= 99 or ng > L else ng
 
+def _slot_ctx_cap(sv) -> int:
+    tot = int((sv.plan.get("params") or {}).get("ctx") or sv.meta.get("ctx") or 0)
+    return tot if sv.kv_unified else (tot // max(1, sv.slots))
+
 def auto_fit(model: dict, meta: dict, body: dict, keep: bool = True, room_gb: float = 0.0) -> tuple:
     """Solves real concurrent fit (n, why not n+1) using actual usable memory (not a blind 0.7x double-tax).
     Hard invariants preserved for every multi-slot candidate:
@@ -435,8 +442,11 @@ def auto_fit(model: dict, meta: dict, body: dict, keep: bool = True, room_gb: fl
     key = (model["name"], per, most, usable_ram, o.get("kv_cache_type"), json.dumps(optim.fit_set(), sort_keys=True), empty)
     if not keep and (seen := FIT_SEEN.get(key)) and time.time() - seen[0] < float(settings.get("llama.fit_keep_s", 600)): return seen[1], seen[2]
 
+    is_uni = str(o.get("kv_pool") or "").strip().lower() == "unified"
+
     def planned(n, kv=None):
-        req = {**body, **o, "num_ctx": per * n, "_slots": n, "_ram_room_gb": usable_ram, **({"kv_cache_type": kv} if kv else {})}
+        tot_n = per if is_uni else (per * n)
+        req = {**body, **o, "num_ctx": tot_n, "_slots": n, "_ram_room_gb": usable_ram, **({"kv_cache_type": kv} if kv else {})}
         return optim.plan(model["size"], meta, optim.setup(meta, req, model["name"]), model["name"])
 
     base1 = planned(1, o.get("kv_cache_type"))
@@ -445,7 +455,8 @@ def auto_fit(model: dict, meta: dict, body: dict, keep: bool = True, room_gb: fl
 
     def ok_with(n, kv_t) -> bool:
         p = planned(n, kv_t)
-        return bool(p.get("fits")) and int(p["params"].get("ctx") or 0) >= per * n and _ngl_of(p, meta) >= base_ngl and p["params"].get("kv_cache_type") == kv_t
+        need_ctx = per if is_uni else (per * n)
+        return bool(p.get("fits")) and int(p["params"].get("ctx") or 0) >= need_ctx and _ngl_of(p, meta) >= base_ngl and p["params"].get("kv_cache_type") == kv_t
 
     def search(fn) -> int:
         lo, hi = 1, max(1, most)
@@ -586,16 +597,19 @@ class MainServer(Service):
         if not optim.info().get("_gpu_probed"):
             try: optim.probe_gpu_heap(server_bin())
             except Exception: pass
-        # Portal Server override: enact Portal's plan (parallel, num_ctx, kv_cache_type, min_slots) directly.
-        # Keep ngl non-firm so Magpie's probed GPU/GTT ceiling tunes layer offload safely instead of forcing fits=False and collapsing to -np 1.
+        # Portal Server override: enact Portal's plan (parallel, num_ctx, kv_cache_type, kv_pool, min_slots).
+        # Fits total KV pool to real node memory under UPPER bounds rather than hard-multiplying max_ctx * slots into OOM.
         if o.get("portal_plan"):
             min_n = max(0, int(o.get("min_slots") or 0))
             want_n = max(1, int(o.get("parallel") or 1), min_n)
             kv_pool_req = str(o.get("kv_pool") or "").strip().lower()
-            if kv_pool_req == "unified" and not _binary_features(server_bin()).get("kv_unified"):
-                kv_pool_req = "split"
+            is_uni = (kv_pool_req == "unified") and want_n > 1
             portal_tot = int(o.get("portal_total_ctx") or 0)
-            per_ctx = int(o.get("num_ctx") or 0) or (portal_tot // max(1, int(o.get("parallel") or 1))) or 32768
+            per_ctx = int(o.get("num_ctx") or 0) or (portal_tot if is_uni else (portal_tot // max(1, int(o.get("parallel") or 1)))) or 32768
+            trained_one = int(meta.get("context_length") or 0)
+            if trained_one > 0: per_ctx = min(per_ctx, trained_one)
+            min_per = min(per_ctx, int(o.get("min_ctx") or settings.get("llama.parallel_min_ctx", 4096) or 4096))
+            ctx_strict = "ctx" in optim.firm_params(optim.load_rules(), o)
             ram, gpu = (0.0, 0.0) if body.get("_empty") else budget.held_by_others(self.name)
             optim.reserve_external(gpu, ram, "other services on this node")
             room = budget.can_free(services.REG, self.name, alone=bool(body.get("_empty")))
@@ -603,41 +617,43 @@ class MainServer(Service):
             want_kv = o.get("kv_cache_type") or "q8_0"
             kv_floor = str(settings.get("llama.parallel_kv_floor", "q8_0") or "")
             kv_tries = list(dict.fromkeys([want_kv, *(["q8_0"] if want_kv in ("f16", "bf16") else []), *([kv_floor] if kv_floor and kv_floor != want_kv else [])]))
-            base_o = {k: v for k, v in o.items() if k not in ("ngl", "num_gpu", "portal_total_ctx")}
-            # Measure single-slot baseline GPU offload so multi-slot packing NEVER silently dumps all layers onto CPU (ngl=0)!
-            s1 = optim.setup(meta, {**body, **base_o, "num_ctx": per_ctx, "kv_cache_type": kv_tries[0], "firm": ["ctx", "kv_cache_type"], "_slots": 1, "_ram_room_gb": room}, model["name"])
+            base_o = {k: v for k, v in o.items() if k not in ("ngl", "num_gpu", "portal_total_ctx", "mode", "firm", "floors")}
+            # Measure single-slot baseline GPU offload at a safe baseline ctx so huge per_ctx never zeros out base_ngl.
             eff_b = _effective_bytes(model)
-            pl1 = optim.plan(eff_b, meta, s1, model["name"])
-            base_ngl = _ngl_of(pl1, meta)
-            best_gpu, best_partial, best_any = None, None, None
+            s1 = optim.setup(meta, {**body, **base_o, "mode": "UPPER", "num_ctx": min(per_ctx, 32768), "kv_cache_type": kv_tries[0], "firm": ["kv_cache_type"], "floors": {"ctx": min(per_ctx, 4096)}, "_slots": 1, "_ram_room_gb": room}, model["name"])
+            base_ngl = _ngl_of(optim.plan(eff_b, meta, s1, model["name"]), meta)
+
+            def _try_plan(n_try: int, kv_try: str, tot_cap: int, tot_floor: int, ngl_fl: int):
+                floors = {**(o.get("floors") or {}), **({"ngl": ngl_fl} if ngl_fl > 0 else {}), **({} if ctx_strict else {"ctx": tot_floor})}
+                firm_l = ["ctx", "kv_cache_type"] if ctx_strict else ["kv_cache_type"]
+                enacted_opts = {**base_o, **({} if ctx_strict else {"mode": "UPPER"}), "num_ctx": tot_cap, "kv_cache_type": kv_try, "firm": firm_l, **({"floors": floors} if floors else {})}
+                enacted = {**body, "options": enacted_opts}
+                s = optim.setup(meta, {**enacted, **enacted_opts, "_slots": n_try, "_ram_room_gb": room}, model["name"])
+                pl = optim.plan(eff_b, meta, s, model["name"])
+                e = pl.get("est") or {}
+                eff_room = max(room, float(e.get("host_budget_gb") or 0))
+                ram_over = max(0.0, float(e.get("ram_gb") or 0) - eff_room)
+                gpu_over = max(0.0, float(e.get("gpu_gb") or 0) - float(e.get("gpu_budget_gb") or 0))
+                ram_ok = bool(pl.get("fits")) and ram_over <= 0.05
+                return s, pl, ram_ok, _ngl_of(pl, meta), ram_over + gpu_over
+
+            best_partial, best_any, best_any_key = None, None, None
+            n_seq = [want_n] if is_uni else list(range(want_n, 0, -1))
             for kv_try in kv_tries:
-                for n_try in range(want_n, 0, -1):
-                    tot = portal_tot if (kv_pool_req == "unified" and portal_tot >= per_ctx) else (per_ctx * n_try)
-                    # Pass 1: try with GPU floor preserved when GPU offload is possible
-                    for ngl_fl in ([base_ngl] if base_ngl > 0 else [0]):
-                        floors = {**(base_o.get("floors") or {}), **({"ngl": ngl_fl} if ngl_fl > 0 else {})}
-                        enacted_opts = {**base_o, "num_ctx": tot, "kv_cache_type": kv_try, "firm": ["ctx", "kv_cache_type"], **({"floors": floors} if floors else {})}
-                        enacted = {**body, "options": enacted_opts}
-                        s = optim.setup(meta, {**enacted, **enacted_opts, "_slots": n_try, "_ram_room_gb": room}, model["name"])
-                        pl = optim.plan(eff_b, meta, s, model["name"])
-                        eff_room = max(room, float((pl.get("est") or {}).get("host_budget_gb") or 0))
-                        ram_ok = pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= eff_room + 0.05
-                        ng_got = _ngl_of(pl, meta)
-                        if ram_ok and ng_got >= base_ngl and best_gpu is None:
-                            best_gpu = (n_try, s, pl)
-                            return best_gpu
+                for n_try in n_seq:
+                    tot_cap = (portal_tot if (is_uni and portal_tot >= min_per) else min(trained_one * n_try if trained_one else per_ctx * n_try, per_ctx * n_try))
+                    tot_floor = min(tot_cap, min_per if is_uni else (min_per * n_try))
+                    # Pass 1: preserve full single-stream GPU offload (base_ngl)
+                    s, pl, ram_ok, ng_got, over = _try_plan(n_try, kv_try, tot_cap, tot_floor, base_ngl)
+                    if ram_ok and ng_got >= base_ngl:
+                        return n_try, s, pl
                     # Pass 2: allow partial GPU offload (>0 layers) before ever accepting CPU-only ngl=0
-                    enacted_opts = {**base_o, "num_ctx": tot, "kv_cache_type": kv_try, "firm": ["ctx", "kv_cache_type"]}
-                    enacted = {**body, "options": enacted_opts}
-                    s = optim.setup(meta, {**enacted, **enacted_opts, "_slots": n_try, "_ram_room_gb": room}, model["name"])
-                    pl = optim.plan(eff_b, meta, s, model["name"])
-                    eff_room = max(room, float((pl.get("est") or {}).get("host_budget_gb") or 0))
-                    ram_ok = pl.get("fits") and float((pl.get("est") or {}).get("ram_gb") or 0) <= eff_room + 0.05
-                    ng_got = _ngl_of(pl, meta)
-                    if ram_ok and ng_got > 0 and (best_partial is None or ng_got > _ngl_of(best_partial[2], meta)):
-                        best_partial = (n_try, s, pl)
-                    if best_any is None or (ram_ok and not best_any[2].get("fits")):
-                        best_any = (n_try, s, pl)
+                    s2, pl2, ram_ok2, ng_got2, over2 = _try_plan(n_try, kv_try, tot_cap, tot_floor, 0)
+                    if ram_ok2 and ng_got2 > 0 and (best_partial is None or (ng_got2, n_try) > (_ngl_of(best_partial[2], meta), best_partial[0])):
+                        best_partial = (n_try, s2, pl2)
+                    cand_key = (0 if ram_ok2 else 1, round(over2, 3), -ng_got2, -n_try)
+                    if best_any is None or cand_key < best_any_key:
+                        best_any, best_any_key = (n_try, s2, pl2), cand_key
             if best_partial is not None: return best_partial
             return best_any
         asked, most = _asked_ctx(body), most or min(parallel(model), 4 if str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(model["name"]) else parallel(model))
@@ -669,13 +685,10 @@ class MainServer(Service):
         s, plan = self.budget_plan(model, meta, body, lo)
         return lo, s, {**plan, "at_once_why": why or (f"""{most} is the most wanted here ({"the pool's number" if pools.wanted(model["name"]) else "llama.parallel"})""" if lo > 1 else "")}
 
-    def satisfied(self, model: dict, body: dict, is_warm: bool = False, capability: str = "chat") -> bool:
+    def satisfied(self, model: dict, body: dict, is_warm: bool = False) -> bool:
         """True whenever the running server already holds this exact model/LoRAs/mmproj with enough slots and per-slot context.
         Never rejects a compatible concurrent request (with or without `portal_plan`) over benign `sigc` mismatches, which previously set `s.closing = True` and serialized parallel streams into `1 running, 2 queued`."""
         if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(held_loras(body)[0]) and self.mmproj == _proj_used(model)): return False
-        # Vision calls against an already-loaded model+mmproj ALWAYS reuse the live server directly (never reload/re-budget over context/pool mismatches!)
-        if capability == "vision" and self.ready() and self.mmproj:
-            return True
         o = body.get("options") if isinstance(body.get("options"), dict) else {}
         kv_req = str(o.get("kv_pool") or "").strip().lower()
         if kv_req in ("unified", "split") and (kv_req == "unified") != bool(self.kv_unified): return False
@@ -709,7 +722,9 @@ class MainServer(Service):
             p, asked = plan["params"], _asked_ctx(body)
             self.window = _per_slot(body)
             plan["sigc"], plan["want_ctx"] = s["sigc"], asked * n if asked else s["given"]["ctx"][0]
-            print(f"""[OPT] {n} request(s) at once, {int(p.get("ctx") or 0) // n} tokens each{f" (asked {asked})" if asked else ""}{"" if plan.get("fits") is not False else " - NOT fitting by the estimate, loaded as asked: the load decides"}""", flush=True)
+            kv_req_log = str(opt(body, "kv_pool") or "").strip().lower()
+            ctx_lbl = f"""{int(p.get("ctx") or 0)} tokens shared (unified)""" if (kv_req_log == "unified" and n > 1) else f"""{int(p.get("ctx") or 0) // n} tokens each"""
+            print(f"""[OPT] {n} request(s) at once, {ctx_lbl}{f" (asked {asked})" if asked else ""}{"" if plan.get("fits") is not False else " - NOT fitting by the estimate, loaded as asked: the load decides"}""", flush=True)
             if n > 1: plan["features"] = {**plan.get("features", {}), "ring_restore": False}
             print("[OPT] plan:", json.dumps({k: plan[k] for k in ("mode", "goals", "experiments", "rules", "params", "bounds", "est", "fits", "notes") if k in plan}), flush=True)
             if (over := _too_far_over(plan, self.name)): raise HTTPException(status_code=507, detail=over)
@@ -723,11 +738,8 @@ class MainServer(Service):
             kvu_flags = []
             if use_kvu:
                 if not feats.get("kv_unified"):
-                    print("[LLAMA] WARNING: Portal requested kv_pool='unified', but this llama-server lacks --kv-unified; falling back to split slots", flush=True)
-                    use_kvu = False
-                else:
-                    # Keep idle slots cached (do NOT pass --no-cache-idle-slots) so Slot 1 retains its prepared Core/Stream KV while idle!
-                    kvu_flags = ["--kv-unified"]
+                    raise HTTPException(status_code=400, detail="Portal requested kv_pool='unified', but this node's llama-server binary does not support --kv-unified.")
+                kvu_flags = ["--kv-unified", *(["--no-cache-idle-slots"] if feats.get("no_cache_idle_slots") else [])]
             lm_flags = ["--load-mode", os.getenv("LLAMA_LOAD_MODE", "none")] if feats.get("load_mode") else []
             sps_flags = ["-sps", "0.0"] if (n > 1 and feats.get("sps")) else []
             save_flags = ["--slot-save-path", cache_dir()] if feats.get("slot_save_path") else []
@@ -743,7 +755,7 @@ class MainServer(Service):
             for lf in lora_files: cmd += ["--lora", lf]
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             req_n = max(n, int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
-            req_per = int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)))
+            req_per = max(int(o.get("req_num_ctx") or 0), int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1))))
             self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most, self.req_slots, self.req_per_ctx, self.kv_unified = model, list(loras), plan, session, "starting", False, n, mm, parallel(model), req_n, req_per, use_kvu
             self.slot_meta = {}
             self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "kv_pool": "unified" if use_kvu else "split", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], ""), "loras": list(loras), "loras_absent": absent}
@@ -954,11 +966,10 @@ class LlamaAdapter(Adapter):
                 if (not int(r_ctx or 0) or have_ctx >= int(r_ctx or 0)) and have_np >= int(r_np or 1):
                     return True
             return service.sig == f"""{m["name"]}:{r_ctx}:{r_np}"""
-        return service.satisfied(m, job.body, is_warm=(job.capability == "warm"), capability=job.capability) and not self._more_for_background(service, m, job)
+        return service.satisfied(m, job.body, is_warm=(job.capability == "warm")) and not self._more_for_background(service, m, job)
 
     def _more_for_background(self, sv, m: dict, job) -> bool:
-        # Never tear down or re-budget a live multi-slot server (or active/vision call) just to pack more background slots!
-        if job.capability == "vision" or sv.active > 0 or sv.req_slots >= 2 or sv.kv_unified or opt(job.body, "portal_plan") or job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
+        if opt(job.body, "portal_plan") or job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
         return auto_fit(m, model_meta_sync(m), job.body, keep=False, room_gb=budget.can_free(services.REG, sv.name, alone=False))[0] > sv.slots
 
     def slot_admits(self, sv, job, active_jobs: dict) -> tuple:
@@ -1104,8 +1115,7 @@ class LlamaAdapter(Adapter):
             got = False
             try:
                 if pinned_slot is not None:
-                    per_ctx_s = int((sv.plan.get("params") or {}).get("ctx") or 0) if sv.kv_unified else (int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots))
-                    sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "state": "reading", "n_ctx": per_ctx_s, "updated": round(time.time(), 1)}
+                    sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "state": "reading", "n_ctx": _slot_ctx_cap(sv), "updated": round(time.time(), 1)}
                 sent = effort_for(sv.model, body.get("reasoning_effort")) or (_off_effort(sv.model) if think_off else None)
                 spec = {**CHAT, "think": None, "effort_field": None} if facts(name).get("kwargs") is False else CHAT
                 req_extra = {**extra, **({"reasoning_effort": sent} if (think_off and sent) else {})}
@@ -1181,7 +1191,7 @@ class LlamaAdapter(Adapter):
                                 p_n, p_ms = int(ev.get("prompt_n") or 0), float(ev.get("prompt_ms") or 0.0)
                                 g_n, g_ms = int(ev.get("gen_n") or 0), float(ev.get("gen_ms") or 0.0)
                                 c_n = int(ev.get("cache_n") or 0)
-                                per_u = int((sv.plan.get("params") or {}).get("ctx") or 0) if sv.kv_unified else (int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots))
+                                per_u = _slot_ctx_cap(sv)
                                 sm_u.update(
                                     cache_n=c_n, prompt_n=p_n, gen_n=g_n, n_ctx=per_u,
                                     n_tokens=(c_n + p_n + g_n) or int((job.record.get("ctx") or {}).get("used") or sm_u.get("n_tokens") or 0),
@@ -1211,7 +1221,7 @@ class LlamaAdapter(Adapter):
                 optim.mark(sv.plan.get("model"), "ok" if sv.alive() else "clear", gb, ram_gb=ram)
                 if pinned_slot is not None and sv.alive():
                     sm = sv.slot_meta.setdefault(str(pinned_slot), {})
-                    sm.update(valid=True, state="idle", n_ctx=(int((sv.plan.get("params") or {}).get("ctx") or 0) if sv.kv_unified else int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots)), updated=round(time.time(), 1), n_tokens=int((job.record.get("ctx") or {}).get("used") or sm.get("n_tokens") or 0))
+                    sm.update(valid=True, state="idle", n_ctx=_slot_ctx_cap(sv), updated=round(time.time(), 1), n_tokens=int((job.record.get("ctx") or {}).get("used") or sm.get("n_tokens") or 0))
                     if (ssig := opt(body, "stream_sig")):
                         sm["sig"] = str(ssig)
                 return
@@ -1300,8 +1310,7 @@ async def _probe_slot_liveness(sv: MainServer, pinned_slot=None) -> dict:
 
 def _watch(job, sv, slot=None):
     e = sv.plan.get("est") or {}
-    tot_w = int((sv.plan.get("params") or {}).get("ctx") or 0)
-    per, per_tok = (tot_w if sv.kv_unified else (tot_w // max(1, sv.slots))), float(e.get("kv_gb") or 0) / max(1, int(e.get("ctx") or 0))
+    per, per_tok = _slot_ctx_cap(sv), float(e.get("kv_gb") or 0) / max(1, int(e.get("ctx") or 0))
     job.record["ctx"] = {"used": 0, "cached": 0, "of": per, "gb": 0.0}
     def seen(line: str):
         if '"timings"' not in line: return

@@ -243,8 +243,8 @@ def _cands(n, dom, given, src, mode, explicit, key):
     g = None if given is None else key(n, given)
     if explicit: lo, hi = max(lo, key(n, explicit[0])), min(hi, key(n, explicit[1]))
     if n == "ctx" and src == "request" and g is not None:
-        lo = max(lo, g)
         if mode == "UPPER": hi = min(hi, min((key(n, d) for d in dom if key(n, d) >= g), default=hi))
+        else: lo = max(lo, g)
     elif explicit: pass
     elif g is not None and mode == "SET" and src != "default": return [given]
     elif g is not None and mode == "UPPER": hi = min(hi, g)
@@ -394,16 +394,18 @@ def setup(meta: dict, request: dict, name: str = "") -> dict:
     hc = meta.get("head_count"); s["heads"] = max(hc) if isinstance(hc, list) else (hc or 0)
     if not (L and kvt): return {**s, "cands": None, "sig": json.dumps([C, fixed, {n: g[0] for n, g in given.items()}], sort_keys=True, default=str)}
     slots = max(1, int(request.get("_slots") or 1))
+    s["slots"], s["kv_pool"] = slots, str(request.get("kv_pool") or "").strip().lower()
     trained = (meta.get("context_length") or f["ctx_unknown_cap"]) * slots
-    dom = {"ctx": sorted({*range(f["ctx_min"], trained + 1, f["ctx_step"]), trained, *([given["ctx"][0]] if given["ctx"][0] and given["ctx"][0] <= trained else [])}), "ngl": list(range(L + 2)) if (f["gpu_frac"] or f["gtt_frac"] or int(inf.get("probed_gpu_bytes") or 0) > 0) else [0], "kv_cache_type": ko,
+    s["floors"] = dict(C.get("floors") or {})
+    floor_ctx = int(s["floors"].get("ctx") or 0)
+    dom = {"ctx": sorted({*range(f["ctx_min"], trained + 1, f["ctx_step"]), trained, *([given["ctx"][0]] if given["ctx"][0] and given["ctx"][0] <= trained else []), *([floor_ctx] if 0 < floor_ctx <= trained else [])}), "ngl": list(range(L + 2)) if (f["gpu_frac"] or f["gtt_frac"] or int(inf.get("probed_gpu_bytes") or 0) > 0) else [0], "kv_cache_type": ko,
            "ubatch_size": [u for u in rules["ubatch_candidates"] if u <= f["max_ubatch"]] or [min(rules["ubatch_candidates"])]}
     for n in dom:
         if n in cfg["allow"]: dom[n] = [d for d in dom[n] if d in cfg["allow"][n]] or dom[n]
         dom[n] = [d for d in dom[n] if d not in cfg["deny"].get(n, [])] or dom[n]
     key, explicit = (lambda n, x: ko.index(x) if n == "kv_cache_type" else x), C.get("bounds") or {}
     s["firm"] = firm_params(rules, request)
-    s["floors"] = dict(C.get("floors") or {})
-    if given["ctx"][0] and given["ctx"][1] == "request": s["floors"].setdefault("ctx", given["ctx"][0])
+    if given["ctx"][0] and given["ctx"][1] == "request" and mode != "UPPER": s["floors"].setdefault("ctx", given["ctx"][0])
     s["cands"] = {n: [given[n][0]] if n in s["firm"] and given[n][1] == "request" else _cands(n, dom[n], *given[n], mode, explicit.get(n), key) for n in dom}
     if "ctx" in s["firm"] and given["ctx"][1] == "request" and given["ctx"][0] > trained: s["firm_note"] = f"""context {given["ctx"][0]} is beyond the model's trained {trained // slots} per request: used as asked"""
     s["sig"] = json.dumps([C, fixed, {n: [c[0], c[-1]] for n, c in s["cands"].items() if n != "ctx"}], sort_keys=True)
@@ -487,7 +489,9 @@ def plan(model_bytes: int, meta: dict, s: dict, name: str) -> dict:
     out.update(unified=bool(f.get("unified")), draft=draft)
     fa = lambda kv: "off" if fa_set == "off" and kv in rules["full_precision_kv"] else "on"
     def ram(gpu, host, kv): return (host + gpu) * ram_ratios.get(_ratio_key(kv, fa(kv), draft), 1.0) if f.get("unified") else host + max(0, gpu - vram_b)
-    kv_gb = lambda ctx, kv: kvt * kf[kv] * ctx * (1 + f.get("draft_kv_frac", 0)) * kv_r
+    sw, full_l, swa_l = int(meta.get("sliding_window") or 0), meta.get("full_kv_layers"), meta.get("swa_layers")
+    eff_ctx = (lambda ctx: (full_l * ctx + swa_l * min(ctx, sw * s.get("slots", 1))) / (full_l + swa_l)) if (sw > 0 and full_l is not None and swa_l is not None and (full_l + swa_l) > 0) else (lambda ctx: ctx)
+    kv_gb = lambda ctx, kv: kvt * kf[kv] * eff_ctx(ctx) * (1 + f.get("draft_kv_frac", 0)) * kv_r
     def cost(ctx, kv, ub, ng):
         lay, b = wl + kv_gb(ctx, kv) / L, min(ng, L)
         base_c = (f["compute_base_gb"] + f["compute_per_256_gb"] * ub / 256 + f.get("gpu_extra_gb", 0)) * GB
