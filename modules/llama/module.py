@@ -592,6 +592,8 @@ class MainServer(Service):
             min_n = max(0, int(o.get("min_slots") or 0))
             want_n = max(1, int(o.get("parallel") or 1), min_n)
             kv_pool_req = str(o.get("kv_pool") or "").strip().lower()
+            if kv_pool_req == "unified" and not _binary_features(server_bin()).get("kv_unified"):
+                kv_pool_req = "split"
             portal_tot = int(o.get("portal_total_ctx") or 0)
             per_ctx = int(o.get("num_ctx") or 0) or (portal_tot // max(1, int(o.get("parallel") or 1))) or 32768
             ram, gpu = (0.0, 0.0) if body.get("_empty") else budget.held_by_others(self.name)
@@ -667,10 +669,13 @@ class MainServer(Service):
         s, plan = self.budget_plan(model, meta, body, lo)
         return lo, s, {**plan, "at_once_why": why or (f"""{most} is the most wanted here ({"the pool's number" if pools.wanted(model["name"]) else "llama.parallel"})""" if lo > 1 else "")}
 
-    def satisfied(self, model: dict, body: dict, is_warm: bool = False) -> bool:
+    def satisfied(self, model: dict, body: dict, is_warm: bool = False, capability: str = "chat") -> bool:
         """True whenever the running server already holds this exact model/LoRAs/mmproj with enough slots and per-slot context.
         Never rejects a compatible concurrent request (with or without `portal_plan`) over benign `sigc` mismatches, which previously set `s.closing = True` and serialized parallel streams into `1 running, 2 queued`."""
         if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(held_loras(body)[0]) and self.mmproj == _proj_used(model)): return False
+        # Vision calls against an already-loaded model+mmproj ALWAYS reuse the live server directly (never reload/re-budget over context/pool mismatches!)
+        if capability == "vision" and self.ready() and self.mmproj:
+            return True
         o = body.get("options") if isinstance(body.get("options"), dict) else {}
         kv_req = str(o.get("kv_pool") or "").strip().lower()
         if kv_req in ("unified", "split") and (kv_req == "unified") != bool(self.kv_unified): return False
@@ -718,8 +723,11 @@ class MainServer(Service):
             kvu_flags = []
             if use_kvu:
                 if not feats.get("kv_unified"):
-                    raise HTTPException(status_code=400, detail="Portal requested kv_pool='unified', but this node's llama-server binary does not support --kv-unified.")
-                kvu_flags = ["--kv-unified", *(["--no-cache-idle-slots"] if feats.get("no_cache_idle_slots") else [])]
+                    print("[LLAMA] WARNING: Portal requested kv_pool='unified', but this llama-server lacks --kv-unified; falling back to split slots", flush=True)
+                    use_kvu = False
+                else:
+                    # Keep idle slots cached (do NOT pass --no-cache-idle-slots) so Slot 1 retains its prepared Core/Stream KV while idle!
+                    kvu_flags = ["--kv-unified"]
             lm_flags = ["--load-mode", os.getenv("LLAMA_LOAD_MODE", "none")] if feats.get("load_mode") else []
             sps_flags = ["-sps", "0.0"] if (n > 1 and feats.get("sps")) else []
             save_flags = ["--slot-save-path", cache_dir()] if feats.get("slot_save_path") else []
@@ -946,10 +954,11 @@ class LlamaAdapter(Adapter):
                 if (not int(r_ctx or 0) or have_ctx >= int(r_ctx or 0)) and have_np >= int(r_np or 1):
                     return True
             return service.sig == f"""{m["name"]}:{r_ctx}:{r_np}"""
-        return service.satisfied(m, job.body, is_warm=(job.capability == "warm")) and not self._more_for_background(service, m, job)
+        return service.satisfied(m, job.body, is_warm=(job.capability == "warm"), capability=job.capability) and not self._more_for_background(service, m, job)
 
     def _more_for_background(self, sv, m: dict, job) -> bool:
-        if opt(job.body, "portal_plan") or job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
+        # Never tear down or re-budget a live multi-slot server (or active/vision call) just to pack more background slots!
+        if job.capability == "vision" or sv.active > 0 or sv.req_slots >= 2 or sv.kv_unified or opt(job.body, "portal_plan") or job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
         return auto_fit(m, model_meta_sync(m), job.body, keep=False, room_gb=budget.can_free(services.REG, sv.name, alone=False))[0] > sv.slots
 
     def slot_admits(self, sv, job, active_jobs: dict) -> tuple:
@@ -1095,7 +1104,7 @@ class LlamaAdapter(Adapter):
             got = False
             try:
                 if pinned_slot is not None:
-                    per_ctx_s = int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots)
+                    per_ctx_s = int((sv.plan.get("params") or {}).get("ctx") or 0) if sv.kv_unified else (int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots))
                     sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "state": "reading", "n_ctx": per_ctx_s, "updated": round(time.time(), 1)}
                 sent = effort_for(sv.model, body.get("reasoning_effort")) or (_off_effort(sv.model) if think_off else None)
                 spec = {**CHAT, "think": None, "effort_field": None} if facts(name).get("kwargs") is False else CHAT
@@ -1172,7 +1181,7 @@ class LlamaAdapter(Adapter):
                                 p_n, p_ms = int(ev.get("prompt_n") or 0), float(ev.get("prompt_ms") or 0.0)
                                 g_n, g_ms = int(ev.get("gen_n") or 0), float(ev.get("gen_ms") or 0.0)
                                 c_n = int(ev.get("cache_n") or 0)
-                                per_u = int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots)
+                                per_u = int((sv.plan.get("params") or {}).get("ctx") or 0) if sv.kv_unified else (int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots))
                                 sm_u.update(
                                     cache_n=c_n, prompt_n=p_n, gen_n=g_n, n_ctx=per_u,
                                     n_tokens=(c_n + p_n + g_n) or int((job.record.get("ctx") or {}).get("used") or sm_u.get("n_tokens") or 0),
@@ -1202,7 +1211,7 @@ class LlamaAdapter(Adapter):
                 optim.mark(sv.plan.get("model"), "ok" if sv.alive() else "clear", gb, ram_gb=ram)
                 if pinned_slot is not None and sv.alive():
                     sm = sv.slot_meta.setdefault(str(pinned_slot), {})
-                    sm.update(valid=True, state="idle", n_ctx=int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots), updated=round(time.time(), 1), n_tokens=int((job.record.get("ctx") or {}).get("used") or sm.get("n_tokens") or 0))
+                    sm.update(valid=True, state="idle", n_ctx=(int((sv.plan.get("params") or {}).get("ctx") or 0) if sv.kv_unified else int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots)), updated=round(time.time(), 1), n_tokens=int((job.record.get("ctx") or {}).get("used") or sm.get("n_tokens") or 0))
                     if (ssig := opt(body, "stream_sig")):
                         sm["sig"] = str(ssig)
                 return
@@ -1291,7 +1300,8 @@ async def _probe_slot_liveness(sv: MainServer, pinned_slot=None) -> dict:
 
 def _watch(job, sv, slot=None):
     e = sv.plan.get("est") or {}
-    per, per_tok = int((sv.plan.get("params") or {}).get("ctx") or 0) // max(1, sv.slots), float(e.get("kv_gb") or 0) / max(1, int(e.get("ctx") or 0))
+    tot_w = int((sv.plan.get("params") or {}).get("ctx") or 0)
+    per, per_tok = (tot_w if sv.kv_unified else (tot_w // max(1, sv.slots))), float(e.get("kv_gb") or 0) / max(1, int(e.get("ctx") or 0))
     job.record["ctx"] = {"used": 0, "cached": 0, "of": per, "gb": 0.0}
     def seen(line: str):
         if '"timings"' not in line: return
