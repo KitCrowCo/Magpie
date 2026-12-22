@@ -27,23 +27,25 @@ def _opt(body: dict, key: str, default=None):
     o = body.get("options") if isinstance(body.get("options"), dict) else {}
     return o.get(key, body.get(key, default))
 
-ALIASES: dict = {"pool": pools.pick}   # pool~<name>: the candidate of a pool to send one request to now (core/pools.py); "<prefix>": fn(rest, capability) -> the model name it stands for now, for a request of that capability. A module registers one so a program it runs can name a model that is chosen elsewhere and may change while it runs (knowledge: "kimi~<group>~chat").
+ALIASES: dict = {}   # "<prefix>": fn(rest, capability) -> the model name it stands for now, for a request of that capability. A module registers one so a program it runs can name a model that is chosen elsewhere and may change while it runs (knowledge: "kimi~<group>~chat").
 
 def unalias(body: dict, capability: str = "") -> dict:
     """The request with a standing name ("<prefix>~<rest>") replaced by what it names now; any other name unchanged. A name may stand for another standing name (a knowledge group's chat model can be a pool), followed up to 4 steps. An alias answers a model name, or {"model", "priority", ...}: fields set on the request (a pool's class as its priority)."""
     for _ in range(4):
         p, _, rest = str(body.get("model") or "").partition("~")
+        if p == "pool" and rest: return {**body, "priority": pools.pick(rest, capability)["priority"]}   # the pool itself takes it (core/pools.py PoolAdapter), at its class
         if not (rest and p in ALIASES): return body
-        try: v = ALIASES[p](rest, capability)
-        except KeyError as e: raise HTTPException(status_code=404, detail=str(e).strip("'\""))
+        v = ALIASES[p](rest, capability)
         body = {**body, **(v if isinstance(v, dict) else {"model": v})}
     raise HTTPException(status_code=400, detail=f"""model names stand for each other in a loop: {body.get("model")}""")
 
 def make_job(request: Request, capability: str, body: dict, adapter: str = ""):
     """The job for one request; 404 with what would help when nothing here can do it. Nothing is started by this."""
-    body = unalias(body, capability)
+    asked_as = str(body.get("model") or "")
+    try: body = unalias(body, capability)
+    except KeyError as e: raise HTTPException(status_code=404, detail=str(e.args[0]))
     model = str(body.get("model") or "")
-    a = modules.resolve(capability, model, adapter or str(body.get("adapter") or ""))
+    a = pools.ADAPTER if model.startswith("pool~") else modules.resolve(capability, model, adapter or str(body.get("adapter") or ""))
     if not a and (off := modules.waking(capability, model)):   # the model's program is installed but off: started for this work, and kept on (deactivate it to stop offering it)
         modules.activate(off)
         modules.remember_active(off)
@@ -53,6 +55,7 @@ def make_job(request: Request, capability: str, body: dict, adapter: str = ""):
         able = modules.capabilities().get(capability)
         raise HTTPException(status_code=404, detail=f"no model {model!r} for {capability} on this node (see /models)" if able else f"this node has nothing active that does {capability} (see /modules)")
     job = jobs.Job(capability, a, body, rid=request.headers.get("x-request-id", ""), model=model, session=str(_opt(body, "cache_session") or "default"), priority=int(_opt(body, "priority", 0) or 0), key=request.state.key.get("name", ""))
+    if asked_as != model: job.record["asked_as"] = asked_as   # the standing name it was asked under: whose work it is
     job.record["passive"] = request.headers.get("x-passive-learning", os.getenv("PASSIVE_LEARNING_DEFAULT", "false")).lower() == "true"
     return job
 
@@ -191,20 +194,17 @@ async def control_kill(request: Request):
 async def health(request: Request): return {"status": "ok"}
 
 
-_MOD_SNAP: dict = {"t": 0.0, "val": None}
+_MOD_SNAP: dict = {"t": 0.0, "val": None, "of": None}
 
 def _modules_snapshot(force: bool = False) -> dict:
-    """Caches modules.view()/capabilities()/could() for 30s (invalidated on any module state change) so Windows driver/spec probes do not cause 6-10s ReadTimeouts on GET /modules or GET /node."""
-    now = time.time()
-    if not force and _MOD_SNAP["val"] is not None and (now - _MOD_SNAP["t"]) < 30.0:
+    """Caches modules.view()/capabilities()/could() for 30s, or until a module is turned on or off, installed or removed, so Windows driver/spec probes do not cause 6-10s ReadTimeouts on GET /modules or GET /node."""
+    now, recs = time.time(), settings.STATE / "drivers"
+    of = (tuple(m["active"] for m in modules.ALL.values()), tuple(sorted((f.name, f.stat().st_mtime_ns) for f in recs.glob("*.json"))) if recs.exists() else ())
+    if not force and _MOD_SNAP["of"] == of and (now - _MOD_SNAP["t"]) < 30.0:
         return _MOD_SNAP["val"]
     snap = {"modules": modules.view(), "capabilities": modules.capabilities(), "could": modules.could()}
-    _MOD_SNAP.update(t=now, val=snap)
+    _MOD_SNAP.update(t=now, val=snap, of=of)
     return snap
-
-def _modules_stale():
-    _MOD_SNAP["t"] = 0.0
-    _MOD_SNAP["val"] = None
 
 @router.get("/node")
 async def node(request: Request):
@@ -377,6 +377,7 @@ async def asset_rename(request: Request, kind: str, name: str):
 async def plan_make(request: Request):
     """{"capability", "model", "want": {...}, "adapter"}: what doing this would take here, what the node has, and the ways to make it fit (core/plan.py). Starts nothing and changes nothing."""
     b = await json_body(request)
+    for a in list(modules.ADAPTERS.values()): await a.started()
     try: return await asyncio.to_thread(plan.make, str(b.get("capability") or "chat"), str(b.get("model") or ""), b.get("want") or {}, str(b.get("adapter") or ""))
     except LookupError as e: raise HTTPException(status_code=404, detail=str(e))
 

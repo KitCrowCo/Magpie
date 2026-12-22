@@ -53,6 +53,7 @@ modules/             each optional; module.json, and module.py if data cannot sa
   llama/             llama.cpp: chat, vision, completion, embeddings, decisions, LoRA, KV ring, planner
   colibri/           large MoE models; expert map
   draft/             draft models and live LoRA adaptation
+  lora_train/        adapters (LoRA) trained on a model's own GGUF file, with the whole machine, days if need be
   speech/ speech_clone/  STT, TTS, voiceprints; voice clones in their own environment
   image/ text_encoder/   Flux.2 and CogVideoX; the encoder that needs no PyTorch
   knowledge/         LightRAG instances, a reranker, behind an allowed-paths list
@@ -94,7 +95,7 @@ Every route but `/health` needs a key with at least the scope shown. Looking nev
 
 - A program has no route out except the approval gate: nothing is approved by default, and every attempt is on record (`GET /network`). Where the kernel cannot contain it (Android, macOS), the node says so. This contains the network, not files.
 - A fetch or a send contacts only the host named in the request or the `sources` table (default huggingface.co), by plain HTTP with no client library and no telemetry.
-- An install contacts what that driver's steps name (PyPI, GitHub, PyTorch's wheel index, the release pages of model files). `--plan` and `GET /modules` show it without doing it.
+- An install contacts what that driver's steps name (PyPI, GitHub, PyTorch's or AMD's wheel index, the release pages of model files). `--plan` and `GET /modules` show it without doing it.
 - `PORTAL_SERVER`, when set, makes the llama module report this machine and its model list to that portal at startup. Unset, nothing is reported to anyone: a portal asks.
 - Keys cross the network in the clear unless the node serves TLS or sits behind a tunnel.
 - Every driver names who made what it installs (`credits`, shown under `/modules`). F5-TTS's weights are CC-BY-NC; Piper voices have per-voice licenses.

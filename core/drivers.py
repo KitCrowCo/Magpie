@@ -3,7 +3,7 @@
 A driver: {"name", "detect": {"bins", "files"} (present = usable as it is), "requires" (core/hardware.unmet: what no install can fix), "programs": [needed to build], "files": [headers and the like], "system": {manager: [packages that provide those]}, "options": {name: {"default", "hint", "choices"}} (no default = someone must decide before install), "install": [steps], "provides": {name: path}, "env", "credits": {"project", "url", "license"}}.
 Steps: {"pip": [...], "index", "when"} into this module's venv; {"git", "ref", "to", "build": [argv...]}; {"release": "owner/repo", "asset": a pattern for the file's name, "ref" (a tag, or "latest": the newest release that has such a file), "to", "bin": a file that must be at its top after unpacking} (a project's published build, unpacked; the one before it kept as <to>.previous); {"run": argv, "cwd", "when"}; {"each": option, "run": argv}; {"copy": path, "to"}; {"line": text, "file"} (added once); {"fetch": url, "to", "when"}.
 Placeholders: {src} {env} {python} {dir} {jobs} {cpu_level} {gfx} {node_port} {local_key} {opt:name} {loc:name} {bin:name} {link:name}. Changing the machine itself (system packages) needs the owner's yes: setup.allow_system in node.json, the --allow-system flag, running in a container or on Termux (where the machine is this node's), or an install asked by an admin key with "system": {"allow": true} - a portal admin manages the machines for their owner. Such an install may carry the machine's administrator (sudo) password, given to sudo on its standard input for that install and never kept or logged."""
-import collections, os, re, sys, json, time, shutil, asyncio, subprocess
+import collections, functools, os, re, sys, json, time, shutil, asyncio, subprocess
 from pathlib import Path
 from core import settings, hardware, journal, services
 
@@ -60,8 +60,9 @@ def _mdir(module: str) -> Path:
 
 # --- What fits this machine ---
 
+@functools.lru_cache(maxsize=1)
 def manager() -> str:
-    """The system package manager here. pkg is Termux's."""
+    """The system package manager here (looked for once: it is asked for with every driver of every module). pkg is Termux's."""
     if "com.termux" in os.environ.get("PREFIX", ""): return "pkg"
     return next((m for m in ("apt-get", "dnf", "pacman", "apk", "brew") if shutil.which(m)), "")
 

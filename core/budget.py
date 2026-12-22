@@ -21,13 +21,14 @@ def kept(name: str, model: str = "") -> str:
         if fnmatch.fnmatch(model or "", p) or fnmatch.fnmatch(name, p): return f"scheduler.keep {p}"
     return next((f"pool~{n} keeps its members loaded" for n, pl in (settings.get("pools", {}) or {}).items() if pl.get("keep") and any(not c.get("source") and c.get("model") == model and c.get("enabled", True) for c in pl.get("candidates", []))), "")
 
-def lease(name: str, ram_gb: float, gpu_gb: float = 0.0, keep: bool = False, why: str = "", model: str = ""):
+def lease(name: str, ram_gb: float, gpu_gb: float = 0.0, keep: bool = False, why: str = "", model: str = "", whole: bool = False):
+    """whole: it was given everything this machine can free, and runs alone."""
     stay = kept(name, model)
     LEASES[name] = {
         "ram_gb": float(ram_gb), "gpu_gb": float(gpu_gb),
         "role_keep": bool(keep), "keep": bool(keep) or bool(stay),
         "stay": stay, "model": str(model or ""),
-        "measured": False, "why": why,
+        "measured": False, "why": why, "whole": whole,
     }
 
 def measured(name: str, ram_gb: float, gpu_gb: float = 0.0):
@@ -62,7 +63,7 @@ def free_gb() -> float:
 
 def held_by_others(name: str) -> tuple:
     """(ram, gpu) leased by every service but this one: what a planner must plan around."""
-    others = [l for n, l in LEASES.items() if n != name]
+    others = [l for n, l in LEASES.items() if n != name and not l.get("whole")]   # one that was given the whole machine is gone before anything else starts
     return round(sum(l["ram_gb"] for l in others), 2), round(sum(l["gpu_gb"] for l in others), 2)
 
 def alone(name: str, need: dict) -> bool:
@@ -70,14 +71,15 @@ def alone(name: str, need: dict) -> bool:
     return bool(need.get("alone")) or any(fnmatch.fnmatch(name, p) for p in settings.get("scheduler.alone", []) or [])
 
 def can_free(services: dict, name: str = "", alone: bool = False) -> float:
-    """The most this service could be given: free now, plus what everything stoppable holds (everything, when it runs alone), plus what it holds or is about to take itself, minus JITTER_GB headroom."""
-    return round(max(0.0, free_gb() + (LEASES.get(name) or {}).get("ram_gb", 0.0) + sum(LEASES.get(s.name, {}).get("ram_gb", 0.0) for s in services.values() if s.name != name and s.running() and (alone or not LEASES.get(s.name, {}).get("keep"))) - JITTER_GB), 2)
+    """The most this service could be given: free now, plus what everything stoppable holds (everything, when it runs alone; never a program at work by itself, or a model would be planned into the memory of the very program that is waiting for it), plus what it holds or is about to take itself, minus JITTER_GB headroom. While a program that was given the whole machine runs, that is what there is for the next one."""
+    if whole := next((l["ram_gb"] for n, l in LEASES.items() if l.get("whole") and n != name), 0.0): return whole
+    return round(max(0.0, free_gb() + (LEASES.get(name) or {}).get("ram_gb", 0.0) + sum(LEASES.get(s.name, {}).get("ram_gb", 0.0) for s in services.values() if s.name != name and s.running() and (alone or not (LEASES.get(s.name, {}).get("keep") or s.own_work()))) - JITTER_GB), 2)
 
 def fits(need_gb: float, services: dict, exclude: str = "", alone: bool = False) -> dict:
     """{"fits": bool, "evict": [idle service names to stop, oldest use first], "busy": [names that would also have to go but are working or starting]}. Credits `exclude`'s own lease (reloading frees its own RAM) and applies JITTER_GB tolerance so OS MemAvailable jitter never trips `short 0.05 GB`."""
-    run = sorted((s for s in services.values() if s.name != exclude and s.running()), key=lambda s: (s.active > 0, s.last_use))
+    run = sorted((s for s in services.values() if s.name != exclude and s.running()), key=lambda s: (s.busy(), s.last_use))
     must = [s for s in run if alone or s.alone]
-    evict, busy = [s.name for s in must if not s.active and s.status == "up"], [s.name for s in must if s.active or s.status != "up"]
+    evict, busy = [s.name for s in must if not s.busy() and s.status == "up"], [s.name for s in must if s.busy() or s.status != "up"]
     own_credit = (LEASES.get(exclude) or {}).get("ram_gb", 0.0) if exclude else 0.0
     short = need_gb - free_gb() - own_credit - sum((LEASES.get(s.name) or {}).get("ram_gb", 0.0) for s in must)
     if need_gb <= 0 or short <= JITTER_GB: return {"fits": not busy, "evict": evict, "busy": busy, "short_gb": 0}
@@ -85,7 +87,7 @@ def fits(need_gb: float, services: dict, exclude: str = "", alone: bool = False)
         l = LEASES.get(s.name) or {}
         if l.get("keep"): continue
         if short <= JITTER_GB: break
-        (busy if s.active else evict).append(s.name)
+        (busy if s.busy() else evict).append(s.name)
         short -= l.get("ram_gb", 0.0)
     ok = short <= JITTER_GB
     return {"fits": ok and not busy, "evict": evict if ok else [], "busy": busy, "short_gb": 0 if ok else round(max(short, 0), 2)}

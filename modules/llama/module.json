@@ -60,7 +60,11 @@
   "parallel_ctx": 8192,
   "parallel_memory": 0.7,
   "parallel_max_gb": 0,
-  "parallel_min_ctx": 4096
+  "parallel_min_ctx": 4096,
+  "parallel_goal": "auto",
+  "parallel_cost": 0.25,
+  "read_turn_s": 1.0,
+  "stop_repeats": 600
  },
  "auto": true,
  "for": [
@@ -96,6 +100,35 @@
    "label": "Requests at once, most (auto)",
    "type": "integer",
    "when": "next load"
+  },
+  "parallel_goal": {
+   "label": "Requests at once are chosen for",
+   "type": "text",
+   "when": "next load",
+   "options": [
+    "auto",
+    "aggregate",
+    "single"
+   ],
+   "hint": "\"single\": the soonest answer to one request, so more at once never push layers off the GPU. \"aggregate\": the most text per hour in all, which may move a few layers to the CPU for more at once. \"auto\": aggregate for background work (a background pool, document reading), single for the rest."
+  },
+  "parallel_cost": {
+   "label": "What each further request at once costs the others (share of their speed)",
+   "type": "number",
+   "when": "next load",
+   "hint": "used to weigh more at once against layers on the GPU: 0.25 means 2 at once give 1.6x the text of 1. Lower it when a test shows this machine shares better."
+  },
+  "stop_repeats": {
+   "label": "End an answer that repeats itself after this many characters of it (0: never)",
+   "type": "number",
+   "when": "runtime",
+   "hint": "A model that writes the same piece over and over does not stop by itself and fills its whole context. The answer ends there with the reason repeating."
+  },
+  "read_turn_s": {
+   "label": "Longest piece of reading before the live conversation gets its turn (s)",
+   "type": "number",
+   "when": "runtime",
+   "hint": "Long prompts of branches are read in pieces of about this long, so an answer in the conversation does not wait for a whole prompt. 0 reads them in one go."
   },
   "fit_keep_s": {
    "label": "How long an estimate's requests-at-once answer is reused (s)",

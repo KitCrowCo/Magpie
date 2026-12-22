@@ -1,0 +1,218 @@
+{
+ "name": "lora_train",
+ "for": [
+  "llama"
+ ],
+ "label": "Adapter training (LoRA): a text model of this machine learns from judged conversations. Trains on the GGUF file as it is; hours to many days on an integrated GPU, and it uses the whole machine meanwhile",
+ "provides": [
+  "lora_train"
+ ],
+ "needs": [],
+ "drivers": [
+  {
+   "name": "rocm",
+   "requires": {
+    "os": [
+     "linux"
+    ],
+    "needs_kfd": true,
+    "min_ram_gb": 24
+   },
+   "programs": [
+    "git"
+   ],
+   "system": {
+    "apt-get": [
+     "git"
+    ]
+   },
+   "options": {
+    "torch_index": {
+     "default": "https://stable.repo.amd.com/rocm/whl-next/",
+     "hint": "AMD's own wheel index: it has kernels for integrated GPUs such as gfx1103"
+    },
+    "torch": {
+     "default": "2.14.0+rocm10.2.0",
+     "hint": "PyTorch version there (Unsloth takes versions before 2.15)"
+    },
+    "vision": {
+     "default": "0.29.0+rocm10.2.0",
+     "hint": "The torchvision that goes with it"
+    },
+    "unsloth": {
+     "default": "2026.12.14",
+     "hint": "Unsloth version"
+    },
+    "convert_ref": {
+     "default": "master",
+     "hint": "Branch or tag of llama.cpp the converter comes from"
+    }
+   },
+   "install": [
+    {
+     "pip": [
+      "torch[device-{gfx}]=={opt:torch}",
+      "torchvision[device-{gfx}]=={opt:vision}"
+     ],
+     "index": "{opt:torch_index}",
+     "_doc": "first, so that what follows keeps this build of PyTorch"
+    },
+    {
+     "pip": [
+      "unsloth[amd]=={opt:unsloth}",
+      "gguf>=0.17.0",
+      "fastapi",
+      "uvicorn"
+     ],
+     "_doc": "the trainer, over the PyTorch just installed, and this program's own web server"
+    },
+    {
+     "git": "https://github.com/ggml-org/llama.cpp.git",
+     "ref": "{opt:convert_ref}",
+     "to": "llama.cpp-convert",
+     "_doc": "only its converter script is used: it writes the finished adapter as a file llama-server loads"
+    }
+   ],
+   "credits": {
+    "project": "Unsloth, PyTorch, llama.cpp (converter)",
+    "url": "https://github.com/unslothai/unsloth",
+    "license": "AGPL-3.0 (Unsloth), BSD-3-Clause (PyTorch), MIT (llama.cpp). Runs as a program of its own; nothing of it is part of Magpie"
+   },
+   "_doc": "AMD graphics through ROCm, which comes with the wheels: the machine only needs its normal amdgpu driver"
+  },
+  {
+   "name": "cpu",
+   "requires": {
+    "os": [
+     "linux"
+    ],
+    "min_ram_gb": 24
+   },
+   "programs": [
+    "git"
+   ],
+   "system": {
+    "apt-get": [
+     "git"
+    ]
+   },
+   "options": {
+    "torch_index": {
+     "default": "https://download.pytorch.org/whl/cpu",
+     "hint": "PyTorch's wheel index"
+    },
+    "unsloth": {
+     "default": "2026.12.14",
+     "hint": "Unsloth version"
+    },
+    "convert_ref": {
+     "default": "master",
+     "hint": "Branch or tag of llama.cpp the converter comes from"
+    }
+   },
+   "install": [
+    {
+     "pip": [
+      "torch==2.14.0",
+      "torchvision==0.29.0"
+     ],
+     "index": "{opt:torch_index}"
+    },
+    {
+     "pip": [
+      "unsloth=={opt:unsloth}",
+      "gguf>=0.17.0",
+      "fastapi",
+      "uvicorn"
+     ],
+     "_doc": "the trainer, over the PyTorch just installed, and this program's own web server"
+    },
+    {
+     "git": "https://github.com/ggml-org/llama.cpp.git",
+     "ref": "{opt:convert_ref}",
+     "to": "llama.cpp-convert",
+     "_doc": "only its converter script is used: it writes the finished adapter as a file llama-server loads"
+    }
+   ],
+   "credits": {
+    "project": "Unsloth, PyTorch, llama.cpp (converter)",
+    "url": "https://github.com/unslothai/unsloth",
+    "license": "AGPL-3.0 (Unsloth), BSD-3-Clause (PyTorch), MIT (llama.cpp). Runs as a program of its own; nothing of it is part of Magpie"
+   },
+   "_doc": "Processor only: several times slower, but it cannot be stopped by a graphics driver fault"
+  }
+ ],
+ "defaults": {
+  "adapters": {
+   "lora_train": {
+    "capabilities": {
+     "lora_train": {
+      "path": "/api/train",
+      "stream": true
+     }
+    },
+    "runtime": {
+     "cmd": [
+      "{python}",
+      "-m",
+      "uvicorn",
+      "worker:app",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "{port}"
+     ],
+     "cwd": "{dir}",
+     "env": {
+      "LORA_TRAIN_DATA": "{loc:loras}/_training",
+      "TEXT_MODELS": "{loc:text_models}",
+      "LORAS": "{loc:loras}",
+      "UNSLOTH_LLAMA_CPP_PATH": "{src}/llama.cpp-convert",
+      "UNSLOTH_AUTO_INSTALL": "0",
+      "HF_HUB_OFFLINE": "1",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "DO_NOT_TRACK": "1",
+      "UNSLOTH_DISABLE_STATISTICS": "1",
+      "MODELS_ROOT": "{loc:models}",
+      "HSA_ENABLE_SDMA": "0",
+      "HSA_OVERRIDE_GFX_VERSION": null
+     },
+     "health": "/health",
+     "start_timeout_s": 60,
+     "stop_timeout_s": 300
+    },
+    "memory": {
+     "whole": true
+    },
+    "idle_stop_s": 120,
+    "models": {
+     "call": "modules.lora_train.listing:trainers"
+    },
+    "info": {
+     "lora_train_state": {
+      "path": "/api/state",
+      "remember": true,
+      "stopped": {
+       "running": "",
+       "trainings": [],
+       "made": [],
+       "note": "the trainer program is not running; it starts with a training"
+      }
+     }
+    },
+    "actions": {
+     "lora_train_stop": {
+      "path": "/api/stop"
+     }
+    },
+    "gives_way": {
+     "path": "/api/stop"
+    },
+    "cancel": {
+     "path": "/api/stop"
+    }
+   }
+  }
+ },
+ "_doc": "HSA_ENABLE_SDMA=0: copies through the shared memory of AMD's integrated GPUs were found to corrupt data without it. HSA_OVERRIDE_GFX_VERSION is taken out of the environment: these wheels carry the chip's own kernels, and pretending to be another chip would miss them. If the graphics driver resets under the load (dmesg: MES failed to respond), newer linux-firmware or the kernel parameter amdgpu.cwsr_enable=0 is the known way round; the training goes on from its last checkpoint."
+}

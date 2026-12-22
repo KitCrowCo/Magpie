@@ -6,6 +6,7 @@ from core import settings, journal, jobs
 from core.adapters import Adapter
 from core.http import HTTPException, json_body
 
+TLS = httpx.create_ssl_context()   # one for every client: reading the certificates takes longer than most requests, and holds everything else up meanwhile
 LISTS: dict = {}   # source -> {"t", "models": [...], "error"}
 
 def _sources() -> dict: return {n: s for n, s in (settings.get("remote.sources", {}) or {}).items() if isinstance(s, dict) and s.get("url") and s.get("enabled", True)}
@@ -21,15 +22,15 @@ def _caps(m: dict) -> list:
 
 async def _read(name: str, src: dict):
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0), trust_env=False) as c: r = await c.get(f"""{src["url"].rstrip("/")}/api/tags?capability=*""", headers=_headers(src))
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0), trust_env=False, verify=TLS) as c: r = await c.get(f"""{src["url"].rstrip("/")}/api/tags?capability=*""", headers=_headers(src))
         r.raise_for_status()
-        LISTS[name] = {**LISTS.get(name, {}), "t": time.time(), "url": src["url"], "error": "", "models": [{"name": f"""{name}/{m["name"]}""", "capabilities": _caps(m), "size": m.get("size", 0), "format": (m.get("details") or {}).get("format", ""), "source": name, **({"slots": m["slots"]} if m.get("slots") else {})} for m in r.json().get("models", []) if m.get("adapter") != "remote"]}   # a peer's own remote models are left out: two nodes naming each other would otherwise list each other's lists without end
+        LISTS[name] = {**LISTS.get(name, {}), "t": time.time(), "url": src["url"], "error": "", "models": [{"name": f"""{name}/{m["name"]}""", "capabilities": _caps(m), "size": m.get("size", 0), "format": (m.get("details") or {}).get("format", ""), "source": name, **({"slots": m.get("slots_open") or m["slots"]} if m.get("slots") else {})} for m in r.json().get("models", []) if m.get("adapter") != "remote"]}   # a peer's own remote models are left out: two nodes naming each other would otherwise list each other's lists without end
     except (httpx.HTTPError, ValueError) as e: LISTS[name] = {**LISTS.get(name, {"models": []}), "t": time.time(), "url": src["url"], "error": f"{type(e).__name__}: {e}"}
 
 async def _state(name: str, src: dict):
     """What a source holds loaded and which server it is, as it says: Ollama's /api/ps (each model's size, the part on its GPU, context, kept until) and /api/version. A source that has neither (another Magpie's compat port) keeps an empty state."""
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0), trust_env=False) as c: ps, ver = await asyncio.gather(c.get(f"""{src["url"].rstrip("/")}/api/ps""", headers=_headers(src)), c.get(f"""{src["url"].rstrip("/")}/api/version""", headers=_headers(src)))
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0), trust_env=False, verify=TLS) as c: ps, ver = await asyncio.gather(c.get(f"""{src["url"].rstrip("/")}/api/ps""", headers=_headers(src)), c.get(f"""{src["url"].rstrip("/")}/api/version""", headers=_headers(src)))
         LISTS.setdefault(name, {"models": []}).update(state_t=time.time(), state_error="", version=ver.json().get("version", "") if ver.status_code == 200 else "", loaded=[{"name": m.get("name"), "size": m.get("size", 0), "vram": m.get("size_vram", 0), "context": m.get("context_length"), "until": m.get("expires_at", ""), "params": (m.get("details") or {}).get("parameter_size", ""), "quant": (m.get("details") or {}).get("quantization_level", "")} for m in (ps.json().get("models") or [])] if ps.status_code == 200 else [])
     except (httpx.HTTPError, ValueError) as e: LISTS.setdefault(name, {"models": []}).update(state_t=time.time(), state_error=f"{type(e).__name__}: {e}")
 
@@ -57,7 +58,7 @@ class Remote(Adapter):
         url, t0 = src["url"].rstrip("/"), time.time()
         journal.event("remote.call", source=name, model=model, capability=job.capability)
         timeout = httpx.Timeout(connect=10.0, read=float(src.get("read_timeout_s", 900)), write=60.0, pool=10.0)
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False, verify=TLS) as c:
             if job.capability == "embed":
                 r = await c.post(f"{url}/api/embed", headers=_headers(src), json={**job.body, "model": model})
                 if r.status_code != 200: raise RuntimeError(f"""{name} answered {r.status_code}: {r.text}""")

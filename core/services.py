@@ -75,6 +75,10 @@ class Service:
     def alive(self) -> bool: return self.proc is not None and self.proc.poll() is None
     def running(self) -> bool: return self.status in ("up", "starting") and self.alive()
     def ready(self) -> bool: return self.status == "up" and self.alive()
+    def busy(self) -> bool:
+        """Work under way: requests this node gave it, or work the program goes on with by itself after answering (its adapter says so: a knowledge server reading the documents it was given). A busy service is not stopped to make room, nor for being idle."""
+        return self.active > 0 or self.own_work()
+    def own_work(self) -> bool: return bool(self.adapter and hasattr(self.adapter, "working") and self.adapter.working())
     def tail(self, n: int = 15) -> list: return list(self.tail_buf)[-n:]
     def _ev(self, what: str, **f): journal.event(f"{self.events}.{what}", name=self.name, **f)
 
@@ -95,7 +99,7 @@ class Service:
         lease = budget.LEASES.get(self.name) or {}
         gpu_gb = round(float(lease.get("gpu_gb") or 0.0), 2)
         mem_gb = round(max(rss, float(lease.get("ram_gb") or 0.0), gpu_gb), 2)
-        return {"name": self.name, "owner": self.owner, "status": f"exited ({self.proc.returncode})" if dead and self.status == "up" else self.status, "detail": self.detail, "pid": self.proc.pid if self.alive() else None, "network": "contained" if self.sock else "host", "sock": self.sock, "port": self.port or None, "active": self.active, "slots": self.slots, "closing": self.closing, "idle_s": round(time.time() - self.last_use) if self.last_use else None, "rss_gb": rss, "mem_gb": mem_gb, "gpu_gb": gpu_gb, "uptime_s": round(time.time() - self.t_up) if self.ready() else 0, "starts": self.starts, "last_exits": self.exits[-3:], "lease": budget.LEASES.get(self.name), "sig": self.sig, **self.meta, **({"log_tail": self.tail(8)} if dead or self.status.startswith("failed") else {})}
+        return {"name": self.name, "owner": self.owner, "status": f"exited ({self.proc.returncode})" if dead and self.status == "up" else self.status, "detail": self.detail, "pid": self.proc.pid if self.alive() else None, "network": "contained" if self.sock else "host", "sock": self.sock, "port": self.port or None, "active": self.active, "busy": self.busy(), "slots": self.slots, "closing": self.closing, "idle_s": round(time.time() - self.last_use) if self.last_use else None, "rss_gb": rss, "mem_gb": mem_gb, "gpu_gb": gpu_gb, "uptime_s": round(time.time() - self.t_up) if self.ready() else 0, "starts": self.starts, "last_exits": self.exits[-3:], "lease": budget.LEASES.get(self.name), "sig": self.sig, **self.meta, **({"log_tail": self.tail(8)} if dead or self.status.startswith("failed") else {})}
 
     # --- Starting ---
 
@@ -104,7 +108,7 @@ class Service:
     def connector(self) -> dict:
         """What an httpx client needs to reach this program. No kept-alive connections: on this path they save nothing, and a program closing an idle one would fail the next request."""
         limits = httpx.Limits(max_keepalive_connections=0)
-        return {"transport": httpx.AsyncHTTPTransport(uds=self.sock, limits=limits)} if self.sock else {"limits": limits}
+        return {"transport": httpx.AsyncHTTPTransport(uds=self.sock, limits=limits, verify=False)} if self.sock else {"limits": limits, "verify": False}   # plain http on this machine: no certificates to read, which would hold everything up for each new client
 
     def client(self, read_s: float = 36000.0) -> httpx.AsyncClient:
         """All four httpx timeout fields, so a hung read cannot wait forever."""

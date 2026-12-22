@@ -51,7 +51,7 @@ class Job:
             "service": self.service.name if self.service else None,
             "timings": self.timings, "progress": self.record.get("progress"),
             "out_n": self.out_n, "prompt_est": self.record.get("prompt_est"),
-            "ctx": self.record.get("ctx"),
+            "ctx": self.record.get("ctx"), "slot": getattr(self, "_assigned_slot", None) if self.holds_slot else None,
             **({"why_queued": self.record["why_queued"]} if self.phase == "queued" and self.record.get("why_queued") else {}),
             **({"live_read_tps": live_read_tps} if live_read_tps else {}),
             **({"live_tps": round(self.out_n / max(now - self.t_first, 0.001), 1)} if self.t_first and self.out_n else {}),
@@ -68,6 +68,7 @@ def submit(job: Job) -> Job:
 async def _run(job: Job):
     try:
         if job.adapter.needs_service(job):
+            await job.adapter.started(job.record)
             job.need = job.adapter.need(job)
             QUEUE.append(job)
             kick()
@@ -81,7 +82,7 @@ async def _run(job: Job):
             job.phase = "reading" if job.capability in ("chat", "generate", "vision", "decide", "embed") else "running"
             job.t_grant = time.time()
         async for ev in job.adapter.run(job, job.service):
-            if ev.get("type") != "progress": job.t_moved = time.time()
+            if ev.get("type") != "progress" or ev != job.record.get("progress"): job.t_moved = time.time()   # a program that only repeats where it is has not moved
             if job.t_first is None and ev.get("type") in ("text", "thinking", "tool_calls", "result"):
                 job.t_first = time.time()
                 if ev.get("type") in ("text", "thinking", "tool_calls"): job.phase = "writing"
@@ -195,8 +196,10 @@ async def _load(job: Job, evict: list):
     s, need = job.need["service"], job.need
     try:
         for name in evict: await services.get(name).stop(f"""{need.get("label") or s.name} needs the memory""")
-        if s.running() and not job.adapter.fits(s, job): await s.stop("restarting with a new configuration")
-        budget.lease(s.name, need.get("ram_gb", 0.0), need.get("gpu_gb", 0.0), keep=need.get("keep", False), why=job.capability, model=str(need.get("label") or job.model or ""))
+        if s.running() and not job.adapter.fits(s, job):
+            s.why_again = job.adapter.misfit(s, job)
+            await s.stop(f"""restarting with a new configuration{f" ({s.why_again})" if s.why_again else ""}""")
+        budget.lease(s.name, need.get("ram_gb", 0.0), need.get("gpu_gb", 0.0), keep=need.get("keep", False), why=job.capability, model=str(need.get("label") or job.model or ""), whole=bool(need.get("whole")))
         job.phase = "loading"
         await need["load"](job)
         if not s.ready(): raise RuntimeError(f"""{s.name} did not come up: {s.status}""")
@@ -214,6 +217,14 @@ def _admits(job: Job, s) -> bool:
     share = float(settings.get("scheduler.background_share", 1.0))
     if share <= 0 or any(w.priority >= 0 and w.need["service"] is s for w in QUEUE): return False
     return sum(1 for j in list(JOBS.values()) if getattr(j, "holds_slot", False) and getattr(j, "priority", 0) < 0 and getattr(j, "service", None) is s) < max(1, math.ceil(s.slots * min(1.0, share)))
+
+def _make_way(s, job: Job):
+    """A program doing only background work that can step aside and go on later (its adapter's spec: "gives_way", the path that has it do so) does so for other work at once, instead of being waited for."""
+    on = [j for j in JOBS.values() if j.service is s and j.holds_slot]
+    if job.priority < 0 or s.closing or not on or any(j.priority >= 0 for j in on) or not (way := (getattr(on[0].adapter, "spec", None) or {}).get("gives_way")): return
+    s.closing = True
+    journal.event("service.gives_way", name=s.name, to=job.id, capability=job.capability)
+    on[0].adapter.post_later(way["path"])
 
 def _tick():
     """Two passes. First, everything that can run on what is already up runs: that is what keeps two alternating models from reloading per request. Then the jobs left, oldest first, may load - recording exact `why_queued` whenever a job must wait."""
@@ -257,19 +268,22 @@ def _tick():
             job.record["why_queued"] = f"waiting for {s.name} to finish stopping"
             continue
         solo = budget.alone(s.name, job.need)
+        if job.need.get("whole"): job.need["ram_gb"] = budget.can_free(services.REG, s.name, alone=True)   # what there is now, not when it was asked for
         b = budget.fits(job.need.get("ram_gb", 0.0) - (budget.LEASES.get(s.name, {}).get("ram_gb", 0.0) if s.running() else 0.0), services.REG, exclude=s.name, alone=solo)
         if b["busy"]:
             job.record["blocked"] = b
             job.record["why_queued"] = f"""waiting on busy {", ".join(b["busy"])} for memory"""
+            for n in b["busy"]: _make_way(services.get(n), job)
             if urgent:
-                for n in b["busy"]: services.get(n).closing = True
+                for n in b["busy"]:
+                    if services.get(n).active or job.priority > 0: services.get(n).closing = True   # one at work by itself (a knowledge server reading) makes way only for someone waiting for an answer: two of them would otherwise keep stopping each other half way
             continue
         if not b["fits"] and not b["evict"]:
             job.record["why_queued"] = f"""short {b["short_gb"]} GB RAM (wait_for_memory=on)"""
             if not settings.get("scheduler.wait_for_memory", False): _fail_waiting(job, RuntimeError(f"""not enough memory for {s.name}: short {b["short_gb"]} GB with everything stoppable stopped (see resources in node.json, and /budget)"""))
             continue
         job.record["why_queued"] = f"starting {s.name}"
-        budget.lease(s.name, job.need.get("ram_gb", 0.0), job.need.get("gpu_gb", 0.0), keep=job.need.get("keep", False), why=job.capability, model=str(job.need.get("label") or job.model or ""))
+        budget.lease(s.name, job.need.get("ram_gb", 0.0), job.need.get("gpu_gb", 0.0), keep=job.need.get("keep", False), why=job.capability, model=str(job.need.get("label") or job.model or ""), whole=bool(job.need.get("whole")))
         s.alone = solo
         _LOADING[s.name] = spawn(_load(job, b["evict"]))
 
@@ -277,7 +291,7 @@ def _close_idle():
     """A service asked to make way whose work has ended stops now; so does one past its idle_stop_s with nothing waiting for it. A process that died by itself is noticed here too."""
     for s in services.REG.values(): s.reap()
     for s in services.running():
-        if s.name in _LOADING or s.active: continue
+        if s.name in _LOADING or s.active or (s.own_work() and not s.closing): continue
         idle = float(s.spec.get("idle_stop_s", 0))
         if s.closing: _LOADING[s.name] = spawn(_stop(s, "making way for waiting work"))
         elif idle and s.last_use and time.time() - s.last_use > idle and not any(j.need["service"] is s for j in QUEUE) and not (budget.LEASES.get(s.name) or {}).get("stay"): _LOADING[s.name] = spawn(_stop(s, f"idle for {idle:.0f} s"))   # one set to stay loaded (budget.kept) is not stopped for being idle

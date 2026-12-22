@@ -115,13 +115,17 @@ def usage_event(timings: dict, usage: dict, elapsed: float, chunks: int) -> dict
     d = {"prompt_n": t.get("prompt_n", u.get("prompt_tokens")), "prompt_ms": t.get("prompt_ms"), "cache_n": t.get("cache_n"), "gen_n": t.get("predicted_n", u.get("completion_tokens")), "gen_ms": t.get("predicted_ms"), "draft_n": first("draft_n", "spec_n"), "draft_ok": first("draft_n_accepted", "draft_accept", "spec_accept")}
     return {"type": "usage", **{k: v for k, v in d.items() if v is not None}}
 
+def goes_round(text: str, least: int) -> bool:
+    """Whether a text has ended up repeating itself: its last `least` characters or more are one piece of up to 400 characters, at least 8 times over. A model in such a circle does not come out of it, and without a limit on its answer it writes until its context is full."""
+    return any(text.endswith(text[-n:] * max(8, least // n + 1)) for n in range(1, min(400, len(text) // 8) + 1))
+
 async def chat_events(client: httpx.AsyncClient, body: dict, spec: dict, extra: dict = None, stall=None, on_raw=None):
     """Events for one chat request: thinking, text, assembled tool calls (once, at the end), usage, done. on_raw(line) lets a caller watch the raw stream. A dropped connection raises httpx errors to the caller, which knows whether the engine is worth retrying."""
     t0, chunks, finish, timings, usage, parser, calls = time.time(), 0, None, {}, {}, StreamThinkParser(), {}
     strip_lead = "think" in body and not think_on(body["think"])   # thinking off: the template's empty think block leaves only whitespace before the reply - dropped until the first visible character
     text_tools = tooltext.Parser() if body.get("tools") and spec.get("tools", "native") == "text" else None
-    full = {"content": "", "reasoning": ""}
-    async for line in lines(client, spec.get("path", "/v1/chat/completions"), payload(body, spec, extra), stall):
+    full, least, looked, came = {"content": "", "reasoning": ""}, int(spec.get("stop_repeats") or 0), 0, lines(client, spec.get("path", "/v1/chat/completions"), payload(body, spec, extra), stall)
+    async for line in came:
         if on_raw: on_raw(line)
         if not line.startswith("data: "): continue
         raw = line[6:].strip()
@@ -141,6 +145,12 @@ async def chat_events(client: httpx.AsyncClient, body: dict, spec: dict, extra: 
         raw_r, raw_c = delta.get("reasoning_content") or "", delta.get("content") or ""
         full["content"] += raw_c
         full["reasoning"] += raw_r
+        if least and (n := len(full["content"]) + len(full["reasoning"])) - looked > 200:
+            looked = n
+            if goes_round(full["content" if raw_c else "reasoning"][-max(3300, least * 2):], least):
+                finish = "repeating"
+                await came.aclose()   # the engine stops writing when nobody reads
+                break
         r_out, c_out = (raw_r, raw_c) if raw_r else parser.process(raw_c)
         if text_tools: c_out = text_tools.feed(c_out)
         if strip_lead:

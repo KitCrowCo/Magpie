@@ -243,7 +243,7 @@ async def start(cfg: dict, find_model, server_bin: str, optim, main_busy=lambda:
     budget.measured("draft", RESERVED["ram_gb"], RESERVED["gpu_gb"])
     print(f"""[DRAFT] up: {[s.name for s in SLOTS.values() if s.status == "up"]} | held: {RESERVED["gpu_gb"]} GB GPU, {RESERVED["ram_gb"]} GB RAM""", flush=True)
     log_event("start", slots={n: s.status for n, s in SLOTS.items()}, reserved=RESERVED)
-    if SLOTS: _check_trainer()
+    if SLOTS: await asyncio.to_thread(_check_trainer)
     for s in SLOTS.values(): s.task = asyncio.create_task(s.run())
 
 async def stop():
@@ -286,5 +286,5 @@ async def aux_train_now(request):
     s = SLOTS.get(request.query_params.get("slot", ""))
     if not s: raise HTTPException(status_code=404, detail="no such draft slot")
     if not s.buffer: return {"started": False, "reason": "nothing buffered"}
-    asyncio.create_task(s.train_round())
+    s.round = asyncio.create_task(s.train_round())   # held by the slot: the event loop alone does not keep a task alive
     return {"started": True, "samples": len(s.buffer)}

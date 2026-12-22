@@ -2,7 +2,7 @@
 # Implements I-264 (PLANNING_GOALS.md): hard Floors satisfied first (never traded), then remaining memory budget spent minimizing an Athene-compatible weighted CostFunction over diminishing-returns goals (ctx, quality, speed).
 # Reports exact shortfalls and concrete suggestions when no candidate clears every floor.
 # All hardware/APU physics, measured KV/compute corrections, and crash learning are preserved verbatim.
-import os, re, json, glob, math, time, shutil, hashlib, platform, subprocess
+import os, re, json, glob, math, time, shutil, asyncio, hashlib, platform, subprocess
 from pathlib import Path
 
 from core import settings
@@ -411,14 +411,6 @@ def setup(meta: dict, request: dict, name: str = "") -> dict:
     s["sig"] = json.dumps([C, fixed, {n: [c[0], c[-1]] for n, c in s["cands"].items() if n != "ctx"}], sort_keys=True)
     return s
 
-def satisfies(cur: dict, s: dict) -> bool:
-    c = s.get("cands")
-    if cur.get("mode") == "OFF" or s["mode"] == "OFF" or c is None: return cur.get("sig") == s["sig"]
-    p, g = cur["params"], s["given"]["ctx"][0]
-    ngl_ok = p.get("ngl") is None or p.get("ngl") in c["ngl"] or (p.get("ngl") == 99 and s["L"] + 1 in c["ngl"])
-    ctx_ok = g is None or (p.get("ctx") or 0) >= g if "ctx" in s.get("firm", ()) else g is None or s["mode"] == "ON" or (p.get("ctx") or 0) >= g or cur.get("want_ctx") == g
-    return cur.get("sigc") == s["sigc"] and ngl_ok and ctx_ok and p.get("kv_cache_type") in c["kv_cache_type"] and p.get("ubatch_size") in c["ubatch_size"]
-
 # --- Plan: Hard Floors first, then Athene-compatible Weighted Cost Function (I-264) ---
 
 def _score_candidate(ctx: int, kv: str, ub: int, L: int, b: int, log_lo: float, log_span: float, slow: float, ubatch_bonus: float, best_ub_mult: float, pen: dict, max_pen: float, weights: dict) -> float:
@@ -578,8 +570,9 @@ async def startup(models: list, server_bin: str = ""):
     rules = load_rules()
     if str(os.getenv("LLAMA_OPTIMIZE") or rules["constraints"]["mode"]["default"]).upper() == "OFF":
         print("[OPT] startup: LLAMA_OPTIMIZE=OFF - optimizer disabled"); return
-    inf = info(True); exps = enabled_experiments(rules, resolve_constraints(rules, {}).get("experiments", []))
-    probe = probe_gpu_heap(server_bin)
+    inf = await asyncio.to_thread(info, True)   # these ask other programs and can take many seconds: the node goes on answering meanwhile
+    exps = enabled_experiments(rules, resolve_constraints(rules, {}).get("experiments", []))
+    probe = await asyncio.to_thread(probe_gpu_heap, server_bin)
     if probe.get("total_bytes"):
         print(f"""[OPT] GPU allocatable heap probed: {probe["total_bytes"] / GB:.1f} GB ({probe["source"]})""", flush=True)
     cfg = _merge(rules["rules"], set(inf["tags"]), set(exps))

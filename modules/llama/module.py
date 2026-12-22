@@ -51,6 +51,7 @@ def _binary_features(bin_path: str = "") -> dict:
 KV_RING_SIZE, KV_AUTOSAVE_IDLE_S, KV_MIN_FREE_GB = int(os.getenv("KV_RING_SIZE", 3)), int(os.getenv("KV_AUTOSAVE_IDLE_S", 45)), float(os.getenv("KV_MIN_FREE_GB", 5))
 INFER_TIMEOUT_S = float(os.getenv("LLAMA_INFER_TIMEOUT_S", 1200))
 CRASH_LOG_MAX_LINES = 2000
+STREAM_HOLD_S = 43200   # how long slots 0 and 1 stay held after a conversation last used them
 def crash_log() -> str: return str(settings.location("logs") / "llama_launches.jsonl")
 def trajectory_log() -> str: return str(settings.location("logs") / "draft_trajectories.jsonl")
 FILE_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S", 22: "IQ3_XS", 23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL", 26: "IQ3_S", 27: "IQ3_M", 28: "IQ2_S", 29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0", 37: "TQ2_0", 38: "MXFP4"}
@@ -319,7 +320,7 @@ def tags_entry(m: dict) -> dict:
     up = m["name"].upper()
     ql, ps = re.search(r"(I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32)", up), re.search(r"(\d+(?:\.\d+)?)B", up)
     a = A["adapter"]
-    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": (sv_run.slots if a and (sv_run := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) else parallel(m)), **({"slots_why": AUTO_WHY[m["name"]]} if AUTO_WHY.get(m["name"]) else {}), **({"running": {"slots": sv.slots, "ctx_each": int(sv.plan["params"].get("ctx") or 0) // max(sv.slots, 1), "window": sv.window, "why": sv.meta.get("parallel_why", "")}} if a and (sv := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) and sv.plan else {}), **_held(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
+    return {"name": m["name"], "model": m["name"], "modified_at": datetime.fromtimestamp(m["mtime"], tz=timezone.utc).isoformat(), "size": m["size"], "source": m["source"], "loaded": bool(a and any(s.model and s.model["name"] == m["name"] and s.ready() for s in a.mains.values())), "slots": (sv_run.slots if a and (sv_run := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) else parallel(m)), **({"slots_open": max(1, sv_live.slots - 2)} if a and (sv_live := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready() and s.live_stream and s.slots > 1), None)) else {}), **({"slots_why": AUTO_WHY[m["name"]]} if AUTO_WHY.get(m["name"]) else {}), **({"running": {"slots": sv.slots, "ctx_each": int(sv.plan["params"].get("ctx") or 0) // max(sv.slots, 1), "window": sv.window, "why": sv.meta.get("parallel_why", "")}} if a and (sv := next((s for s in a.mains.values() if s.model and s.model["name"] == m["name"] and s.ready()), None)) and sv.plan else {}), **_held(m), "details": {"format": "gguf", "quantization_level": ql.group(1) if ql else "", "parameter_size": f"{ps.group(1)}B" if ps else "", "bpw_est": round(m["size"] * 8 / (float(ps.group(1)) * 1e9), 2) if ps else None}}
 
 # --- Crash classification ---
 
@@ -419,6 +420,32 @@ def _per_slot(body: dict) -> int:
     """Per-slot context floor: requested num_ctx, else llama.parallel_ctx (default 32768 to match agent workloads instead of cramping slots to 8K)."""
     return _asked_ctx(body) or int(settings.get("llama.parallel_ctx", 32768))
 
+def for_output(model: dict, body: dict) -> bool:
+    """Whether slots are chosen for the most text per hour in all (batch work) instead of the soonest single answer. llama.parallel_goal "aggregate" or "single" decides it; "auto": aggregate for background requests (priority below 0) and for a model that a background pool here lists."""
+    goal = str(settings.get("llama.parallel_goal", "auto")).lower()
+    return goal == "aggregate" if goal in ("aggregate", "single") else int(opt(body, "priority", 0) or 0) < 0 or pools.background(model["name"])
+
+def _output(n: int, ngl: int, layers: int) -> float:
+    """Estimated text per hour of n requests at once with ngl of all layers on the GPU, against one request with every layer there (1.0): each further request costs the others llama.parallel_cost of their speed, a layer off the GPU takes cpu_layer_slowdown times as long."""
+    slow = next((float(x["set"]["cpu_layer_slowdown"]) for x in optim.load_rules()["rules"] if "cpu_layer_slowdown" in (x.get("set") or {})), 3.0)
+    return n / (1 + float(settings.get("llama.parallel_cost", 0.25)) * (n - 1)) * layers / (ngl + (layers - ngl) * slow)
+
+def _precise(p: dict, body: dict) -> bool:
+    """Whether a plan stores its context no coarser than llama.parallel_kv_floor (or as the request asked)."""
+    order, floor, kv = optim.load_rules()["kv_order"], str(settings.get("llama.parallel_kv_floor", "q8_0") or ""), p["params"].get("kv_cache_type")
+    return bool(opt(body, "kv_cache_type")) or floor not in order or kv not in order or order.index(kv) >= order.index(floor)
+
+def most_output(plan_of, enough, most: int, meta: dict) -> tuple:
+    """(n, why): the requests at once with the most text per hour. Every n that fits is weighed, layers leaving the GPU included; of those within 5% of the best the smallest is taken, as each of its answers comes sooner."""
+    layers, rows = int(meta.get("block_count") or 0) + 1, []
+    for n in range(1, max(1, most) + 1):
+        if not enough(p := plan_of(n), n): break
+        rows.append((n, _ngl_of(p, meta), _output(n, _ngl_of(p, meta), layers)))
+    if not rows: return 1, ""
+    best = max(x[2] for x in rows)
+    n, ngl, out = next(x for x in rows if x[2] >= best * 0.95)
+    return n, f"""{n} at once gives about {out / rows[0][2]:.1f}x the text per hour of 1 at once, with {ngl} of {layers} layers on the GPU (1 at once: {rows[0][1]}); weighed 1 to {rows[-1][0]} for total output (llama.parallel_goal)"""
+
 def _ngl_of(plan: dict, meta: dict) -> int:
     """Normalized GPU layer count (99 -> L+1)."""
     L = int(meta.get("block_count") or 0)
@@ -430,8 +457,8 @@ def _slot_ctx_cap(sv) -> int:
     return tot if sv.kv_unified else (tot // max(1, sv.slots))
 
 def auto_fit(model: dict, meta: dict, body: dict, keep: bool = True, room_gb: float = 0.0) -> tuple:
-    """Solves real concurrent fit (n, why not n+1) using actual usable memory (not a blind 0.7x double-tax).
-    Hard invariants preserved for every multi-slot candidate:
+    """Solves real concurrent fit (n, why not n+1) using actual usable memory (not a blind 0.7x double-tax). Batch work (for_output) takes the n with the most text per hour (most_output); for everything else
+    hard invariants are preserved for every multi-slot candidate:
       1. Every slot gets at least `per` tokens of context (requested num_ctx or 32768 default).
       2. GPU layer offload NEVER drops below single-stream `base_ngl` (never pushes layers onto CPU just to cram extra slots).
       3. KV precision stays at single-stream precision unless `llama.parallel_kv_floor` allows stepping down (still preserving `base_ngl`)."""
@@ -439,7 +466,7 @@ def auto_fit(model: dict, meta: dict, body: dict, keep: bool = True, room_gb: fl
     o = body.get("options") if isinstance(body.get("options"), dict) else {}
     empty = bool(body.get("_empty"))
     usable_ram = round(room_gb, 1) if room_gb > 0 else round(max(1.0, hardware.facts()["ram_gb"] - budget.reserve_gb()), 1)
-    key = (model["name"], per, most, usable_ram, o.get("kv_cache_type"), json.dumps(optim.fit_set(), sort_keys=True), empty)
+    key = (model["name"], per, most, usable_ram, o.get("kv_cache_type"), json.dumps(optim.fit_set(), sort_keys=True), empty, for_output(model, body))
     if not keep and (seen := FIT_SEEN.get(key)) and time.time() - seen[0] < float(settings.get("llama.fit_keep_s", 600)): return seen[1], seen[2]
 
     is_uni = str(o.get("kv_pool") or "").strip().lower() == "unified"
@@ -448,6 +475,12 @@ def auto_fit(model: dict, meta: dict, body: dict, keep: bool = True, room_gb: fl
         tot_n = per if is_uni else (per * n)
         req = {**body, **o, "num_ctx": tot_n, "_slots": n, "_ram_room_gb": usable_ram, **({"kv_cache_type": kv} if kv else {})}
         return optim.plan(model["size"], meta, optim.setup(meta, req, model["name"]), model["name"])
+
+    if key[-1] and not is_uni:
+        lo, why = most_output(lambda n: planned(n, o.get("kv_cache_type")), lambda p, n: bool(p.get("fits")) and int(p["params"].get("ctx") or 0) >= per * n and (n == 1 or _precise(p, body)), most, meta)
+        FIT_SEEN[key] = (time.time(), lo, why)
+        if keep: AUTO[model["name"]], AUTO_WHY[model["name"]] = lo, why
+        return lo, why
 
     base1 = planned(1, o.get("kv_cache_type"))
     kv = o.get("kv_cache_type") or base1["params"].get("kv_cache_type")
@@ -550,11 +583,15 @@ def _since_start(sv: Service, most: int = 4_000_000) -> str:
 class MainServer(Service):
     def __init__(self, name: str = "llama:main"):
         super().__init__(name, {"health": "/health", "slots": 1, "stop_timeout_s": 15}, events="llama", owner="llama")
-        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most, self.window, self.req_slots, self.req_per_ctx, self.kv_unified = None, {}, [], "default", -1, set(), None, {}, None, 1, 0, 0, 0, False
+        self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most, self.window, self.req_slots, self.req_per_ctx, self.kv_unified, self.batching, self.stream_at, self.slot_toks, self.file_toks, self.asked_at = None, {}, [], "default", -1, set(), None, {}, None, 1, 0, 0, 0, False, False, 0.0, {}, {}, {}   # batching: its slots were chosen for total output; stream_at: when a conversation kept on a numbered slot was last asked for here (live_stream); slot_toks: slot -> the tokens of the prompt last read into it; file_toks: context file -> the tokens it was saved with; asked_at: slot -> when a request last came to it
         self.spec["idle_stop_s"] = 0
+        self.why_again = ""   # what the server before this one lacked (misfit), when it was stopped for that
         self._inter_active = 0
         self._inter_idle = None
         self.slot_meta = {}
+
+    @property
+    def live_stream(self) -> bool: return time.time() - self.stream_at < STREAM_HOLD_S   # a conversation is kept on Slot 1 here, so slots 0 and 1 are held for it
 
     def _log_attempt(self, event: str, **extra):
         name = self.model["name"] if self.model else None
@@ -656,7 +693,7 @@ class MainServer(Service):
                         best_any, best_any_key = (n_try, s2, pl2), cand_key
             if best_partial is not None: return best_partial
             return best_any
-        asked, most = _asked_ctx(body), most or min(parallel(model), 4 if str(settings.get("llama.parallel", "auto")).lower() == "auto" and not pools.wanted(model["name"]) else parallel(model))
+        asked, most = _asked_ctx(body), most or (parallel(model) if pools.wanted(model["name"]) or str(settings.get("llama.parallel", "auto")).lower() != "auto" else int(settings.get("llama.parallel_most", 16)) if for_output(model, body) else min(parallel(model), 4))
         if asked and "ctx" in optim.firm_params(optim.load_rules(), o):
             if (n := int(o.get("parallel") or 0)): return n, *self.budget_plan(model, meta, body, n)
         if asked: return self._most_at_once(model, meta, body, most, asked if "ctx" in optim.firm_params(optim.load_rules(), o) else max(asked, int(settings.get("llama.parallel_min_ctx", 4096))), fresh)
@@ -671,8 +708,11 @@ class MainServer(Service):
 
     def _most_at_once(self, model: dict, meta: dict, body: dict, most: int, asked: int, fresh: bool = True) -> tuple:
         o = body.get("options") if isinstance(body.get("options"), dict) else {}
-        key = ("at_once", model["name"], asked, most, o.get("kv_cache_type"), json.dumps(optim.fit_set(), sort_keys=True), bool(body.get("_empty")))
+        key = ("at_once", model["name"], asked, most, o.get("kv_cache_type"), json.dumps(optim.fit_set(), sort_keys=True), bool(body.get("_empty")), for_output(model, body))
         if not fresh and (seen := FIT_SEEN.get(key)) and time.time() - seen[0] < float(settings.get("llama.fit_keep_s", 600)): lo, why = seen[1], seen[2]
+        elif key[-1]:
+            lo, why = most_output(lambda k: self.budget_plan(model, meta, body, k)[1], lambda p, k: bool(p.get("fits")) and int(p["params"].get("ctx") or 0) >= asked * k and (k == 1 or _precise(p, body)), most, meta)
+            FIT_SEEN[key] = (time.time(), lo, why)
         else:
             base_ngl = _ngl_of(self.budget_plan(model, meta, body, 1)[1], meta)
             ok = lambda k: bool((p := self.budget_plan(model, meta, body, k)[1]).get("fits")) and int(p["params"].get("ctx") or 0) >= asked * k and _ngl_of(p, meta) >= base_ngl
@@ -685,27 +725,27 @@ class MainServer(Service):
         s, plan = self.budget_plan(model, meta, body, lo)
         return lo, s, {**plan, "at_once_why": why or (f"""{most} is the most wanted here ({"the pool's number" if pools.wanted(model["name"]) else "llama.parallel"})""" if lo > 1 else "")}
 
-    def satisfied(self, model: dict, body: dict, is_warm: bool = False) -> bool:
-        """True whenever the running server already holds this exact model/LoRAs/mmproj with enough slots and per-slot context.
-        Never rejects a compatible concurrent request (with or without `portal_plan`) over benign `sigc` mismatches, which previously set `s.closing = True` and serialized parallel streams into `1 running, 2 queued`."""
-        if not (self.model and self.model["path"] == model["path"] and set(self.loras) == set(held_loras(body)[0]) and self.mmproj == _proj_used(model)): return False
+    def misfit(self, model: dict, body: dict, is_warm: bool = False) -> str:
+        """What the running server lacks for a request, in words; "" when it holds this exact model, LoRAs and mmproj with enough slots and context per slot. A request that only plans differently is not turned away: that would close the server under the streams it serves."""
+        if not self.model or self.model["path"] != model["path"]: return "another model"
+        if set(self.loras) != set(held_loras(body)[0]): return f"""LoRAs {", ".join(self.loras) or "none"} -> {", ".join(held_loras(body)[0]) or "none"}"""
+        if self.mmproj != _proj_used(model): return "another projector"
+        if self.live_stream and not is_warm and str(opt(body, "id_slot")) != "1": return ""   # a branch or background work runs in the layout there is: only the live conversation itself, or loading on purpose, may have the server its context sits in loaded again
         o = body.get("options") if isinstance(body.get("options"), dict) else {}
         kv_req = str(o.get("kv_pool") or "").strip().lower()
-        if kv_req in ("unified", "split") and (kv_req == "unified") != bool(self.kv_unified): return False
+        if kv_req in ("unified", "split") and (kv_req == "unified") != bool(self.kv_unified): return f"""slots {"sharing one context" if self.kv_unified else "with a context each"} -> {kv_req}"""
         want_n = max(int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
         want_per = int(o.get("num_ctx") or body.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1)) if o.get("portal_total_ctx") else 0)
         total_ctx = int((self.plan.get("params") or {}).get("ctx") or self.meta.get("ctx") or 0)
-        have_per = total_ctx if self.kv_unified else (total_ctx // max(1, self.slots))
-        want_kv = str(o.get("kv_cache_type") or "").strip().lower()
-        have_kv = str((self.plan.get("params") or {}).get("kv_cache_type") or self.meta.get("kv") or "").strip().lower()
+        have_per = max(total_ctx if self.kv_unified else (total_ctx // max(1, self.slots)), self.req_per_ctx)
+        want_kv, have_kv = str(o.get("kv_cache_type") or "").strip().lower(), str((self.plan.get("params") or {}).get("kv_cache_type") or self.meta.get("kv") or "").strip().lower()
         # Only reload for kv_cache_type if explicitly requested by a portal_plan warm/load call (never mid-session from routine chat/branch turns)
-        if is_warm and o.get("portal_plan") and want_kv and have_kv and want_kv != have_kv and self.active == 0:
-            return False
-        slots_ok = (not want_n) or (max(self.slots, self.req_slots) >= want_n)
-        ctx_ok = (not want_per) or (max(have_per, self.req_per_ctx) >= want_per)
-        if slots_ok and ctx_ok:
-            return True
-        return False
+        if is_warm and o.get("portal_plan") and want_kv and have_kv and want_kv != have_kv and self.active == 0: return f"KV type {have_kv} -> {want_kv}"
+        if want_n > max(self.slots, self.req_slots): return f"slots {self.slots} -> {want_n}"
+        if want_per > have_per: return f"context for one request {have_per} -> {want_per}"
+        return ""
+
+    def satisfied(self, model: dict, body: dict, is_warm: bool = False) -> bool: return not self.misfit(model, body, is_warm)
 
     async def before_stop(self):
         if self.slots > 1: return
@@ -756,9 +796,11 @@ class MainServer(Service):
             if (mm := _proj_used(model)): cmd += ["--mmproj", mm]
             req_n = max(n, int(o.get("parallel") or 0), int(o.get("min_slots") or 0))
             req_per = max(int(o.get("req_num_ctx") or 0), int(o.get("num_ctx") or 0) or (int(o.get("portal_total_ctx") or 0) // max(1, int(o.get("parallel") or 1))))
+            if not (self.model and self.model["path"] == model["path"]): self.stream_at = 0.0
+            self.batching = for_output(model, body)
             self.model, self.loras, self.plan, self.session, self.status, self.closing, self.slots, self.mmproj, self.most, self.req_slots, self.req_per_ctx, self.kv_unified = model, list(loras), plan, session, "starting", False, n, mm, parallel(model), req_n, req_per, use_kvu
-            self.slot_meta = {}
-            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "kv_pool": "unified" if use_kvu else "split", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], ""), "loras": list(loras), "loras_absent": absent}
+            self.slot_meta, self.slot_toks, self.file_toks, self.asked_at = {}, {}, {}, {}
+            self.meta = {"model": model["name"], "ctx": p.get("ctx") or 0, "kv": p.get("kv_cache_type") or "default", "kv_pool": "unified" if use_kvu else "split", "parallel": n, "parallel_why": plan.get("at_once_why") or AUTO_WHY.get(model["name"], ""), "loras": list(loras), "loras_absent": absent, "loaded_at": round(time.time(), 1), "loaded_for": self.why_again}
             print("[LLAMA] cmd:", cmd, "env overrides:", plan["env"], flush=True)
             used_before, self.oom_before = optim.gpu_used_bytes(), _oom_kills()
             self.spawn(cmd, plan["env"])
@@ -783,7 +825,7 @@ class MainServer(Service):
                                 optim.measure(plan, model["name"], (optim.gpu_used_bytes() - used_before) / 1e9, hardware.rss_gb(self.proc.pid))
                                 self.kv_check = optim.measure_kv(plan, model["name"], _since_start(self))
                                 optim.measure_compute(plan, model["name"], _since_start(self))
-                            self.status, self.last_use, self.t_up = "up", time.time(), time.time()
+                            self.status, self.last_use, self.t_up, self.why_again = "up", time.time(), time.time(), ""
                             self.measure((optim.gpu_used_bytes() - used_before) / 1e9)
                             if plan.get("features", {}).get("ring_restore", True):
                                 try: LAST_RESTORE[session] = await ring_restore(self, session)
@@ -803,7 +845,14 @@ class MainServer(Service):
         self.note_exit(self.model["name"] if self.model else "", self.plan.get("est", {}).get("gpu_gb", 0))
         budget.release(self.name)
 
-    def info(self) -> dict: return {**super().info(), **({"model": self.model["name"], "slot_meta": dict(self.slot_meta), "plan": {k: self.plan.get(k) for k in ("mode", "params", "est", "experiments", "notes")}} if self.model and self.ready() else {})}
+    def slots_now(self) -> dict:
+        """What is kept of each slot, set right by what really runs: a slot is reading or writing only while a request is on it, and then with that request's own figures. What a request leaves behind when it breaks off cannot pass for work."""
+        on = {str(j._assigned_slot): j for j in list(jobs.JOBS.values()) if getattr(j, "service", None) is self and getattr(j, "holds_slot", False) and getattr(j, "_assigned_slot", None) is not None}
+        out = {k: {**m, **({"state": "idle"} if k not in on and m.get("state") in ("reading", "writing") else {})} for k, m in self.slot_meta.items()}
+        for k, j in on.items(): out[k] = {**out.get(k, {}), "state": j.phase, "job": j.id, "for_s": round(time.time() - (j.t_grant or j.t0), 1), "quiet_s": round(time.time() - j.t_moved, 1), "out_n": j.out_n, **({"n_tokens": u} if (u := int((j.record.get("ctx") or {}).get("used") or 0)) else {}), **({"asked": int(j.record["prompt_est"])} if j.record.get("prompt_est") else {})}
+        return out
+
+    def info(self) -> dict: return {**super().info(), **({"model": self.model["name"], "slot_meta": self.slots_now(), "plan": {k: self.plan.get(k) for k in ("mode", "params", "est", "experiments", "notes")}} if self.model and self.ready() else {})}
 
 # --- KV ring ---
 
@@ -823,7 +872,8 @@ def _observed(kind: str, t0: float, session: str, res: dict) -> dict:
     journal.event(kind, session=session, seconds=round(time.time() - t0, 3), **{f: v for f, v in res.items() if v is None or isinstance(v, (str, int, float, bool))})
     return res
 
-async def ring_save(sv: MainServer, session: str, slot: int = 0, filename: str = "") -> dict:
+async def ring_save(sv: MainServer, session: str, slot: int = 0, filename: str = "", expect: int = 0) -> dict:
+    """Keeps a slot's context as a file. expect: how many tokens it should hold; with another number something else was read into the slot meanwhile, and the file is not kept: restored later, it would pass for a prefix it is not."""
     t0 = time.time()
     if not (sv.model and sv.alive()): return _observed("kv.save", t0, session, {"saved": False, "reason": "no model loaded"})
     free_gb = shutil.disk_usage(cache_dir()).free / 1e9
@@ -835,6 +885,9 @@ async def ring_save(sv: MainServer, session: str, slot: int = 0, filename: str =
     if not d.get("n_saved"):
         Path(cache_dir(), f"tmp__{fn}").unlink(missing_ok=True)
         return _observed("kv.save", t0, session, {"saved": False, "reason": f"HTTP {r.status_code} or empty slot {sl}", "detail": r.text})
+    if expect and abs(d["n_saved"] - expect) > 2:
+        Path(cache_dir(), f"tmp__{fn}").unlink(missing_ok=True)
+        return _observed("kv.save", t0, session, {"saved": False, "gave_way": True, "reason": f"""slot {sl} held {d["n_saved"]} tokens where {expect} were read: an answer came in between"""})
     os.replace(os.path.join(cache_dir(), f"tmp__{fn}"), os.path.join(cache_dir(), fn))
     if not filename: _ring_prune(keep=fn)
     return _observed("kv.save", t0, session, {"saved": True, "slot": sl, "file": fn, "n_saved": d["n_saved"], "bytes": d.get("n_written")})
@@ -846,9 +899,11 @@ async def ring_restore(sv: MainServer, session: str, slot: int = 0, filename: st
         return _observed("kv.restore", t0, session, {"restored": False, "missing": True, "reason": f"no saved context {fn}", **topo})
     sl = max(0, min(int(slot), max(0, sv.slots - 1)))
     r = await sv.client().post(f"/slots/{sl}", params={"action": "restore"}, json={"filename": fn})
+    sv.slot_toks.pop(sl, None)
     if r.status_code == 200:
+        if fn in sv.file_toks: sv.slot_toks[sl] = sv.file_toks[fn]
         os.utime(os.path.join(cache_dir(), fn))
-        return _observed("kv.restore", t0, session, {"restored": True, "slot": sl, "file": fn, **topo})
+        return _observed("kv.restore", t0, session, {"restored": True, "slot": sl, "file": fn, "n_tokens": int(r.json().get("n_restored") or 0), **topo})
     tail_txt = "\n".join(sv.tail(15)) if hasattr(sv, "tail") else ""
     mismatch = ("n_stream mismatch" in tail_txt) or ("invalid slot save file" in r.text.lower()) or ("no available space" in r.text.lower())
     reason = f"""n_stream mismatch (saved under different slot count / kv_pool; live is {sv.slots} slot(s), {topo["kv_pool"]})""" if mismatch else f"HTTP {r.status_code}: {r.text[:240]}"
@@ -864,7 +919,8 @@ async def clone_slot(sv: MainServer, from_slot: int, to_slot: int) -> dict:
     if not s_res.get("saved"): return {"cloned": False, "reason": s_res.get("reason", "save failed")}
     r_res = await ring_restore(sv, f"clone-{dst}", slot=dst, filename=fn)
     if r_res.get("restored"):
-        src_m = dict((getattr(sv, "slot_meta", {}) or {}).get(str(src)) or {})
+        src_m = {k: v for k, v in (sv.slot_meta.get(str(src)) or {}).items() if k not in ("miss", "state")}
+        if src in sv.slot_toks: sv.slot_toks[dst] = sv.slot_toks[src]
         sv.slot_meta[str(dst)] = {**src_m, "valid": True, "cloned_from": src, "n_tokens": int(s_res.get("n_saved") or src_m.get("n_tokens") or 0), "updated": round(time.time(), 1)}
     return {"cloned": bool(r_res.get("restored")), "from_slot": src, "to_slot": dst, "n_saved": s_res.get("n_saved")}
 
@@ -968,13 +1024,17 @@ class LlamaAdapter(Adapter):
             return service.sig == f"""{m["name"]}:{r_ctx}:{r_np}"""
         return service.satisfied(m, job.body, is_warm=(job.capability == "warm")) and not self._more_for_background(service, m, job)
 
+    def misfit(self, service, job) -> str:
+        """Why a job has the running server loaded again."""
+        return (service.misfit(find_model(self._model_for(job)), job.body, is_warm=(job.capability == "warm")) or "more slots for work in the background") if isinstance(service, MainServer) else ""
+
     def _more_for_background(self, sv, m: dict, job) -> bool:
-        if opt(job.body, "portal_plan") or job.priority > 0 or sv.window == _per_slot(job.body) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
+        if opt(job.body, "portal_plan") or job.priority > 0 or sv.live_stream or (sv.window == _per_slot(job.body) and sv.batching == for_output(m, job.body)) or str(settings.get("llama.parallel", "auto")).lower() != "auto" or pools.wanted(m["name"]): return False
         return auto_fit(m, model_meta_sync(m), job.body, keep=False, room_gb=budget.can_free(services.REG, sv.name, alone=False))[0] > sv.slots
 
     def slot_admits(self, sv, job, active_jobs: dict) -> tuple:
-        """Per-slot exclusivity + Interactive Slot 1 reservation for multi-slot MainServer.
-        Guarantees: (1) two branches never double-book Slot 2 inside llama-server (preventing silent 600s internal queuing & false watchdog kills),
+        """Per-slot exclusivity, and Slot 0 and 1 held for a live conversation while one is kept here (sv.live_stream: something asked for one of them by number, or a stream's context is marked on one). A server without one, such as one that only reads documents, works on every slot it has.
+        With a live conversation the guarantees are: (1) two branches never double-book Slot 2 inside llama-server (preventing silent 600s internal queuing & false watchdog kills),
         and (2) Slot 1 stays exclusively reserved for Stream 1 interactive turns so 2 tasks + Slot 0 can never lock out the user."""
         if not isinstance(sv, MainServer) or sv.slots <= 1 or job.capability == "warm":
             job._assigned_slot = 0 if (isinstance(sv, MainServer) and sv.slots == 1) else None
@@ -986,6 +1046,12 @@ class LlamaAdapter(Adapter):
         }
         req_slot = opt(job.body, "id_slot")
         prio = int(getattr(job, "priority", 0) or 0)
+        if req_slot in (0, 1, "0", "1") or (not sv.stream_at and any(m.get("sig") for m in sv.slot_meta.values())): sv.stream_at = time.time()
+        if not sv.live_stream:
+            free = [sl for sl in range(sv.slots) if sl not in taken]
+            if not free: return False, f"waiting for a free slot on {sv.name}"
+            job._assigned_slot = int(req_slot) if str(req_slot).isdigit() and int(req_slot) in free else free[0]
+            return True, ""
         is_interactive = (req_slot in (1, "1")) or (prio >= 1 and req_slot not in (0, "0"))
         if is_interactive:
             if 1 in taken:
@@ -1082,7 +1148,8 @@ class LlamaAdapter(Adapter):
             sv._inter_idle = asyncio.Event()
             sv._inter_idle.set()
             sv._inter_active = 0
-        if not is_interactive and getattr(sv, "_inter_active", 0) > 0:
+        turns = not is_interactive and sv.live_stream and sv.slots > 1 and pinned_slot is not None and job.capability == "chat" and float(settings.get("llama.read_turn_s", 1.0) or 0) > 0 and not any(m.get("images") or isinstance(m.get("content"), list) for m in body.get("messages") or [])
+        if not is_interactive and not turns and getattr(sv, "_inter_active", 0) > 0:
             # Yield briefly so a live Slot 1 interactive reply finishes without prefill starvation!
             try: await asyncio.wait_for(sv._inter_idle.wait(), timeout=12.0)
             except asyncio.TimeoutError: pass
@@ -1090,6 +1157,8 @@ class LlamaAdapter(Adapter):
             sv._inter_active = getattr(sv, "_inter_active", 0) + 1
             sv._inter_idle.clear()
         clone_from = opt(body, "kv_clone_from")
+        sv.asked_at[pinned_slot] = time.time()
+        before = sv.slot_toks.get(pinned_slot) if turns else sv.slot_toks.pop(pinned_slot, None)
         if pinned_slot is not None and clone_from not in (None, "", -1, "-1") and int(clone_from) != pinned_slot and sv.slots > 1:
             try: await clone_slot(sv, int(clone_from), pinned_slot)
             except Exception as e: print(f"[KV] branch clone {clone_from}->{pinned_slot} skipped: {e}", flush=True)
@@ -1102,13 +1171,52 @@ class LlamaAdapter(Adapter):
         stall = features.get("stall_s") or (INFER_TIMEOUT_S if body.get("stream") is False else None)
         optim.mark(sv.plan.get("model"), "pending", gb)
         try:
+            if turns:
+                async for _ev_out in self._read_in_turns(job, sv, {**body, "reasoning_effort": effort_for(sv.model, body.get("reasoning_effort")) or (_off_effort(sv.model) if think_off else None)}, rb_extra, pinned_slot): yield _ev_out
             async for _ev_out in self._main_stream_inner(job, sv, body, name, session, pinned_slot, extra, seen, gb, ram, stall, think_off):
                 yield _ev_out
         finally:
             if is_interactive:
+                if sv.live_stream and sv.alive(): jobs.spawn(self._remember(job, sv, body, rb_extra, pinned_slot, before))
                 sv._inter_active = max(0, getattr(sv, "_inter_active", 1) - 1)
                 if sv._inter_active == 0 and getattr(sv, "_inter_idle", None) is not None:
                     sv._inter_idle.set()
+
+    async def _remember(self, job, sv, body: dict, extra: dict, slot: int, before: list):
+        """Notes which tokens the live conversation's slot holds once it has answered, so a branch cloned from it knows how much of its own prompt is there already. Of a request that found much less than the slot had held (before), it keeps the reason."""
+        sv.slot_meta[str(slot)].pop("miss", None)
+        if any(m.get("images") or isinstance(m.get("content"), list) for m in body.get("messages") or []): return
+        try:
+            now = await _prompt_tokens(sv, {**body, "reasoning_effort": effort_for(sv.model, body.get("reasoning_effort")) or _off_effort(sv.model)}, extra)
+            said = job.record.get("full") or {}
+            sv.slot_toks[slot] = now + (await _tokens_of(sv, said["content"], start=False) if said.get("content") and not said.get("reasoning") else [])   # hidden reasoning is not part of the next prompt: what came after it has to be read again
+            sv.slot_meta[str(slot)]["miss"] = await _why_missed(sv, before, now, int(sv.slot_meta[str(slot)].get("cache_n") or 0))
+        except (httpx.HTTPError, KeyError, ValueError): sv.slot_toks.pop(slot, None)   # only known less: the branch then takes the slot's length as its guide
+
+    async def _read_in_turns(self, job, sv, body: dict, extra: dict, slot: int):
+        """Reads a branch's prompt into its slot piece by piece, stepping aside while the live conversation (Slot 1) answers. llama-server fills each batch in slot order and every word of Slot 1 waits for a whole batch, so one long prompt read in a single go makes the conversation crawl until it is through.
+        A piece is sized to take about llama.read_turn_s here, measured as it goes; the last tokens are left for the request itself, which finds the rest already read. Only a head start: whatever goes wrong here, the request then reads its prompt itself."""
+        turn, size, at, rate = float(settings.get("llama.read_turn_s", 1.0)), 256, 0, 0.0
+        try:
+            toks = await _prompt_tokens(sv, body, extra)
+            job.record["prompt_est"] = len(toks)
+            at = _held_of(sv, slot, toks)
+            sv.slot_toks[slot] = toks
+            while len(toks) - at > size + 64:
+                while getattr(sv, "_inter_active", 0) > 0:
+                    yield {"type": "progress", "phase": "waiting for the live reply", "detail": f"{at} of {len(toks)} tokens read"}
+                    try: await asyncio.wait_for(sv._inter_idle.wait(), timeout=5.0)
+                    except asyncio.TimeoutError: pass
+                t0 = time.time()
+                r = await sv.client().post("/completion", json={"prompt": toks[:at + size], "n_predict": 0, "stream": False, "id_slot": slot, "cache_prompt": True})
+                if r.status_code != 200: return
+                read = (r.json().get("timings") or {}).get("prompt_n") or size
+                at, rate = at + size, read / max(time.time() - t0, 0.01)
+                if read >= size / 2: size = max(64, min(4096, int(rate * turn)))   # a piece found in the cache says nothing about the speed
+                else: size = min(4096, size * 4)
+                sv.slot_meta[str(slot)] = {**(sv.slot_meta.get(str(slot)) or {}), "n_tokens": at, "updated": round(time.time(), 1)}
+                yield {"type": "progress", "phase": "prefilling", "detail": f"{at} of {len(toks)} tokens read"}
+        except (httpx.HTTPError, KeyError, ValueError) as e: print(f"[LLAMA] {job.model}: reading in turns stopped at {at} tokens ({type(e).__name__}: {e}); the request reads the rest itself", flush=True)
 
     async def _main_stream_inner(self, job, sv, body, name, session, pinned_slot, extra, seen, gb, ram, stall, think_off):
         for attempt in range(7):
@@ -1117,7 +1225,7 @@ class LlamaAdapter(Adapter):
                 if pinned_slot is not None:
                     sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "state": "reading", "n_ctx": _slot_ctx_cap(sv), "updated": round(time.time(), 1)}
                 sent = effort_for(sv.model, body.get("reasoning_effort")) or (_off_effort(sv.model) if think_off else None)
-                spec = {**CHAT, "think": None, "effort_field": None} if facts(name).get("kwargs") is False else CHAT
+                spec = {**CHAT, "stop_repeats": int(settings.get("llama.stop_repeats", 600) or 0), **({"think": None, "effort_field": None} if facts(name).get("kwargs") is False else {})}
                 req_extra = {**extra, **({"reasoning_effort": sent} if (think_off and sent) else {})}
                 gen = oai.chat_events(sv.client(), {**body, "reasoning_effort": sent}, spec, req_extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, req_extra, stall, seen)
                 est_prompt_tok = max(64, len(json.dumps(body.get("messages") or body.get("prompt") or "", default=str)) // 4)
@@ -1273,8 +1381,51 @@ class LlamaAdapter(Adapter):
             except BaseException:
                 optim.mark(sv.plan.get("model"), "clear", gb, ram_gb=ram)
                 if pinned_slot is not None and hasattr(sv, "slot_meta"):
-                    sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "valid": False, "reason": "interrupted/error", "updated": round(time.time(), 1)}
+                    sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "state": "idle", "valid": False, "reason": "interrupted/error", "updated": round(time.time(), 1)}
                 raise
+
+async def _prompt_tokens(sv, body: dict, extra: dict) -> list:
+    """The tokens llama-server makes of a chat request, asked of it the way the request itself is sent. Everything that reads a prompt ahead uses this, so it cannot differ from what the request then asks for."""
+    p = oai.payload(body, CHAT if facts(sv.model["name"]).get("kwargs") is not False else {**CHAT, "think": None, "effort_field": None}, extra)
+    r = await sv.client().post("/apply-template", json={k: v for k, v in p.items() if k in ("messages", "tools", "tool_choice", "chat_template_kwargs", "reasoning_effort", "reasoning_budget", "response_format")})
+    r.raise_for_status()
+    return await _tokens_of(sv, r.json()["prompt"])
+
+async def _prefix_tokens(sv, msgs: list, think: bool) -> list:
+    """What every next message of a conversation starts with: the tokens two requests with different last messages share, each made the way a reply's request is."""
+    async def ask(word: str) -> list:
+        level = None if think else _off_effort(sv.model)
+        try: return await _prompt_tokens(sv, {"messages": [*msgs, {"role": "user", "content": word}], "think": think, **({"reasoning_effort": level} if level else {})}, {} if think else {"reasoning_budget": 0, **({"reasoning_effort": level} if level else {})})
+        except httpx.HTTPStatusError as e:
+            if (known := refused_effort(e.response.text)) is None: raise
+            learn(sv.model["name"], efforts=known)   # the template refuses this level: what a first reply would find out, found out before it
+            if _off_effort(sv.model) == level: raise
+            return await ask(word)
+    one, two = await ask("ALPHA_BOUNDARY_PROBE"), await ask("OMEGA_BOUNDARY_PROBE")
+    return one[:_same(one, two)]
+
+def _same(a: list, b: list) -> int: return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+def _held_of(sv, slot: int, toks: list) -> int:
+    """How much of a prompt a slot holds already. A piece read ahead must reach past it: a shorter one cuts the rest off, and a hybrid model then has to go back to its last checkpoint or start again."""
+    known, held = sv.slot_toks.get(slot), int((sv.slot_meta.get(str(slot)) or {}).get("n_tokens") or 0)
+    return held if known is None or _same(known, toks) == len(known) else _same(known, toks)
+
+async def _why_missed(sv, before: list, now: list, reused: int):
+    """Why a reply had to read again what its slot had held: {"reused", "held", "at", "why", "was", "is"}, or None when it did not. "was" and "is" are the words around the first token that differs."""
+    if not before or reused >= min(len(before), len(now)) - 1024: return None
+    n = _same(before, now)
+    words = lambda t: sv.client().post("/detokenize", json={"tokens": t[max(0, n - 12):n + 20]})
+    if n >= len(before) - 8: out = {"why": "the prompt was the same, but the server no longer had the slot's state at that point"}
+    else: out = {"why": f"the prompt changed at token {n}", "was": (await words(before)).json().get("content", ""), "is": (await words(now)).json().get("content", "")}
+    print(f"""[KV] {sv.model["name"]}: only {reused} of {len(before)} tokens reused: {json.dumps(out, ensure_ascii=False)}""", flush=True)
+    return {"reused": reused, "held": len(before), "at": n, **out}
+
+async def _tokens_of(sv, text: str, start: bool = True) -> list:
+    """A prompt's tokens as the chat route makes them: special tokens parsed, and the start token once whether or not the template wrote it."""
+    r = await sv.client().post("/tokenize", json={"content": text, "add_special": start, "parse_special": True})
+    toks = r.json()["tokens"]
+    return toks[1:] if start and len(toks) >= 2 and toks[0] == toks[1] else toks
 
 async def _probe_slot_liveness(sv: MainServer, pinned_slot=None) -> dict:
     """Actively probes llama-server GET /slots to distinguish legitimate slow prefill/decode from a wedged or orphaned request."""
@@ -1382,7 +1533,7 @@ async def cache_restore(request):
     sl = int(body.get("slot") or 0)
     res = await (ring_restore(sv, extract_session(body), slot=sl, filename=body["filename"]) if body.get("filename") else ring_restore(sv, extract_session(body), slot=sl))
     if res.get("restored"):
-        sv.slot_meta[str(sl)] = {"valid": True, "sig": str(body.get("stream_sig") or ""), "file": res.get("file", ""), "updated": round(time.time(), 1)}
+        sv.slot_meta[str(sl)] = {"valid": True, "sig": str(body.get("stream_sig") or ""), "file": res.get("file", ""), "n_tokens": res["n_tokens"], "updated": round(time.time(), 1)}
     return res
 
 @router.post("/api/cache/invalidate", scope="infer")
@@ -1424,10 +1575,30 @@ def _server_for_model(name: str = "") -> MainServer:
             if sv.model and sv.ready(): return sv
     return _main()
 
+CORE_BUILDS: dict = {}   # file -> {"task", "t0", "read", "of"}: context files being built, or built since this node started
+
+@router.get("/api/cache/core_state")
+async def cache_core_state(request):
+    """How far a context file's build is (?file=): {"state": "running" | "done" | "none", "seconds", "read", "of", "result", "error"}."""
+    if not (b := CORE_BUILDS.get(request.query_params.get("file", ""))): return {"state": "none"}
+    out = {"state": "done" if b["task"].done() else "running", "seconds": round((b.get("t1") or time.time()) - b["t0"], 1), "read": b["read"], "of": b["of"]}
+    if not b["task"].done(): return out
+    return {**out, "error": str(getattr(e, "detail", "") or f"{type(e).__name__}: {e}")} if (e := b["task"].exception()) else {**out, "result": b["task"].result()}
+
 @router.post("/api/cache/core_finalize", scope="infer")
 async def cache_core_finalize(request):
-    """Pre-fills a core or per-stream system prefix on the target slot (default Slot 1) and serializes it as a reusable KV block. Tracked in jobs.JOBS so Asio > Now displays progress live."""
+    """Reads a core or per-stream prefix into the target slot (default Slot 1) and keeps it as a context file. {"background": true} answers at once and the build goes on here (GET /api/cache/core_state?file= says how far it is): a small machine takes longer to read a long prefix than a request may stay open. A file already being built is not started twice. {"yield": true} gives way to a live answer on this server (nothing is saved then)."""
     body = await json_body(request)
+    if not body.get("background"): return await _core_finalize(body, {"read": 0, "of": 0})
+    sv = _server_for_model(str(body.get("model") or ""))
+    fn = os.path.basename(str(body.get("filename") or f"""core__{sv.model["name"] if sv.model else ""}.bin"""))
+    if not ((b := CORE_BUILDS.get(fn)) and not b["task"].done()):
+        CORE_BUILDS[fn] = b = {"t0": time.time(), "read": 0, "of": 0}
+        b["task"] = jobs.spawn(_core_finalize({**body, "filename": fn}, b))
+        b["task"].add_done_callback(lambda t: b.update(t1=time.time()))
+    return {"started": True, "file": fn}
+
+async def _core_finalize(body: dict, seen: dict) -> dict:
     sv = _server_for_model(str(body.get("model") or ""))
     if not (sv.model and sv.ready()): raise HTTPException(status_code=409, detail=f"""no model loaded on llama to finalize core KV (requested: {body.get("model") or "default"})""")
     msgs = body.get("messages") or []
@@ -1449,47 +1620,36 @@ async def cache_core_finalize(request):
             off_e = _off_effort(sv.model) if not think_flag else None
             ctk = {"chat_template_kwargs": {"enable_thinking": think_flag, **({"reasoning_effort": off_e} if off_e else {})}} if facts(sv.model["name"]).get("kwargs") is not False else {}
             sys_only = all(m.get("role") == "system" for m in msgs)
-            exact_prefix = ""
-            # Exact next-turn boundary via /apply-template LCP: works for BOTH Core Identity KV ([system])
-            # AND Current Stream KV ([system, user1, assistant1, ...]) so Hybrid SSM/DeltaNet models never roll back past a fake "." token!
-            try:
-                ma = oai.coalesce([*msgs, {"role": "user", "content": "ALPHA_BOUNDARY_PROBE"}])
-                mb = oai.coalesce([*msgs, {"role": "user", "content": "OMEGA_BOUNDARY_PROBE"}])
-                ra = await sv.client().post("/apply-template", json={"messages": ma, **ctk})
-                rb = await sv.client().post("/apply-template", json={"messages": mb, **ctk})
-                if ra.status_code == 200 and rb.status_code == 200:
-                    pa, pb = str((ra.json() or {}).get("prompt") or ""), str((rb.json() or {}).get("prompt") or "")
-                    if pa and pb and "ALPHA_BOUNDARY_PROBE" in pa and "OMEGA_BOUNDARY_PROBE" in pb:
-                        n_eq = 0
-                        lim = min(len(pa), len(pb))
-                        while n_eq < lim and pa[n_eq] == pb[n_eq]: n_eq += 1
-                        exact_prefix = pa[:n_eq]
-            except Exception as e:
-                print(f"[KV] apply-template prefix probe skipped: {e}", flush=True)
-            if exact_prefix:
-                # Tokenize exact_prefix with parse_special=True (and add_special matching GGUF without double-BOS) so token IDs match /v1/chat/completions 100%!
-                prompt_payload = None
-                try:
-                    starts_special = exact_prefix.startswith(("<|", "<s>", "<bos>", "[BOS]"))
-                    rtok = await sv.client().post("/tokenize", json={"content": exact_prefix, "add_special": not starts_special, "parse_special": True})
-                    if rtok.status_code == 200:
-                        toks = (rtok.json() or {}).get("tokens")
-                        if isinstance(toks, list) and len(toks) >= 2 and toks[0] == toks[1]:
-                            toks = toks[1:]   # strip accidental double-BOS when template already emitted BOS
-                        if isinstance(toks, list) and toks:
-                            prompt_payload = toks
-                except Exception as e:
-                    print(f"[KV] /tokenize probe skipped: {e}", flush=True)
-                if prompt_payload is not None:
-                    rc = await sv.client().post("/completion", json={"prompt": prompt_payload, "n_predict": 0, "stream": False, "id_slot": sl, "cache_prompt": True})
-                    if rc.status_code == 200:
-                        saved = await ring_save(sv, "core", slot=sl, filename=fn)
-                        if saved.get("saved"):
-                            topo = {"slots": sv.slots, "kv_pool": "unified" if sv.kv_unified else "split", "kv": sv.meta.get("kv", "")}
-                            sv.slot_meta[str(sl)] = {"valid": True, "sig": str(body.get("stream_sig") or ""), "n_tokens": int(saved.get("n_saved") or 0), "file": fn, "updated": round(time.time(), 1)}
-                            print(f"""[KV] core_finalize: {fn} saved ({saved.get("n_saved")} tok, method=exact_tokens, {sv.slots} slot(s), {topo["kv_pool"]})""", flush=True)
-                            return {**saved, **topo, "method": "exact_tokens", "prefix_tokens": len(prompt_payload)}
-                        print(f"[KV] exact_tokens n_predict=0 produced empty save ({saved}); falling back", flush=True)
+            # What every next message starts with: the tokens two requests with different last messages share, each made the way a reply's request is
+            try: toks = await _prefix_tokens(sv, msgs, think_flag)
+            except (httpx.HTTPError, KeyError, ValueError) as e:
+                toks = []
+                print(f"[KV] the exact prefix could not be asked for ({type(e).__name__}: {e}); reading it as a short chat request", flush=True)
+            if toks:
+                seen["of"], at = len(toks), _held_of(sv, sl, toks)
+                read = lambda n: sv.client().post("/completion", json={"prompt": toks[:n], "n_predict": 0, "stream": False, "id_slot": sl, "cache_prompt": True})
+                late = lambda: sv.asked_at.get(sl, 0) > t_vis or (body.get("yield") and getattr(sv, "_inter_active", 0))   # going on after an answer on this slot would cut off what it read and wrote
+                gave_way = {"saved": False, "gave_way": True, "slot": sl, "file": fn, "reason": "a live answer came first; it reads the conversation itself"}
+                size = 256
+                sv.slot_toks.pop(sl, None)
+                while seen["of"] - at > size + 64:   # in pieces, so how far it is can be shown; each finds the ones before it already read
+                    if late(): return gave_way
+                    at, t0 = at + size, time.time()
+                    if (await read(at)).status_code != 200: break
+                    seen["read"], sv.slot_toks[sl] = at, toks[:at]
+                    size = max(64, min(2048, int(size / max(time.time() - t0, 0.01) * float(settings.get("llama.read_turn_s", 1.0)))))   # about as long as an answer may be kept waiting
+                if late(): return gave_way
+                if (await read(len(toks))).status_code == 200:
+                    seen["read"], sv.slot_toks[sl] = len(toks), toks
+                    saved = await ring_save(sv, "core", slot=sl, filename=fn, expect=len(toks))
+                    if saved.get("gave_way"): return {**saved, "slot": sl, "file": fn}
+                    if saved.get("saved"):
+                        sv.file_toks[fn] = toks
+                        topo = {"slots": sv.slots, "kv_pool": "unified" if sv.kv_unified else "split", "kv": sv.meta.get("kv", "")}
+                        sv.slot_meta[str(sl)] = {"valid": True, "sig": str(body.get("stream_sig") or ""), "n_tokens": int(saved.get("n_saved") or 0), "file": fn, "updated": round(time.time(), 1)}
+                        print(f"""[KV] core_finalize: {fn} saved ({saved.get("n_saved")} tok, method=exact_tokens, {sv.slots} slot(s), {topo["kv_pool"]})""", flush=True)
+                        return {**saved, **topo, "method": "exact_tokens", "prefix_tokens": len(toks)}
+                    print(f"[KV] exact_tokens n_predict=0 produced empty save ({saved}); falling back", flush=True)
             # Fallback for older builds without /apply-template or n_predict=0 caching
             prefill = list(msgs) + ([{"role": "user", "content": "."}] if sys_only else [])
             r = await sv.client().post("/v1/chat/completions", json={"messages": oai.coalesce(prefill), "max_tokens": 1, "stream": False, "id_slot": sl, "cache_prompt": True, **({"reasoning_budget": 0} if not think_flag else {}), **ctk})
@@ -1515,7 +1675,7 @@ async def llama_slots_live(request):
     """Live informant endpoint: returns actual llama-server /slots state + service status + GPU used GB so Portal watchdogs never confuse legitimate prefill/loading with a stall."""
     sv = _server_for_model(request.query_params.get("model", ""))
     gpu_gb = round(optim.gpu_used_bytes() / 1e9, 2)
-    base = {"service": sv.name, "model": (sv.model or {}).get("name") if sv.model else "", "status": sv.status, "alive": sv.alive(), "ready": sv.ready(), "rss_gb": sv.rss_gb(), "gpu_used_gb": gpu_gb, "slot_meta": dict(getattr(sv, "slot_meta", {}) or {}), "slots": [], "processing": 0}
+    base = {"service": sv.name, "model": (sv.model or {}).get("name") if sv.model else "", "status": sv.status, "alive": sv.alive(), "ready": sv.ready(), "rss_gb": sv.rss_gb(), "gpu_used_gb": gpu_gb, "slot_meta": sv.slots_now(), "slots": [], "processing": 0}
     if sv.ready():
         try:
             r = await sv.client().get("/slots", timeout=4.0)
@@ -1531,6 +1691,20 @@ async def llama_slots_live(request):
         except Exception as e:
             base["slots_error"] = f"{type(e).__name__}: {e}"
     return base
+
+@router.post("/api/cache/check", scope="infer")
+async def cache_check(request):
+    """Would a request start at once? body: the request itself ({"model", "messages", "think", "options"}) with its last message left out. Asks nothing of the model. {"ok", "why", "held" (tokens the slot holds of it), "of" (tokens it begins with)}: ok only when the running server has the layout the request asks for and its slot holds what it begins with (up to the few tokens that open the next message, which are read with it)."""
+    body = await json_body(request)
+    m = find_model(str(body.get("model") or ""))
+    sv = A["adapter"].mains.get(m["path"]) if m else None
+    if not (sv and sv.model and sv.ready()): return {"ok": False, "why": "its model is not loaded", "held": 0, "of": 0}
+    if why := sv.misfit(m, body): return {"ok": False, "why": f"its server would be loaded again ({why})", "held": 0, "of": 0}
+    slot = int(opt(body, "id_slot") or 0)
+    toks = await _prefix_tokens(sv, body.get("messages") or [], bool(body.get("think")))
+    if (known := sv.slot_toks.get(slot)) is None: return {"ok": False, "why": f"it is not known what slot {slot} holds", "held": 0, "of": len(toks)}
+    n = _same(known, toks)
+    return {"ok": len(toks) - n <= 64, "why": "" if len(toks) - n <= 64 else f"{len(toks) - n} of the {len(toks)} tokens a message begins with are not in slot {slot}", "held": n, "of": len(toks)}
 
 @router.get("/api/cache/list")
 async def cache_list(request): return {"ring_size": KV_RING_SIZE, "free_gb": round(shutil.disk_usage(cache_dir()).free / 1e9, 1), "entries": ring_entries()}
@@ -1600,14 +1774,33 @@ async def optimizer_experiments(request): return optim.experiments_status()
 
 @router.post("/api/optimizer/refresh")
 async def optimizer_refresh(request):
-    optim.info(True)
-    probe = optim.probe_gpu_heap(server_bin())
+    await asyncio.to_thread(optim.info, True)
+    probe = await asyncio.to_thread(optim.probe_gpu_heap, server_bin())
     return {**optim.info(), "gpu_probe": probe}
 
 @router.route("/api/optimizer/forget", ("GET", "POST"))
 async def optimizer_forget(request):
     optim.forget(request.query_params.get("model", ""))
     return {"status": "success", "cleared": request.query_params.get("model") or "all"}
+
+@router.post("/api/optimizer/reset")
+async def optimizer_reset(request):
+    """Forgets everything this machine worked out about its models and starts their programs afresh: planner limits, chat template facts, the last crash, fits kept in memory and saved context files. Models, settings, keys, knowledge and the launch log stay. {"confirm": true}; running requests on the model servers are ended."""
+    if not (await json_body(request)).get("confirm"): raise HTTPException(status_code=400, detail="forgets what was learned here and restarts the model programs - send confirm=true")
+    stopped = []
+    for sv in [x for x in services.running() if x.owner == "llama"]:
+        await sv.stop("cleared by a manager")
+        budget.release(sv.name)
+        sv.stream_at = 0.0
+        stopped.append(sv.name)
+    optim.forget("")
+    for d in (_FACTS, LAST_CRASH, LAST_RESTORE, SPEED, FIT_SEEN, AUTO, AUTO_WHY, CORE_BUILDS): d.clear()
+    for f in (_facts_file(), _crash_file()): f.unlink(missing_ok=True)
+    kept = [f for f in Path(cache_dir()).glob("*.bin") if f.name.startswith(("ring__", "core__", "stream__", "branch_clone_", "tmp__"))]
+    for f in kept: f.unlink()
+    journal.event("llama.reset", stopped=stopped, files=len(kept))
+    jobs.kick()
+    return {"reset": True, "stopped": stopped, "context_files_removed": len(kept)}
 
 @router.route("/api/optimizer/clear_ring", ("GET", "POST"))
 async def optimizer_clear_ring(request):
@@ -1647,5 +1840,5 @@ def setup(ctx):
     async def startup():
         await asyncio.to_thread(_binary_features, server_bin())
         await optim.startup([{"name": m["name"], "size": m["size"], "meta": await model_meta(m)} for m in scan_models()], server_bin=server_bin())
-    return startup()
+    A["adapter"].starting = jobs.spawn(startup())
 

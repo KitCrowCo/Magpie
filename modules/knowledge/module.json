@@ -145,7 +145,8 @@
      }
     },
     "timeout_s": 600,
-    "replace": true
+    "replace": true,
+    "starts_work": true
    },
    "knowledge_status": {
     "path": "/documents/status_counts",
@@ -215,7 +216,8 @@
     },
     "queue_when": {
      "status": "busy"
-    }
+    },
+    "starts_work": true
    },
    "knowledge_upload": {
     "path": "/documents/upload",
@@ -223,7 +225,8 @@
      "field": "file"
     },
     "timeout_s": 900,
-    "replace": true
+    "replace": true,
+    "starts_work": true
    },
    "knowledge_graph": {
     "path": "/graphs",
@@ -251,7 +254,8 @@
    },
    "knowledge_retry": {
     "path": "/documents/reprocess_failed",
-    "method": "POST"
+    "method": "POST",
+    "starts_work": true
    },
    "knowledge_document": {
     "stored": {
@@ -268,7 +272,8 @@
    },
    "knowledge_resume": {
     "path": "/documents/scan",
-    "method": "POST"
+    "method": "POST",
+    "starts_work": true
    },
    "knowledge_unfence": {
     "path": "/documents/recovery/force_reset",
@@ -387,7 +392,8 @@
     "type": "integer",
     "hint": "Default 2. Each document's pieces share the model requests above; the program suggests about a third of them."
    }
-  }
+  },
+  "at_once": 8
  },
  "for": [
   "knowledge"
@@ -458,6 +464,12 @@
    "when": "runtime",
    "label": "Reranker",
    "hint": "true runs a small reranking model on this node (downloaded at its first start)"
+  },
+  "at_once": {
+   "when": "runtime",
+   "label": "Requests given to one group's server at once",
+   "type": "integer",
+   "hint": "so a status check or a second question does not wait behind a long answer. Default 8."
   }
  }
 }

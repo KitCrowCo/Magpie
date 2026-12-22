@@ -1,7 +1,7 @@
 """core/adapters.py - an adapter is how one program does some of this node's work. The rest of Magpie only sees capabilities, models and services, never how a program wants to be run.
 Adapter is the interface. WorkerAdapter runs any HTTP program from data alone (settings "<module>.adapters.<name>", shipped in module.json), so a new engine or a hyper-specific working setup is a data block, not new code. It reads its data when it starts the program, so a manager's change applies at the next start, by itself. Its request maps use one placeholder rule, the same as the portal's profiles: "{key}" alone keeps the value's type; a field whose placeholder has no value is dropped.
-Spec keys: capabilities {name: {"path", "method", "body" (a map; absent = the job's body as sent), "body_add" (fields always sent), "stream" (progress lines), "result" (dotted path into the answer)}}, runtime {"cmd", "cwd", "env", "health", "start_timeout_s", ...} (core/services.py; placeholders core/drivers.py), memory {"ram_gb", "gpu_gb", "keep", "model_factor", "base_gb" (with a factor, a job that names a listed model is estimated from that file: its size times the factor plus the base; ram_gb stays the estimate for everything else)}, models {"root" (a location), "glob", "dirs_with", "list_path"}, idle_stop_s, cancel {"path"}, slots, info {name: {"path", "stopped" (answer while stopped), "remember"}} (GET /info/<name>: never starts it), actions {name: {"path", "method", "starts"}} (POST /act/<name>; starts: bring it up first, else "stopped" is the answer)."""
-import importlib, re, json, types
+Spec keys: capabilities {name: {"path", "method", "body" (a map; absent = the job's body as sent), "body_add" (fields always sent), "stream" (progress lines), "result" (dotted path into the answer)}}, runtime {"cmd", "cwd", "env", "health", "start_timeout_s", ...} (core/services.py; placeholders core/drivers.py), memory {"ram_gb", "gpu_gb", "keep", "model_factor", "base_gb" (with a factor, a job that names a listed model is estimated from that file: its size times the factor plus the base; ram_gb stays the estimate for everything else), "whole": true (it is given all the memory this machine can free and runs alone)}, gives_way {"path"} (its own call to step aside: background work that can go on later makes room for other work at once), models {"root" (a location), "glob", "dirs_with", "list_path"}, idle_stop_s, cancel {"path"}, slots, info {name: {"path", "stopped" (answer while stopped), "remember"}} (GET /info/<name>: never starts it), actions {name: {"path", "method", "starts"}} (POST /act/<name>; starts: bring it up first, else "stopped" is the answer)."""
+import re, json, types, asyncio, importlib
 from pathlib import Path
 import httpx
 from core import settings, services, budget, drivers
@@ -30,6 +30,7 @@ def dig(data, path: str):
 class Adapter:
     """name: unique on this node. capabilities: {name: spec}. journal_family: "llama" journals jobs as req.end, anything else as engine.req."""
     journal_family, capabilities, owner = "engine", {}, None
+    starting = None                                      # a task of its start-up that a job and an estimate wait for (looks at the hardware which a load plan is made of)
     def __init__(self, name: str, spec: dict = None): self.name, self._spec = name, spec or {}
     @property
     def spec(self) -> dict: return self._spec
@@ -37,12 +38,17 @@ class Adapter:
     def needs_service(self, job) -> bool: return True
     def need(self, job) -> dict: raise NotImplementedError
     def fits(self, service, job) -> bool: return True    # does the running service's configuration satisfy this job?
+    def misfit(self, service, job) -> str: return ""    # why it does not, in words, for the log and the screens
     def plan(self, capability: str, model: str, want: dict) -> dict:
         """What doing this would take here, without starting anything (core/plan.py adds what the node has and the ways to make it fit). {"service", "ram_gb" (what it would be given), "gpu_gb", "alone", "keep", "source": "estimated" | "measured" | "program" (the program's own planner), and optionally "min_ram_gb" (below this it cannot start), "parts" {label: GB}, "ok_now" (the program's own verdict for the node as it is), "notes" [..], "ways" [{"label", "set" {settings path: value}, "cost", "fits"}], "choices" [{"label", "chosen", ...}] (configurations the program's own planner weighed, each the best that fits of its kind - it picks one by itself), "checked" (a sentence: how the estimate compares with a real load), "loads_as" (a sentence: how the program would start for this request, e.g. requests at once and the context each gets)}. This default asks need(), which every adapter has."""
         n = self.need(types.SimpleNamespace(capability=capability, model=model, body=want, session="default", record={}))
         sv, lease = n["service"], budget.LEASES.get(n["service"].name) or {}
         held = sv.running() and lease.get("measured")
         return {"service": sv.name, "ram_gb": round(lease["ram_gb"] if held else float(n.get("est_gb", n.get("ram_gb", 0.0))), 2), "gpu_gb": round(float(n.get("gpu_gb", 0.0)), 2), "alone": budget.alone(sv.name, n), "keep": bool(n.get("keep")), "source": "measured" if held else "estimated"}
+    async def started(self, record: dict = None):
+        if self.starting and not self.starting.done():
+            if record is not None: record["why_queued"] = "this machine is looking at its hardware first (it has just started)"
+            await asyncio.wait([self.starting])
     def knob_auto(self, model: str = "") -> dict: return {}   # {setting name: what "auto" comes to right now}, for knobs the program decides
     def on_cancel(self, job): pass                       # anything beyond closing the connection (an engine's own stop call)
     def on_job_end(self, job): pass
@@ -77,17 +83,21 @@ class WorkerAdapter(Adapter):
         return round(size / 1e9 * float(mem["model_factor"]) + float(mem.get("base_gb", 0.0)), 2) if size else float(mem.get("ram_gb", 1.0))
 
     def need(self, job) -> dict:
-        mem, est = self.spec.get("memory", {}), self._est_gb(str(job.model or (job.body or {}).get("model") or ""))
+        mem = self.spec.get("memory", {})
+        whole = bool(mem.get("whole"))   # "whole": it is given all this machine can free and runs alone
+        est = budget.can_free(services.REG, self.name, alone=True) if whole else self._est_gb(str(job.model or (job.body or {}).get("model") or ""))
         async def load(j):
             rt = self.runtime()
             self.service.spec.update(rt, idle_stop_s=self.spec.get("idle_stop_s", 0), slots=self.spec.get("slots", 1))
             self.service.slots = int(self.spec.get("slots", 1))
             if not await self.service.start(rt["cmd"], rt.get("env"), sig=json.dumps(rt, sort_keys=True)): raise RuntimeError(f"""{self.name} is not running ({self.service.status}): {" | ".join(self.service.tail(3))}""")
-            self.service.measure()
+            budget.measured(self.name, budget.LEASES[self.name]["ram_gb"], float(mem.get("gpu_gb", 0.0))) if whole else self.service.measure()   # a program that has the whole machine keeps that figure: what it takes comes as it works
             await self._remember()
-        return {"service": self.service, "est_gb": est, "ram_gb": min(est, budget.can_free(services.REG, self.name)), "gpu_gb": float(mem.get("gpu_gb", 0.0)), "keep": bool(mem.get("keep")), "label": self.name, "load": load}
+        return {"service": self.service, "est_gb": est, "ram_gb": est if whole else min(est, budget.can_free(services.REG, self.name)), "alone": whole, "whole": whole, "gpu_gb": float(mem.get("gpu_gb", 0.0)), "keep": bool(mem.get("keep")), "label": self.name, "load": load}
 
     def fits(self, service, job) -> bool: return service.sig == json.dumps(self.runtime(), sort_keys=True)   # a changed setting or a moved location: restart when idle; the program swaps its own models
+
+    def post_later(self, path: str): post_later(self.service, path)
 
     def on_cancel(self, job):
         """The program's own stop call, when it has one: closing the connection alone does not stop a blocking GPU job."""
@@ -112,6 +122,7 @@ class WorkerAdapter(Adapter):
                 if r.status_code >= 400: raise HTTPException(status_code=r.status_code, detail=(await r.aread()).decode(errors="replace"))
                 async for line in r.aiter_lines():
                     if line.strip(): yield {"type": "progress", **json.loads(line)}
+            await self._remember()   # what it says of its work now that this is over, for whoever asks while it is stopped
             yield {"type": "done", "reason": "stop"}
             return
         r = await service.client().request(method, path, json=body if method != "GET" else None)

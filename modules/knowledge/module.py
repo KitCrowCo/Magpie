@@ -23,10 +23,29 @@ class Instance(Adapter):
     def __init__(self, name: str, spec: dict):
         super().__init__(f"knowledge:{name}", spec)
         self.inst, self.owner = name, "knowledge"
-        self.service = services.Service(self.name, {"idle_stop_s": spec.get("idle_stop_s", 0), "health": "/health"}, events="engine", owner="knowledge")
+        self.service = services.Service(self.name, {"idle_stop_s": spec.get("idle_stop_s", 0), "health": "/health", "slots": int(settings.get("knowledge.at_once", 8) or 8)}, events="engine", owner="knowledge")   # slots: requests given to it at once, so a status check or a second question does not wait behind a long answer
         self.service.adapter = self
         self.mem = spec.get("memory", {})
+        self._watching, self._busy, self._called = None, False, 0.0   # whether its program is reading documents by itself (watch), and when it last asked for a model
         self._moved = {}   # capability -> (what its "unchanged" fields last said, since when they say it): how long the program's work has stood still
+
+    def working(self) -> bool: return self.service.running() and (self._busy or time.time() - self._called < CALLED_S)
+
+    def watch(self):
+        """Follows the program's own work after it was given some: it answers an upload at once and reads the document afterwards, and until that is done it must not be stopped to make room for another program."""
+        if not self._watching or self._watching.done(): self._busy, self._watching = True, jobs.spawn(self._watch())
+
+    async def _watch(self):
+        cap, quiet, t0 = self.capabilities.get("knowledge_status", {}).get("also", {}).get("busy") or {}, 0, time.time()
+        try:
+            while cap and quiet < 2 and self.service.running():
+                await asyncio.sleep(WATCH_S)
+                try: quiet = 0 if dig((await self.service.client().get(cap["path"], headers={"X-API-Key": self.spec["api_key"]} if self.spec.get("api_key") else {}, timeout=30.0)).json(), cap["take"]) else quiet + 1
+                except (httpx.HTTPError, ValueError): quiet = 0   # too busy to say: still busy
+        finally:
+            self._busy = False
+            journal.event("knowledge.quiet", group=self.inst, after_s=round(time.time() - t0))
+            jobs.kick()
 
     @property
     def capabilities(self) -> dict: return settings.get("knowledge.capabilities", {}) or {}   # how each contract capability is asked of the knowledge program: data (module.json), so another program is another table
@@ -46,8 +65,10 @@ class Instance(Adapter):
             if (epool := _pool_of(embed)) and "EMBEDDING_FUNC_MAX_ASYNC" not in rt["env"]: rt["env"]["EMBEDDING_FUNC_MAX_ASYNC"] = str(max(8, pools.advertised(epool, "embed")))   # embedding from a pool: as many at once as its members take (LightRAG's own default is 8)
             if (vision := _choice(self.spec, "vision")).get("model"): rt["env"].update(VLM_PROCESS_ENABLE="true", VLM_LLM_MODEL=f"kimi~{self.inst}~vision", VLM_LLM_BINDING=rt["env"].get("LLM_BINDING", "ollama"), VLM_LLM_BINDING_HOST=rt["env"].get("LLM_BINDING_HOST", ""))   # pictures in documents described by this model, through the same door as the chat model (LightRAG from 2026.05; an older program ignores these)
             self.service.spec.update(rt)
+            unfinished = any(d["status"] in (HALTED, "pending", "parsing", "analyzing") for d in _kept(self.inst).values())
             if not await self.service.start(rt["cmd"], rt["env"]): raise RuntimeError(f"""{self.name} is not running ({self.service.status}): {" | ".join(self.service.tail(3))}""")
             self.service.measure()
+            if unfinished: self.watch()   # it takes up what it had not finished as soon as it is up
         return {"service": self.service, "ram_gb": float(self.mem.get("ram_gb", 2.0)), "label": self.name, "load": load}
 
     async def run(self, job, service):
@@ -69,6 +90,7 @@ class Instance(Adapter):
             if (q := cap.get("queue_when")) and all(dig(data, k) == v for k, v in q.items()): data = self._queue(job.capability, b, data)
             if cap.get("upload"): data = {**data, "name": b["name"]}
             if cap.get("replace") and b.get("name"): self._added({**self._added(), str(b["name"]): _sha(b)})
+            if cap.get("starts_work"): self.watch()
             if cap.get("forget"): self._added({})   # the group was emptied: nothing counts as added before, so the next sync sends everything
         asked = {}   # each extra path asked once, however many fields are taken from it
         for key, more in (cap.get("also") or {}).items():
@@ -134,6 +156,7 @@ class Instance(Adapter):
                 await _ensure(self)
                 got = await self._ask(self.service, cap.get("method", "POST"), render(cap["path"], item["body"]), self._body(cap, item["body"]), float(cap.get("timeout_s", 120)))
                 if all(dig(got, k) == v for k, v in (cap.get("queue_when") or {}).items()): continue
+                if cap.get("starts_work"): self.watch()
                 journal.event("knowledge.queued.sent", group=self.inst, capability=item["capability"], status=str(dig(got, "status") or ""))
             except Exception as e: journal.event("knowledge.queued.failed", group=self.inst, capability=item["capability"], error=f"{type(e).__name__}: {e}")   # a kept request that cannot be sent is not kept forever
             self._keep([i for i in self._queued() if i != item])
@@ -166,6 +189,7 @@ class Instance(Adapter):
         return r.json()
 
 INSTANCES: dict = {}
+WATCH_S, CALLED_S = 10, 120   # how often a program at work is asked whether it still is; how long after its last request for a model it counts as at work
 RETRY_S = 15   # how often a request kept while the program was busy is sent again
 _PROGRAM = lambda: settings.get("knowledge.program_settings", {}) or {}   # {field: {"env", "label", "type", "default", "hint"}}: the program's own settings a group may set, given to it as environment
 
@@ -231,6 +255,7 @@ def _standing(rest: str, capability: str = "") -> str:
     group, _, kind = rest.rpartition("~")
     if group not in INSTANCES: raise HTTPException(status_code=404, detail=f"no knowledge group {group!r} for the name kimi~{rest}")
     if not (c := _choice(INSTANCES[group].spec, kind)).get("model"): raise HTTPException(status_code=404, detail=f"knowledge group {group} has no {kind} model set")
+    INSTANCES[group]._called = time.time()
     think = str((INSTANCES[group].spec.get("program") or {}).get("thinking") or _PROGRAM().get("thinking", {}).get("default", "model"))
     return {"model": _routed(c), **({"think": think == "on"} if kind == "chat" and think in ("on", "off") else {})}   # the group's thinking choice goes with every chat request, whatever the program asks (it cannot say it)
 
