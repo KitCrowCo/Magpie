@@ -63,7 +63,9 @@
   "parallel_min_ctx": 4096,
   "parallel_goal": "auto",
   "parallel_cost": 0.25,
-  "read_turn_s": 1.0,
+  "read_aside": true,
+  "read_wait_s": 60.0,
+  "reply_most": 0,
   "stop_repeats": 600
  },
  "auto": true,
@@ -124,11 +126,23 @@
    "when": "runtime",
    "hint": "A model that writes the same piece over and over does not stop by itself and fills its whole context. The answer ends there with the reason repeating."
   },
-  "read_turn_s": {
-   "label": "Longest piece of reading before the live conversation gets its turn (s)",
+  "read_wait_s": {
+   "label": "Longest wait of a branch behind the live conversation before it reads a little anyway (s)",
    "type": "number",
    "when": "runtime",
-   "hint": "Long prompts of branches are read in pieces of about this long, so an answer in the conversation does not wait for a whole prompt. 0 reads them in one go."
+   "hint": "Normally a branch reads only while the live conversation is quiet. A very long live answer would hold it up for as long as it lasts; with this it goes on slowly."
+  },
+  "reply_most": {
+   "label": "Longest answer when a request names none (tokens; 0: no limit)",
+   "type": "integer",
+   "when": "runtime",
+   "hint": "Without a limit an answer may fill the whole context, which is what long work needs."
+  },
+  "read_aside": {
+   "label": "Reading for tasks steps aside while the live conversation answers",
+   "type": "boolean",
+   "when": "runtime",
+   "hint": "An answer in the conversation is not slowed down by a long prompt read beside it; the reading goes on where it was afterwards. Off: both go on at once."
   },
   "fit_keep_s": {
    "label": "How long an estimate's requests-at-once answer is reused (s)",

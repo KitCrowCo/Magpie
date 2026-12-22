@@ -65,7 +65,7 @@ async def events(job, heartbeat: bool = True):
         while True:
             try: ev = await asyncio.wait_for(job.out.get(), HEARTBEAT_S) if heartbeat else await job.out.get()
             except asyncio.TimeoutError:
-                yield {"type": "heartbeat"}
+                yield {"type": "heartbeat", "phase": job.phase, **({"detail": job.record["why_queued"]} if job.phase == "queued" and job.record.get("why_queued") else {})}
                 continue
             if ev is None: return
             yield ev

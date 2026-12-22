@@ -452,6 +452,10 @@ def _ngl_of(plan: dict, meta: dict) -> int:
     ng = int((plan.get("params") or {}).get("ngl") or 0)
     return (L + 1) if ng >= 99 or ng > L else ng
 
+def _reply_most(sv, body: dict) -> dict:
+    """A limit on the answer of a request that names none, when the owner set one (llama.reply_most); without it an answer may fill the context."""
+    return {"n_predict": most} if int(opt(body, "num_predict") or 0) <= 0 and (most := int(settings.get("llama.reply_most", 0) or 0)) > 0 else {}
+
 def _slot_ctx_cap(sv) -> int:
     tot = int((sv.plan.get("params") or {}).get("ctx") or sv.meta.get("ctx") or 0)
     return tot if sv.kv_unified else (tot // max(1, sv.slots))
@@ -586,8 +590,9 @@ class MainServer(Service):
         self.model, self.plan, self.loras, self.session, self.oom_before, self.killed, self.autosave, self.kv_check, self.mmproj, self.most, self.window, self.req_slots, self.req_per_ctx, self.kv_unified, self.batching, self.stream_at, self.slot_toks, self.file_toks, self.asked_at = None, {}, [], "default", -1, set(), None, {}, None, 1, 0, 0, 0, False, False, 0.0, {}, {}, {}   # batching: its slots were chosen for total output; stream_at: when a conversation kept on a numbered slot was last asked for here (live_stream); slot_toks: slot -> the tokens of the prompt last read into it; file_toks: context file -> the tokens it was saved with; asked_at: slot -> when a request last came to it
         self.spec["idle_stop_s"] = 0
         self.why_again = ""   # what the server before this one lacked (misfit), when it was stopped for that
-        self._inter_active = 0
-        self._inter_idle = None
+        self._inter_active, self._inter_idle, self._inter_busy = 0, asyncio.Event(), asyncio.Event()   # how many live answers are under way, and both sides of that to wait for
+        self._inter_idle.set()
+        self._step = asyncio.Lock()   # one branch at a time reads a little beside a long live answer
         self.slot_meta = {}
 
     @property
@@ -783,6 +788,7 @@ class MainServer(Service):
             lm_flags = ["--load-mode", os.getenv("LLAMA_LOAD_MODE", "none")] if feats.get("load_mode") else []
             sps_flags = ["-sps", "0.0"] if (n > 1 and feats.get("sps")) else []
             save_flags = ["--slot-save-path", cache_dir()] if feats.get("slot_save_path") else []
+            if n > 1 and opt(body, "batch_size") in (None, "") and plan["params"].get("ubatch_size"): plan["params"]["batch_size"] = plan["params"]["ubatch_size"]   # with several at once every word of an answer waits for a whole batch of what is read beside it: no longer than the machine takes in one pass, which reads just as fast
             cli_a = optim.cli_args(plan)
             ckpt_n = int(settings.get("llama.ctx_checkpoints", 4) or 4)
             ckpt_flags = ["--ctx-checkpoints", str(ckpt_n)] if (feats.get("ctx_checkpoints") and "--ctx-checkpoints" not in cli_a) else []
@@ -1144,18 +1150,15 @@ class LlamaAdapter(Adapter):
         else:
             pinned_slot = max(0, min(int(req_slot), max(0, sv.slots - 1))) if (req_slot not in (None, "") and int(req_slot) >= 0) else None
         is_interactive = (pinned_slot == 1) or (int(getattr(job, "priority", 0) or 0) >= 1)
-        if getattr(sv, "_inter_idle", None) is None:
-            sv._inter_idle = asyncio.Event()
-            sv._inter_idle.set()
-            sv._inter_active = 0
-        turns = not is_interactive and sv.live_stream and sv.slots > 1 and pinned_slot is not None and job.capability == "chat" and float(settings.get("llama.read_turn_s", 1.0) or 0) > 0 and not any(m.get("images") or isinstance(m.get("content"), list) for m in body.get("messages") or [])
-        if not is_interactive and not turns and getattr(sv, "_inter_active", 0) > 0:
+        turns = not is_interactive and sv.live_stream and sv.slots > 1 and pinned_slot is not None and job.capability == "chat" and settings.get("llama.read_aside", True) and not any(m.get("images") or isinstance(m.get("content"), list) for m in body.get("messages") or [])
+        if not is_interactive and not turns and sv._inter_active > 0:
             # Yield briefly so a live Slot 1 interactive reply finishes without prefill starvation!
             try: await asyncio.wait_for(sv._inter_idle.wait(), timeout=12.0)
             except asyncio.TimeoutError: pass
         if is_interactive:
-            sv._inter_active = getattr(sv, "_inter_active", 0) + 1
+            sv._inter_active += 1
             sv._inter_idle.clear()
+            sv._inter_busy.set()
         clone_from = opt(body, "kv_clone_from")
         sv.asked_at[pinned_slot] = time.time()
         before = sv.slot_toks.get(pinned_slot) if turns else sv.slot_toks.pop(pinned_slot, None)
@@ -1164,7 +1167,7 @@ class LlamaAdapter(Adapter):
             except Exception as e: print(f"[KV] branch clone {clone_from}->{pinned_slot} skipped: {e}", flush=True)
         think_off = "think" in body and (body["think"] is False or str(body["think"]).strip().lower() in ("false", "off", "none", "0", ""))
         req_rb = opt(body, "reasoning_budget")
-        rb_extra = {"reasoning_budget": 0} if think_off else ({"reasoning_budget": int(req_rb)} if req_rb not in (None, "") else {})
+        rb_extra = {"reasoning_budget": 0} if think_off else ({"reasoning_budget": int(req_rb), "reasoning_budget_tokens": int(req_rb)} if req_rb not in (None, "") else {})   # the second name is the one current llama-server reads
         extra, seen = {"cache_prompt": bool(opt(body, "cache_prompt", True)), "timings_per_token": True, **({"id_slot": pinned_slot} if pinned_slot is not None else {}), **rb_extra, **sv.plan.get("payload", {})}, _watch(job, sv, pinned_slot)
         gb, ram = sv.plan.get("est", {}).get("gpu_gb", 0), sv.plan.get("est", {}).get("ram_gb", 0)
         features = sv.plan.get("features", {})
@@ -1172,14 +1175,15 @@ class LlamaAdapter(Adapter):
         optim.mark(sv.plan.get("model"), "pending", gb)
         try:
             if turns:
-                async for _ev_out in self._read_in_turns(job, sv, {**body, "reasoning_effort": effort_for(sv.model, body.get("reasoning_effort")) or (_off_effort(sv.model) if think_off else None)}, rb_extra, pinned_slot): yield _ev_out
+                async for _ev_out in self._read_aside(job, sv, {**body, "reasoning_effort": effort_for(sv.model, body.get("reasoning_effort")) or (_off_effort(sv.model) if think_off else None)}, rb_extra, pinned_slot): yield _ev_out
             async for _ev_out in self._main_stream_inner(job, sv, body, name, session, pinned_slot, extra, seen, gb, ram, stall, think_off):
                 yield _ev_out
         finally:
             if is_interactive:
                 if sv.live_stream and sv.alive(): jobs.spawn(self._remember(job, sv, body, rb_extra, pinned_slot, before))
-                sv._inter_active = max(0, getattr(sv, "_inter_active", 1) - 1)
-                if sv._inter_active == 0 and getattr(sv, "_inter_idle", None) is not None:
+                sv._inter_active = max(0, sv._inter_active - 1)
+                if sv._inter_active == 0:
+                    sv._inter_busy.clear()
                     sv._inter_idle.set()
 
     async def _remember(self, job, sv, body: dict, extra: dict, slot: int, before: list):
@@ -1193,30 +1197,32 @@ class LlamaAdapter(Adapter):
             sv.slot_meta[str(slot)]["miss"] = await _why_missed(sv, before, now, int(sv.slot_meta[str(slot)].get("cache_n") or 0))
         except (httpx.HTTPError, KeyError, ValueError): sv.slot_toks.pop(slot, None)   # only known less: the branch then takes the slot's length as its guide
 
-    async def _read_in_turns(self, job, sv, body: dict, extra: dict, slot: int):
-        """Reads a branch's prompt into its slot piece by piece, stepping aside while the live conversation (Slot 1) answers. llama-server fills each batch in slot order and every word of Slot 1 waits for a whole batch, so one long prompt read in a single go makes the conversation crawl until it is through.
-        A piece is sized to take about llama.read_turn_s here, measured as it goes; the last tokens are left for the request itself, which finds the rest already read. Only a head start: whatever goes wrong here, the request then reads its prompt itself."""
-        turn, size, at, rate = float(settings.get("llama.read_turn_s", 1.0)), 256, 0, 0.0
+    async def _read_aside(self, job, sv, body: dict, extra: dict, slot: int):
+        """Reads a branch's prompt into its slot ahead of the request, stepping aside when the live conversation (Slot 1) has something to answer: every word of an answer waits for a whole batch of whatever is read beside it. The reading goes on where it was as soon as the answer is done, and during a very long one a little every llama.read_wait_s seconds.
+        Only a head start: whatever goes wrong here, the request then reads its prompt itself."""
+        at, more, never = 0, 0, asyncio.Event()   # more: what the slot may hold beyond "at": the batch the server was in when a reading was dropped
         try:
             toks = await _prompt_tokens(sv, body, extra)
-            job.record["prompt_est"] = len(toks)
+            job.record["prompt_est"], end = len(toks), len(toks) - 64   # the last tokens are left for the request itself
+            if len(toks) >= _slot_ctx_cap(sv): return   # it cannot fit: the request is told so at once, instead of after reading a whole window
             at = _held_of(sv, slot, toks)
             sv.slot_toks[slot] = toks
-            while len(toks) - at > size + 64:
-                while getattr(sv, "_inter_active", 0) > 0:
-                    yield {"type": "progress", "phase": "waiting for the live reply", "detail": f"{at} of {len(toks)} tokens read"}
-                    try: await asyncio.wait_for(sv._inter_idle.wait(), timeout=5.0)
+            say = lambda phase: {"type": "progress", "phase": phase, "detail": f"{at} of {len(toks)} tokens read"}
+            while at < end:
+                waited, most = time.time(), float(settings.get("llama.read_wait_s", 60.0))
+                while sv._inter_active > 0 and time.time() - waited < most:
+                    yield say("waiting for the live reply")
+                    try: await asyncio.wait_for(sv._inter_idle.wait(), timeout=min(5.0, most))
                     except asyncio.TimeoutError: pass
-                t0 = time.time()
-                r = await sv.client().post("/completion", json={"prompt": toks[:at + size], "n_predict": 0, "stream": False, "id_slot": slot, "cache_prompt": True})
-                if r.status_code != 200: return
-                read = (r.json().get("timings") or {}).get("prompt_n") or size
-                at, rate = at + size, read / max(time.time() - t0, 0.01)
-                if read >= size / 2: size = max(64, min(4096, int(rate * turn)))   # a piece found in the cache says nothing about the speed
-                else: size = min(4096, size * 4)
-                sv.slot_meta[str(slot)] = {**(sv.slot_meta.get(str(slot)) or {}), "n_tokens": at, "updated": round(time.time(), 1)}
-                yield {"type": "progress", "phase": "prefilling", "detail": f"{at} of {len(toks)} tokens read"}
-        except (httpx.HTTPError, KeyError, ValueError) as e: print(f"[LLAMA] {job.model}: reading in turns stopped at {at} tokens ({type(e).__name__}: {e}); the request reads the rest itself", flush=True)
+                beside, was = sv._inter_active > 0, at
+                async with sv._step if beside else contextlib.nullcontext():
+                    async for n in _reading(sv, slot, toks[:min(end, at + more + 512)] if beside else toks[:end], never if beside else sv._inter_busy):
+                        at = max(at, n)
+                        sv.slot_meta[str(slot)] = {**(sv.slot_meta.get(str(slot)) or {}), "n_tokens": at, "updated": round(time.time(), 1)}
+                        yield say("prefilling")
+                more = 0 if beside else int((sv.plan.get("params") or {}).get("batch_size") or 1024)   # a prompt shorter than what is held would send a hybrid model back to an earlier state
+                if at == was and not sv._inter_active: return   # a server that does not say how far it is has read it all
+        except (httpx.HTTPError, KeyError, ValueError) as e: print(f"[LLAMA] {job.model}: reading ahead stopped at {at} tokens ({type(e).__name__}: {e}); the request reads the rest itself", flush=True)
 
     async def _main_stream_inner(self, job, sv, body, name, session, pinned_slot, extra, seen, gb, ram, stall, think_off):
         for attempt in range(7):
@@ -1226,7 +1232,7 @@ class LlamaAdapter(Adapter):
                     sv.slot_meta[str(pinned_slot)] = {**(sv.slot_meta.get(str(pinned_slot)) or {}), "state": "reading", "n_ctx": _slot_ctx_cap(sv), "updated": round(time.time(), 1)}
                 sent = effort_for(sv.model, body.get("reasoning_effort")) or (_off_effort(sv.model) if think_off else None)
                 spec = {**CHAT, "stop_repeats": int(settings.get("llama.stop_repeats", 600) or 0), **({"think": None, "effort_field": None} if facts(name).get("kwargs") is False else {})}
-                req_extra = {**extra, **({"reasoning_effort": sent} if (think_off and sent) else {})}
+                req_extra = {**extra, **({"reasoning_effort": sent} if (think_off and sent) else {}), **_reply_most(sv, body)}
                 gen = oai.chat_events(sv.client(), {**body, "reasoning_effort": sent}, spec, req_extra, stall, on_raw=seen) if job.capability in ("chat", "vision") else _generate_events(sv, body, req_extra, stall, seen)
                 est_prompt_tok = max(64, len(json.dumps(body.get("messages") or body.get("prompt") or "", default=str)) // 4)
                 job.record["prompt_est"] = est_prompt_tok
@@ -1426,6 +1432,29 @@ async def _tokens_of(sv, text: str, start: bool = True) -> list:
     r = await sv.client().post("/tokenize", json={"content": text, "add_special": start, "parse_special": True})
     toks = r.json()["tokens"]
     return toks[1:] if start and len(toks) >= 2 and toks[0] == toks[1] else toks
+
+async def _reading(sv, slot: int, toks: list, halt: asyncio.Event):
+    """Has a slot read these tokens, in one request, and gives how many it holds as the server goes. When halt is set the request is dropped: the server ends the batch at hand and keeps what it has read, so asking again goes on from there.
+    Never in small pieces: each request costs passes of its own (checkpoints near its end, its turn behind the other slots) whatever its length, so sizing pieces by the time they take makes them smaller and smaller until nothing moves."""
+    async with sv.client().stream("POST", "/completion", json={"prompt": toks, "n_predict": 0, "stream": True, "return_progress": True, "id_slot": slot, "cache_prompt": True}) as r:
+        if r.status_code != 200: raise ValueError((await r.aread()).decode(errors="replace")[:300])
+        lines, stop = r.aiter_lines().__aiter__(), asyncio.ensure_future(halt.wait())
+        try:
+            while True:
+                line = asyncio.ensure_future(lines.__anext__())
+                await asyncio.wait({line, stop}, return_when=asyncio.FIRST_COMPLETED)
+                if not line.done():
+                    line.cancel()
+                    await asyncio.wait({line})
+                    return
+                try: got = line.result()
+                except StopAsyncIteration: return
+                if not got.startswith("data: {"): continue
+                d = json.loads(got[6:])
+                if d.get("error"): raise ValueError(str(d["error"])[:300])
+                if p := d.get("prompt_progress"): yield int(p["processed"])
+                elif d.get("stop"): yield len(toks)
+        finally: stop.cancel()
 
 async def _probe_slot_liveness(sv: MainServer, pinned_slot=None) -> dict:
     """Actively probes llama-server GET /slots to distinguish legitimate slow prefill/decode from a wedged or orphaned request."""
@@ -1627,19 +1656,18 @@ async def _core_finalize(body: dict, seen: dict) -> dict:
                 print(f"[KV] the exact prefix could not be asked for ({type(e).__name__}: {e}); reading it as a short chat request", flush=True)
             if toks:
                 seen["of"], at = len(toks), _held_of(sv, sl, toks)
-                read = lambda n: sv.client().post("/completion", json={"prompt": toks[:n], "n_predict": 0, "stream": False, "id_slot": sl, "cache_prompt": True})
-                late = lambda: sv.asked_at.get(sl, 0) > t_vis or (body.get("yield") and getattr(sv, "_inter_active", 0))   # going on after an answer on this slot would cut off what it read and wrote
+                late = lambda: sv.asked_at.get(sl, 0) > t_vis or (body.get("yield") and sv._inter_active)   # going on after an answer on this slot would cut off what it read and wrote
                 gave_way = {"saved": False, "gave_way": True, "slot": sl, "file": fn, "reason": "a live answer came first; it reads the conversation itself"}
-                size = 256
                 sv.slot_toks.pop(sl, None)
-                while seen["of"] - at > size + 64:   # in pieces, so how far it is can be shown; each finds the ones before it already read
+                while at < len(toks) or not seen["read"]:
+                    was = at
+                    async for n in _reading(sv, sl, toks, sv._inter_busy):
+                        at = max(at, n)
+                        seen["read"], sv.slot_toks[sl] = at, toks[:at]
                     if late(): return gave_way
-                    at, t0 = at + size, time.time()
-                    if (await read(at)).status_code != 200: break
-                    seen["read"], sv.slot_toks[sl] = at, toks[:at]
-                    size = max(64, min(2048, int(size / max(time.time() - t0, 0.01) * float(settings.get("llama.read_turn_s", 1.0)))))   # about as long as an answer may be kept waiting
+                    if at == was: break
                 if late(): return gave_way
-                if (await read(len(toks))).status_code == 200:
+                if at >= len(toks):
                     seen["read"], sv.slot_toks[sl] = len(toks), toks
                     saved = await ring_save(sv, "core", slot=sl, filename=fn, expect=len(toks))
                     if saved.get("gave_way"): return {**saved, "slot": sl, "file": fn}

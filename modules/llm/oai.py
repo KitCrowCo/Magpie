@@ -124,7 +124,7 @@ async def chat_events(client: httpx.AsyncClient, body: dict, spec: dict, extra: 
     t0, chunks, finish, timings, usage, parser, calls = time.time(), 0, None, {}, {}, StreamThinkParser(), {}
     strip_lead = "think" in body and not think_on(body["think"])   # thinking off: the template's empty think block leaves only whitespace before the reply - dropped until the first visible character
     text_tools = tooltext.Parser() if body.get("tools") and spec.get("tools", "native") == "text" else None
-    full, least, looked, came = {"content": "", "reasoning": ""}, int(spec.get("stop_repeats") or 0), 0, lines(client, spec.get("path", "/v1/chat/completions"), payload(body, spec, extra), stall)
+    full, least, looked, told, came = {"content": "", "reasoning": "", "call": ""}, int(spec.get("stop_repeats") or 0), 0, 0.0, lines(client, spec.get("path", "/v1/chat/completions"), payload(body, spec, extra), stall)
     async for line in came:
         if on_raw: on_raw(line)
         if not line.startswith("data: "): continue
@@ -141,13 +141,17 @@ async def chat_events(client: httpx.AsyncClient, body: dict, spec: dict, extra: 
             slot["id"] = slot["id"] or tc.get("id")
             n, a = (tc.get("function") or {}).get("name") or "", (tc.get("function") or {}).get("arguments")
             slot["function"]["name"] += n if n != slot["function"]["name"] else ""
-            slot["function"]["arguments"] += a if isinstance(a, str) else json.dumps(a) if a else ""
+            slot["function"]["arguments"] += (piece := a if isinstance(a, str) else json.dumps(a) if a else "")
+            full["call"] += piece
+            if time.time() - told > 1.0:   # a call is given whole at the end: until then its length shows that work goes on
+                told = time.time()
+                yield {"type": "progress", "phase": "writing a call", "detail": f"""{slot["function"]["name"]}, {len(slot["function"]["arguments"])} characters"""}
         raw_r, raw_c = delta.get("reasoning_content") or "", delta.get("content") or ""
         full["content"] += raw_c
         full["reasoning"] += raw_r
-        if least and (n := len(full["content"]) + len(full["reasoning"])) - looked > 200:
+        if least and (n := sum(map(len, full.values()))) - looked > 200:
             looked = n
-            if goes_round(full["content" if raw_c else "reasoning"][-max(3300, least * 2):], least):
+            if goes_round(full["content" if raw_c else "reasoning" if raw_r else "call"][-max(3300, least * 2):], least):
                 finish = "repeating"
                 await came.aclose()   # the engine stops writing when nobody reads
                 break
@@ -168,4 +172,4 @@ async def chat_events(client: httpx.AsyncClient, body: dict, spec: dict, extra: 
     out_calls = from_oai_calls([calls[i] for i in sorted(calls)]) + (text_tools.calls if text_tools else [])
     if out_calls: yield {"type": "tool_calls", "calls": out_calls}
     yield usage_event(timings, usage, time.time() - t0, chunks)
-    yield {"type": "done", "reason": finish or "stop", "_full": full, "_calls": out_calls}
+    yield {"type": "done", "reason": finish or "stop", "_full": {k: full[k] for k in ("content", "reasoning")}, "_calls": out_calls}

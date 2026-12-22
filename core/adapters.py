@@ -48,7 +48,7 @@ class Adapter:
     async def started(self, record: dict = None):
         if self.starting and not self.starting.done():
             if record is not None: record["why_queued"] = "this machine is looking at its hardware first (it has just started)"
-            await asyncio.wait([self.starting])
+            await asyncio.wait([self.starting], timeout=120.0)   # a look at the hardware that hangs must not hold the work back for good
     def knob_auto(self, model: str = "") -> dict: return {}   # {setting name: what "auto" comes to right now}, for knobs the program decides
     def on_cancel(self, job): pass                       # anything beyond closing the connection (an engine's own stop call)
     def on_job_end(self, job): pass
