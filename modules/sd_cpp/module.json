@@ -1,0 +1,532 @@
+{
+  "name": "sd_cpp",
+  "for": [
+    "image"
+  ],
+  "label": "Multi-family images and video via stable-diffusion.cpp (Vulkan/ROCm/CPU, GGUF, no PyTorch): Qwen-Image-2.1 Base & Turbo (RGBA, 4K prose, 10 refs), Ideogram 4.6 Dev (technical), Wan 2.1 FLF2V (start+end animatics)",
+  "provides": [
+    "image_generate",
+    "image_sequence",
+    "text_to_video",
+    "image_to_video",
+    "start_end_to_video"
+  ],
+  "settings": {
+    "adapters.sd_cpp_image.runtime.env.SD_DEFAULT_MODEL": {
+      "when": "runtime",
+      "label": "Default model file",
+      "hint": "Relative path under image_models (empty: first discovered model)."
+    },
+    "adapters.sd_cpp_image.runtime.env.SD_BACKEND_MODE": {
+      "when": "runtime",
+      "type": "choice",
+      "choices": [
+        "server",
+        "cli"
+      ],
+      "label": "Execution backend",
+      "hint": "server keeps sd-server warm in memory (recommended); cli runs sd-cli per job (instant fallback or strict RAM flush)."
+    },
+    "adapters.sd_cpp_image.runtime.env.SD_DEFAULT_OFFLOAD": {
+      "when": "runtime",
+      "type": "choice",
+      "choices": [
+        "clip_cpu",
+        "none",
+        "vae_cpu",
+        "sequential"
+      ],
+      "label": "Default memory saving",
+      "hint": "clip_cpu keeps the 8B encoder on CPU RAM (recommended for 32 GB APU); none keeps all on Vulkan; vae_cpu puts VAE on CPU; sequential uses --offload-to-cpu."
+    },
+    "adapters.sd_cpp_image.runtime.env.SD_DIFFUSION_FA": {
+      "when": "runtime",
+      "type": "choice",
+      "choices": [
+        "1",
+        "0"
+      ],
+      "label": "Diffusion flash attention",
+      "hint": "1 passes --attn-type off,diffusion=flash (recommended on Radeon 780M/890M Vulkan)."
+    },
+    "adapters.sd_cpp_image.runtime.env.SD_VAE_TILING": {
+      "when": "runtime",
+      "type": "choice",
+      "choices": [
+        "1",
+        "0"
+      ],
+      "label": "Default VAE tiling",
+      "hint": "1 enables --vae-tiling to cap peak unified memory."
+    },
+    "adapters.sd_cpp_image.runtime.env.SD_EXTRA_SERVER_ARGS": {
+      "when": "runtime",
+      "label": "Extra sd-server / sd-cli flags",
+      "hint": "Optional space-separated flags appended to sd-server / sd-cli (e.g. --auto-fit on)."
+    },
+    "adapters.sd_cpp_image.idle_stop_s": {
+      "when": "runtime"
+    },
+    "adapters.sd_cpp_image.memory.ram_gb": {
+      "when": "runtime"
+    },
+    "adapters.sd_cpp_image.memory.gpu_gb": {
+      "when": "runtime"
+    },
+    "adapters.sd_cpp_image.memory.model_factor": {
+      "when": "runtime"
+    },
+    "adapters.sd_cpp_image.memory.base_gb": {
+      "when": "runtime"
+    }
+  },
+  "drivers": [
+    {
+      "name": "sd_vulkan",
+      "programs": [
+        "cmake",
+        "c++",
+        "git"
+      ],
+      "system": {
+        "apt-get": [
+          "cmake",
+          "g++",
+          "git",
+          "libvulkan-dev",
+          "glslc",
+          "ffmpeg"
+        ],
+        "dnf": [
+          "cmake",
+          "gcc-c++",
+          "git",
+          "vulkan-loader-devel",
+          "glslc",
+          "ffmpeg"
+        ],
+        "pacman": [
+          "cmake",
+          "gcc",
+          "git",
+          "vulkan-headers",
+          "vulkan-icd-loader",
+          "shaderc",
+          "ffmpeg"
+        ],
+        "brew": [
+          "cmake",
+          "git",
+          "ffmpeg"
+        ]
+      },
+      "options": {
+        "ref": {
+          "default": "master",
+          "hint": "A stable-diffusion.cpp tag or commit; pin a verified commit after testing."
+        }
+      },
+      "install": [
+        {
+          "git": "https://github.com/leejet/stable-diffusion.cpp.git",
+          "to": "stable-diffusion.cpp",
+          "ref": "{opt:ref}"
+        },
+        {
+          "run": [
+            "git",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive"
+          ],
+          "cwd": "{src}/stable-diffusion.cpp"
+        },
+        {
+          "run": [
+            "cmake",
+            "-B",
+            "build",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DSD_VULKAN=ON",
+            "-DSD_BUILD_SERVER=ON"
+          ],
+          "cwd": "{src}/stable-diffusion.cpp"
+        },
+        {
+          "run": [
+            "cmake",
+            "--build",
+            "build",
+            "--config",
+            "Release",
+            "--target",
+            "sd-server",
+            "sd-cli",
+            "-j{jobs}"
+          ],
+          "cwd": "{src}/stable-diffusion.cpp"
+        },
+        {
+          "pip": [
+            "fastapi",
+            "uvicorn",
+            "httpx",
+            "pillow"
+          ]
+        }
+      ],
+      "provides": {
+        "sd_server": "{src}/stable-diffusion.cpp/build/bin/sd-server",
+        "sd_cli": "{src}/stable-diffusion.cpp/build/bin/sd-cli"
+      },
+      "credits": {
+        "project": "stable-diffusion.cpp",
+        "url": "https://github.com/leejet/stable-diffusion.cpp",
+        "license": "MIT"
+      }
+    },
+    {
+      "name": "sd_rocm",
+      "requires": {
+        "needs_kfd": true,
+        "min_ram_gb": 16
+      },
+      "programs": [
+        "cmake",
+        "c++",
+        "git"
+      ],
+      "system": {
+        "apt-get": [
+          "cmake",
+          "g++",
+          "git",
+          "ffmpeg"
+        ]
+      },
+      "options": {
+        "ref": {
+          "default": "master",
+          "hint": "A stable-diffusion.cpp tag or commit."
+        },
+        "gfx": {
+          "default": "{gfx}",
+          "hint": "AMDGPU target, e.g. gfx1150 (890M) or gfx1103 (780M/760M)."
+        }
+      },
+      "install": [
+        {
+          "git": "https://github.com/leejet/stable-diffusion.cpp.git",
+          "to": "stable-diffusion.cpp",
+          "ref": "{opt:ref}"
+        },
+        {
+          "run": [
+            "git",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive"
+          ],
+          "cwd": "{src}/stable-diffusion.cpp"
+        },
+        {
+          "run": [
+            "cmake",
+            "-B",
+            "build",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DSD_HIPBLAS=ON",
+            "-DCMAKE_C_COMPILER=hipcc",
+            "-DCMAKE_CXX_COMPILER=hipcc",
+            "-DAMDGPU_TARGETS={opt:gfx}",
+            "-DSD_BUILD_SERVER=ON"
+          ],
+          "cwd": "{src}/stable-diffusion.cpp"
+        },
+        {
+          "run": [
+            "cmake",
+            "--build",
+            "build",
+            "--config",
+            "Release",
+            "--target",
+            "sd-server",
+            "sd-cli",
+            "-j{jobs}"
+          ],
+          "cwd": "{src}/stable-diffusion.cpp"
+        },
+        {
+          "pip": [
+            "fastapi",
+            "uvicorn",
+            "httpx",
+            "pillow"
+          ]
+        }
+      ],
+      "provides": {
+        "sd_server": "{src}/stable-diffusion.cpp/build/bin/sd-server",
+        "sd_cli": "{src}/stable-diffusion.cpp/build/bin/sd-cli"
+      },
+      "credits": {
+        "project": "stable-diffusion.cpp",
+        "url": "https://github.com/leejet/stable-diffusion.cpp",
+        "license": "MIT"
+      }
+    },
+    {
+      "name": "sd_cpu",
+      "programs": [
+        "cmake",
+        "c++",
+        "git"
+      ],
+      "system": {
+        "apt-get": [
+          "cmake",
+          "g++",
+          "git",
+          "ffmpeg"
+        ],
+        "pkg": [
+          "cmake",
+          "clang",
+          "git",
+          "ffmpeg"
+        ],
+        "brew": [
+          "cmake",
+          "git",
+          "ffmpeg"
+        ]
+      },
+      "options": {
+        "ref": {
+          "default": "master",
+          "hint": "A stable-diffusion.cpp tag or commit."
+        }
+      },
+      "install": [
+        {
+          "git": "https://github.com/leejet/stable-diffusion.cpp.git",
+          "to": "stable-diffusion.cpp",
+          "ref": "{opt:ref}"
+        },
+        {
+          "run": [
+            "git",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive"
+          ],
+          "cwd": "{src}/stable-diffusion.cpp"
+        },
+        {
+          "run": [
+            "cmake",
+            "-B",
+            "build",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DSD_BUILD_SERVER=ON"
+          ],
+          "cwd": "{src}/stable-diffusion.cpp"
+        },
+        {
+          "run": [
+            "cmake",
+            "--build",
+            "build",
+            "--config",
+            "Release",
+            "--target",
+            "sd-server",
+            "sd-cli",
+            "-j{jobs}"
+          ],
+          "cwd": "{src}/stable-diffusion.cpp"
+        },
+        {
+          "pip": [
+            "fastapi",
+            "uvicorn",
+            "httpx",
+            "pillow"
+          ]
+        }
+      ],
+      "provides": {
+        "sd_server": "{src}/stable-diffusion.cpp/build/bin/sd-server",
+        "sd_cli": "{src}/stable-diffusion.cpp/build/bin/sd-cli"
+      },
+      "credits": {
+        "project": "stable-diffusion.cpp",
+        "url": "https://github.com/leejet/stable-diffusion.cpp",
+        "license": "MIT"
+      }
+    }
+  ],
+  "defaults": {
+    "_doc": "Model-agnostic image and video adapter over stable-diffusion.cpp (sd-server + sd-cli). Coexists beside Magpie/modules/image without touching Flux2 PyTorch or CogVideoX.",
+    "adapters": {
+      "sd_cpp_image": {
+        "capabilities": {
+          "image_generate": {
+            "path": "/generate",
+            "rename": {
+              "model": "model_path"
+            }
+          },
+          "image_sequence": {
+            "path": "/generate/sequence",
+            "rename": {
+              "model": "model_path"
+            }
+          },
+          "text_to_video": {
+            "path": "/video",
+            "body_add": {
+              "mode": "text_to_video"
+            }
+          },
+          "image_to_video": {
+            "path": "/video",
+            "body_add": {
+              "mode": "image_to_video"
+            }
+          },
+          "start_end_to_video": {
+            "path": "/video",
+            "body_add": {
+              "mode": "start_end_to_video"
+            }
+          }
+        },
+        "runtime": {
+          "cmd": [
+            "{python}",
+            "-m",
+            "uvicorn",
+            "worker:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "{port}"
+          ],
+          "cwd": "{dir}",
+          "health": "/system/status",
+          "start_timeout_s": 180,
+          "stop_timeout_s": 20,
+          "env": {
+            "SD_SERVER_BIN": "{bin:sd_server}",
+            "SD_CLI_BIN": "{bin:sd_cli}",
+            "IMAGE_DIR": "{loc:image_models}",
+            "TEXT_MODELS_DIR": "{loc:text_models}",
+            "OUTPUT_DIR": "{loc:outputs}",
+            "EMBED_VAULT_DIR": "{loc:vault}",
+            "SD_BACKEND_MODE": "server",
+            "SD_DEFAULT_MODEL": "",
+            "SD_DEFAULT_OFFLOAD": "clip_cpu",
+            "SD_DIFFUSION_FA": "1",
+            "SD_VAE_TILING": "1",
+            "SD_EXTRA_SERVER_ARGS": "",
+            "HF_HUB_OFFLINE": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1"
+          }
+        },
+        "memory": {
+          "ram_gb": 16,
+          "gpu_gb": 10,
+          "model_factor": 1.15,
+          "base_gb": 3.5
+        },
+        "idle_stop_s": 1800,
+        "cancel": {
+          "path": "/system/stop"
+        },
+        "models": [
+          {
+            "call": "modules.sd_cpp.listing:models"
+          },
+          {
+            "call": "modules.sd_cpp.listing:loras"
+          }
+        ],
+        "info": {
+          "image_status": {
+            "path": "/system/status",
+            "stopped": {
+              "status": "stopped",
+              "backend": "sd_cpp",
+              "loaded_model": null
+            }
+          },
+          "image_progress": {
+            "path": "/system/progress",
+            "stopped": {
+              "busy": false,
+              "step": 0,
+              "total": 0,
+              "stage": "idle"
+            }
+          },
+          "sd_status": {
+            "path": "/system/status",
+            "stopped": {
+              "status": "stopped",
+              "backend": "sd_cpp",
+              "loaded_model": null
+            }
+          },
+          "sd_progress": {
+            "path": "/system/progress",
+            "stopped": {
+              "busy": false,
+              "step": 0,
+              "total": 0,
+              "stage": "idle"
+            }
+          },
+          "sd_recipes": {
+            "path": "/recipes",
+            "stopped": {
+              "recipes": []
+            }
+          }
+        },
+        "actions": {
+          "image_load": {
+            "path": "/system/load",
+            "starts": true
+          },
+          "image_unload": {
+            "path": "/system/unload"
+          },
+          "image_stop": {
+            "path": "/system/stop"
+          },
+          "image_clear_error": {
+            "path": "/system/clear_error"
+          },
+          "sd_load": {
+            "path": "/system/load",
+            "starts": true
+          },
+          "sd_unload": {
+            "path": "/system/unload"
+          },
+          "sd_stop": {
+            "path": "/system/stop"
+          },
+          "sd_clear_error": {
+            "path": "/system/clear_error"
+          }
+        }
+      }
+    }
+  }
+}

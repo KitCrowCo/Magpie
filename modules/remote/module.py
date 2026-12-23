@@ -10,7 +10,7 @@ TLS = httpx.create_ssl_context()   # one for every client: reading the certifica
 LISTS: dict = {}   # source -> {"t", "models": [...], "error"}
 
 def _sources() -> dict: return {n: s for n, s in (settings.get("remote.sources", {}) or {}).items() if isinstance(s, dict) and s.get("url") and s.get("enabled", True)}
-def _headers(src: dict) -> dict: return {"Authorization": f"""Bearer {src["key"]}"""} if src.get("key") else {}
+def _headers(src: dict) -> dict: return {"X-Magpie-From": settings.NODE_ID, **({"Authorization": f"""Bearer {src["key"]}"""} if src.get("key") else {})}   # this node's name, so a peer can tell its work from other nodes'
 def _split(model: str) -> tuple: return tuple(model.split("/", 1)) if "/" in model else ("", model)
 
 def _caps(m: dict) -> list:
@@ -24,14 +24,14 @@ async def _read(name: str, src: dict):
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0), trust_env=False, verify=TLS) as c: r = await c.get(f"""{src["url"].rstrip("/")}/api/tags?capability=*""", headers=_headers(src))
         r.raise_for_status()
-        LISTS[name] = {**LISTS.get(name, {}), "t": time.time(), "url": src["url"], "error": "", "models": [{"name": f"""{name}/{m["name"]}""", "capabilities": _caps(m), "size": m.get("size", 0), "format": (m.get("details") or {}).get("format", ""), "source": name, **({"slots": m.get("slots_open") or m["slots"]} if m.get("slots") else {})} for m in r.json().get("models", []) if m.get("adapter") != "remote"]}   # a peer's own remote models are left out: two nodes naming each other would otherwise list each other's lists without end
+        LISTS[name] = {**LISTS.get(name, {}), "t": time.time(), "url": src["url"], "error": "", "models": [{"name": f"""{name}/{m["name"]}""", "capabilities": _caps(m), "size": m.get("size", 0), "format": (m.get("details") or {}).get("format", ""), "source": name, **({"slots": m.get("slots_open") or m["slots"]} if m.get("slots") else {})} for m in r.json().get("models", []) if m.get("adapter") != "remote" and _caps(m) != ["lora"]]}   # an adapter is used where its file is, and a peer's own remote models are left out: two nodes naming each other would otherwise list each other's lists without end
     except (httpx.HTTPError, ValueError) as e: LISTS[name] = {**LISTS.get(name, {"models": []}), "t": time.time(), "url": src["url"], "error": f"{type(e).__name__}: {e}"}
 
 async def _state(name: str, src: dict):
-    """What a source holds loaded and which server it is, as it says: Ollama's /api/ps (each model's size, the part on its GPU, context, kept until) and /api/version. A source that has neither (another Magpie's compat port) keeps an empty state."""
+    """What a source holds loaded and which server it is, as it says: Ollama's /api/ps (each model's size, the part on its GPU, context, kept until) and /api/version. A Magpie also says what others have there now ("others", for the pools). A source that has neither keeps an empty state."""
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0), trust_env=False, verify=TLS) as c: ps, ver = await asyncio.gather(c.get(f"""{src["url"].rstrip("/")}/api/ps""", headers=_headers(src)), c.get(f"""{src["url"].rstrip("/")}/api/version""", headers=_headers(src)))
-        LISTS.setdefault(name, {"models": []}).update(state_t=time.time(), state_error="", version=ver.json().get("version", "") if ver.status_code == 200 else "", loaded=[{"name": m.get("name"), "size": m.get("size", 0), "vram": m.get("size_vram", 0), "context": m.get("context_length"), "until": m.get("expires_at", ""), "params": (m.get("details") or {}).get("parameter_size", ""), "quant": (m.get("details") or {}).get("quantization_level", "")} for m in (ps.json().get("models") or [])] if ps.status_code == 200 else [])
+        LISTS.setdefault(name, {"models": []}).update(state_t=time.time(), state_error="", others=(ps.json().get("others") or {}) if ps.status_code == 200 else {}, version=ver.json().get("version", "") if ver.status_code == 200 else "", loaded=[{"name": m.get("name"), "size": m.get("size", 0), "vram": m.get("size_vram", 0), "context": m.get("context_length"), "until": m.get("expires_at", ""), "params": (m.get("details") or {}).get("parameter_size", ""), "quant": (m.get("details") or {}).get("quantization_level", "")} for m in (ps.json().get("models") or [])] if ps.status_code == 200 else [])
     except (httpx.HTTPError, ValueError) as e: LISTS.setdefault(name, {"models": []}).update(state_t=time.time(), state_error=f"{type(e).__name__}: {e}")
 
 async def _refresher():
@@ -49,7 +49,7 @@ class Remote(Adapter):
     owner = "remote"
     def models(self) -> list: return [m for v in LISTS.values() for m in v.get("models", [])]
     def needs_service(self, job) -> bool: return False   # nothing runs here: the source does the work
-    def status(self) -> dict: return {n: {"url": v.get("url", ""), "models": len(v.get("models", [])), "error": v.get("error", "") or v.get("state_error", ""), "read_s_ago": round(time.time() - v["t"]) if v.get("t") else None, "version": v.get("version", ""), "loaded": v.get("loaded", []), "state_s_ago": round(time.time() - v["state_t"]) if v.get("state_t") else None, "working": sum(1 for j in jobs.view() if j.get("adapter") == "remote" and str(j.get("model") or "").startswith(f"{n}/"))} for n, v in LISTS.items()}   # working: requests this node has sent there now (others that reach it straight are not seen)
+    def status(self) -> dict: return {n: {"url": v.get("url", ""), "models": len(v.get("models", [])), "error": v.get("error", "") or v.get("state_error", ""), "read_s_ago": round(time.time() - v["t"]) if v.get("t") else None, "version": v.get("version", ""), "loaded": v.get("loaded", []), "others": v.get("others", {}), "state_s_ago": round(time.time() - v["state_t"]) if v.get("state_t") else None, "working": sum(1 for j in jobs.view() if j.get("adapter") == "remote" and str(j.get("model") or "").startswith(f"{n}/"))} for n, v in LISTS.items()}   # working: requests this node has sent there now (others that reach it straight are not seen)
 
     async def run(self, job, service):
         name, model = _split(job.body.get("model") or job.model or "")

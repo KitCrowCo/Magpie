@@ -28,6 +28,24 @@ def wanted(model: str) -> int: return max((int(c.get("slots") or 0) for p in _po
 def background(model: str) -> bool: return any(p.get("class") == "background" and not c.get("source") and c["model"] == model for p in _pools().values() for c in _live(p))   # whether a background pool here lists this model of this node
 def load(model: str) -> int: return sum(1 for j in jobs.JOBS.values() if j.model == model)   # requests here for that model, waiting or running
 
+def _own(model: str) -> int: return sum(1 for j in jobs.JOBS.values() if j.model == model and "pool_of" in j.record)   # given to it by a pool here
+
+def elsewhere(asker: str) -> dict:
+    """What each model here has to do besides the asker's requests, live ones left out (they have places of their own or go first): {model: {"direct", "nodes"}}."""
+    out = {}
+    for j in jobs.JOBS.values():
+        if j.priority > 0 or not j.model or (asker and j.record.get("from") == asker): continue
+        at = out.setdefault(j.model, {"direct": 0, "nodes": 0})
+        at["nodes" if j.record.get("from") else "direct"] += 1
+    return out
+
+def others(c: dict) -> dict:
+    """What others have a member do now: {"direct", "nodes"}. For this node counted, for another as it last said (remote.state_s)."""
+    from core import modules
+    if c.get("source"): return ((modules.ADAPTERS["remote"].status().get(c["source"]) or {}).get("others") or {}).get(c["model"]) or {"direct": 0, "nodes": 0} if "remote" in modules.ADAPTERS else {"direct": 0, "nodes": 0}
+    theirs = [j for j in jobs.JOBS.values() if j.model == c["model"] and "pool_of" not in j.record]
+    return {"direct": sum(1 for j in theirs if not j.record.get("from")), "nodes": sum(1 for j in theirs if j.record.get("from"))}
+
 def pick(name: str, capability: str = "") -> dict:
     """Where one request of capability would go now, for a plan or a question (the work itself is handed out by PoolAdapter): {"model": of the candidates that do it, the one where it would finish first (ties: the first listed), "priority": the pool's class}."""
     p, have = _pools().get(name), _listing()
@@ -58,13 +76,17 @@ WAITING: dict = {}   # pool name -> [{"job", "fut", "tried"}], requests no membe
 def _origin(job) -> str: return str(job.record.get("asked_as") or job.key or "")   # who sent it (a knowledge group's standing name), so senders take turns
 
 def _place(name: str, capability: str, tried: set) -> str:
-    """The member to give one request to now, "" when none has a free place. Of those free, the one that has been quickest lately; a member this request already failed on, one resting after failures and one whose machine is away are passed over while another remains."""
+    """The member to give one request to now, "" when none has a free place. Several nodes may hold pools over the same machines: what the others have there counts, and where they fill it this node still keeps one request in its line, so neither piles up work there nor waits for ever. Of those free, the one where it would be done first (how long it took lately, times the rounds before its turn); a member this request already failed on, one resting after failures and one whose machine is away are passed over while another remains."""
     p, have = _pools().get(name) or {}, _listing()
     able = _able(p, capability, have)
     if not able: raise KeyError(f"""pool {name!r} has no member that does {capability} as this node lists them now""")
     good = [c for c in able if not failing(routed(c)) and not _away(c)] or [c for c in able if not _away(c)] or able
     fresh = [c for c in good if routed(c) not in tried] or [c for c in able if routed(c) not in tried and not _away(c)] or good
-    free = [(took_s(routed(c), capability), i, routed(c)) for i, c in enumerate(fresh) if load(routed(c)) < slots(c, have)]
+    free = []
+    for i, c in enumerate(fresh):
+        m, n, o = routed(c), slots(c, have), others(c)
+        all_ = load(m) + (o["direct"] + o["nodes"] if c.get("source") else 0)
+        if all_ < n or (not _own(m) and o["nodes"] and o["direct"] < n): free.append((took_s(m, capability) * (all_ // n + 1), i, m))
     return min(free)[2] if free else ""
 
 def feed(name: str):
@@ -169,4 +191,4 @@ def listed(models: list, capability: str = "") -> list:
 def view() -> dict:
     """Each pool as it stands: its class, the portal's version of it, and per candidate what it does, its slots (and why not more, when its machine worked them out), how long a request has taken there lately, and the requests here for it now."""
     have = _listing()
-    return {n: {"class": p.get("class", "normal"), "portal": p.get("portal", ""), "tags": p.get("tags") or [], "advertised": advertised(n, "chat") or advertised(n), "waiting": len(WAITING.get(n) or []), "candidates": [{"model": routed(c), "does": sorted(_caps(c, have)), "slots": slots(c, have), "auto": not c.get("slots"), "resting": failing(routed(c)) or ("its machine does not answer" if _away(c) else ""), "why": have.get(routed(c), {}).get("slots_why", ""), "running": have.get(routed(c), {}).get("running"), "took_s": round(took_s(routed(c), "chat") or took_s(routed(c)), 1), "here": load(routed(c)), "enabled": c.get("enabled", True)} for c in p.get("candidates", [])]} for n, p in _pools().items()}
+    return {n: {"class": p.get("class", "normal"), "portal": p.get("portal", ""), "tags": p.get("tags") or [], "advertised": advertised(n, "chat") or advertised(n), "waiting": len(WAITING.get(n) or []), "candidates": [{"model": routed(c), "does": sorted(_caps(c, have)), "slots": slots(c, have), "auto": not c.get("slots"), "resting": failing(routed(c)) or ("its machine does not answer" if _away(c) else ""), "why": have.get(routed(c), {}).get("slots_why", ""), "running": have.get(routed(c), {}).get("running"), "took_s": round(took_s(routed(c), "chat") or took_s(routed(c)), 1), "here": load(routed(c)) - (0 if c.get("source") else others(c)["nodes"]), "others": others(c)["nodes"] + (others(c)["direct"] if c.get("source") else 0), "enabled": c.get("enabled", True)} for c in p.get("candidates", [])]} for n, p in _pools().items()}

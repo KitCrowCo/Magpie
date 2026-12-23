@@ -56,6 +56,7 @@ def make_job(request: Request, capability: str, body: dict, adapter: str = ""):
         raise HTTPException(status_code=404, detail=f"no model {model!r} for {capability} on this node (see /models)" if able else f"this node has nothing active that does {capability} (see /modules)")
     job = jobs.Job(capability, a, body, rid=request.headers.get("x-request-id", ""), model=model, session=str(_opt(body, "cache_session") or "default"), priority=int(_opt(body, "priority", 0) or 0), key=request.state.key.get("name", ""))
     if asked_as != model: job.record["asked_as"] = asked_as   # the standing name it was asked under: whose work it is
+    if sender := request.headers.get("x-magpie-from", "")[:80]: job.record["from"] = sender   # another node passing work on: whose, so each can be told what the others have here (/api/ps)
     job.record["passive"] = request.headers.get("x-passive-learning", os.getenv("PASSIVE_LEARNING_DEFAULT", "false")).lower() == "true"
     return job
 
@@ -478,22 +479,32 @@ async def model_rename(request):
 
 # --- A program's status and its own controls, by what they are rather than which program ---
 
-def _holder(kind: str, name: str):
-    a = next((a for a in modules.ADAPTERS.values() if name in (a.spec.get(kind) or {})), None)
+def _holder(kind: str, name: str, adapter: str = "", model: str = ""):
+    cands = [a for a in modules.ADAPTERS.values() if name in (a.spec.get(kind) or {})]
+    if adapter: cands = [a for a in cands if a.name == adapter] or cands
+    if model and len(cands) > 1:
+        tag = lambda n: n if ":" in n else f"{n}:latest"
+        hit = next((m for m in modules.models() if tag(m["name"]) == tag(model) and any(a.name == m.get("adapter") for a in cands)), None)
+        if hit: cands = [a for a in cands if a.name == hit["adapter"]] or cands
+    a = next((x for x in cands if getattr(x, "service", None) and x.service.ready()), cands[0] if cands else None)
     if not a: raise HTTPException(status_code=404, detail=f"nothing active here offers {name}")
     return a
 
 @router.get("/info/{name}")
 async def info(request, name: str):
     """Never starts anything. A dict answer also names the program that gave it ("_program"), so the portal can tie what it lists (voices) to that program's assets."""
-    got = await (a := _holder("info", name)).info(name)
+    adapter = request.query_params.get("adapter") or request.query_params.get("program") or ""
+    model = request.query_params.get("model") or request.query_params.get("model_path") or ""
+    got = await (a := _holder("info", name, adapter=adapter, model=model)).info(name)
     return {**got, "_program": a.name} if isinstance(got, dict) else got
 
 @router.post("/act/{name}", scope="infer")
 async def act(request, name: str):
-    a = _holder("actions", name)
-    c = a.spec["actions"][name]
     params = {**request.query_params, **(await json_body(request))}
+    adapter = str(params.get("adapter") or params.get("program") or "")
+    model = str(params.get("model") or params.get("model_path") or "")
+    a = _holder("actions", name, adapter=adapter, model=model)
+    c = a.spec["actions"][name]
     if a.service.ready(): return (await a.service.client().request(c.get("method", "POST"), c["path"], params=params, timeout=600.0)).json()
     if not c.get("starts"): return {"status": "stopped"}
     out = await collect(jobs.submit(jobs.Job(f"_act:{name}", a, {"_query": params}, key=request.state.key.get("name", ""))))

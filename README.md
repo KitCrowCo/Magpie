@@ -15,6 +15,7 @@ The programs it runs (llama.cpp, colibri, Kokoro...) are the means available tod
 ./install.sh --plan              # report only; install later, from here or from a portal
 ./install.sh --allow-system      # may install system packages (build tools, drivers). Termux and containers may already
 ./run.sh
+sh phone_limits.sh check          # on a phone: whether Android will end its programs, and how to stop that
 ```
 
 The kernel needs three pure-Python packages. Each module has drivers, ways of running it, best first; the node picks the first this machine allows and puts what it needs in an environment of its own, so nothing one module needs can break another. A program already on the machine counts as a driver that needs nothing.

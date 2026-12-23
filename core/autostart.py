@@ -59,7 +59,7 @@ def on() -> list:
     if _theirs(p): raise SystemExit(f"{p} belongs to another Magpie folder; turn it off there first (magpie.py autostart off), or edit it by hand.")
     p.parent.mkdir(parents=True, exist_ok=True)
     if k == "termux":
-        p.write_text(f"""#!/data/data/com.termux/files/usr/bin/sh\nexec "{HERE}/run.sh"\n""")
+        p.write_text(f"""#!/data/data/com.termux/files/usr/bin/sh\nexec sh "{HERE}/run.sh"\n""")
         p.chmod(0o755)
         return [f"Wrote {p}. It runs at boot once the Termux:Boot app (F-Droid) is installed and opened once. Start it now with ./run.sh."]
     p.write_text(_unit())

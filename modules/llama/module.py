@@ -71,8 +71,10 @@ def extract_session(body): return re.sub(r"[^A-Za-z0-9_-]", "_", str(opt(body, "
 def extract_loras(body): return [os.path.basename(str(p)) for p in _names(opt(body, "lora_paths")) if str(p).strip()]
 def _lora_file(name: str) -> str: return next((f for f in (name, f"{name}.gguf") if os.path.isfile(os.path.join(lora_dir(), f))), "")
 def held_loras(body) -> tuple:
+    """(the adapters a request asks for that are here, those that are not). (None, []): it names none, so it takes the model as it is loaded; "none" asks for the model without any."""
     asked = extract_loras(body)
-    return [f for f in map(_lora_file, asked) if f], [n for n in asked if not _lora_file(n)]
+    if not asked: return None, []
+    return [f for f in map(_lora_file, asked) if f], [n for n in asked if n != "none" and not _lora_file(n)]
 
 def _names(v) -> list:
     if isinstance(v, str): return (json.loads(v) if v.strip().startswith("[") else [v]) if v.strip() else []
@@ -331,7 +333,12 @@ def _model_entry(m: dict) -> dict:
         print(f"[LLAMA] skipping unreadable metadata for {m.get('name')}: {type(e).__name__}: {e}", flush=True)
         return {"name": m["name"], "model": m["name"], "size": m.get("size", 0), "source": m.get("source", "local"), "capabilities": ["chat", "generate", "decide"], "format": "gguf", "mtime": m.get("mtime", 0), "error": f"{type(e).__name__}: {e}"}
 
-def standby() -> list: return [_model_entry(m) for m in scan_models()]
+def _lora_entries() -> list:
+    """The adapters in the loras folder, each offered by its file name: what an identity or a request names under lora_paths."""
+    d = Path(lora_dir())
+    return [{"name": f.name, "capabilities": ["lora"], "size": f.stat().st_size, "mtime": f.stat().st_mtime, "format": "gguf"} for f in sorted(d.glob("*.gguf"))] if d.is_dir() else []
+
+def standby() -> list: return [_model_entry(m) for m in scan_models()] + _lora_entries()
 
 def _oom_kills() -> int:
     tot, found = 0, False
@@ -353,8 +360,9 @@ def classify_exit(tail: list, returncode: int = 0, oom_killed: bool = False) -> 
     if any(k in t for k in ("out of memory", "failed to allocate", "unable to allocate", "std::bad_alloc", "alloc_buffer", "outofdevicememory", "out_of_device_memory", "erroroutofhostmemory", "radv/amdgpu: failed", "erroroutofdevicememory", "not enough memory", "vulkan0: failed to allocate")): return "memory"
     if any(k in t for k in ("rocm error", "invalid device function", "hiperror", "illegal memory access", "hsa_status", "gpu hang", "hw exception", "devicelost", "device_lost", "device lost")): return "gpu_fault"
     if "unknown model architecture" in t or "unknown architecture" in t: return "unsupported"
+    if returncode in (-9, 137) and hardware.facts()["phone"]: return "android"
     return {-9: "killed", 137: "killed", -15: "stopped", 143: "stopped", -11: "crashed", 139: "crashed", -6: "aborted", 134: "aborted", -4: "illegal_instruction", 132: "illegal_instruction"}.get(returncode, "unknown")
-EXIT_HINT = {"node_stopping": "the node was shutting down (a restart or an update) and stopped it while it loaded - not a fault of the model; it loads again when next asked", "killed": "killed from outside (SIGKILL) without an out-of-memory record: the node stopping it, a person, or a supervisor", "unsupported": "this llama.cpp build does not know the model's architecture: Update its programs (Settings > Machines) brings llama.cpp to its newest; some new models need a build that is not merged yet", "crashed": "llama-server crashed (segmentation fault) without saying why: often a model this build reads wrongly, or the GPU driver", "aborted": "llama-server stopped itself (an assertion): the lines before it usually name the check", "illegal_instruction": "the build uses processor instructions this machine lacks: install again on this machine", "gpu_fault": "the GPU reset or refused the work (Vulkan device lost, a ROCm fault): on an APU usually GPU-side memory over what the kernel lets it map (GTT / TTM limit), one GPU job running past the driver's timeout, or an old Mesa or kernel. This plan is marked as faulting and the next load plans around it. Asio > Resources > What is available, measured shows the machine's GPU memory set aside and shared"}
+EXIT_HINT = {"android": "Android ended it: since version 12 it stops programs that work hard while Termux is not on the screen. In Termux, in Magpie's folder: sh phone_limits.sh check - it says how to allow it on this phone", "node_stopping": "the node was shutting down (a restart or an update) and stopped it while it loaded - not a fault of the model; it loads again when next asked", "killed": "killed from outside (SIGKILL) without an out-of-memory record: the node stopping it, a person, or a supervisor", "unsupported": "this llama.cpp build does not know the model's architecture: Update its programs (Settings > Machines) brings llama.cpp to its newest; some new models need a build that is not merged yet", "crashed": "llama-server crashed (segmentation fault) without saying why: often a model this build reads wrongly, or the GPU driver", "aborted": "llama-server stopped itself (an assertion): the lines before it usually name the check", "illegal_instruction": "the build uses processor instructions this machine lacks: install again on this machine", "gpu_fault": "the GPU reset or refused the work (Vulkan device lost, a ROCm fault): on an APU usually GPU-side memory over what the kernel lets it map (GTT / TTM limit), one GPU job running past the driver's timeout, or an old Mesa or kernel. This plan is marked as faulting and the next load plans around it. Asio > Resources > What is available, measured shows the machine's GPU memory set aside and shared"}
 
 async def _settle(most_s: float = 30.0) -> float:
     a, t0 = hardware.mem_avail_gb(), time.time()
@@ -733,7 +741,7 @@ class MainServer(Service):
     def misfit(self, model: dict, body: dict, is_warm: bool = False) -> str:
         """What the running server lacks for a request, in words; "" when it holds this exact model, LoRAs and mmproj with enough slots and context per slot. A request that only plans differently is not turned away: that would close the server under the streams it serves."""
         if not self.model or self.model["path"] != model["path"]: return "another model"
-        if set(self.loras) != set(held_loras(body)[0]): return f"""LoRAs {", ".join(self.loras) or "none"} -> {", ".join(held_loras(body)[0]) or "none"}"""
+        if (want := held_loras(body)[0]) is not None and set(self.loras) != set(want): return f"""LoRAs {", ".join(self.loras) or "none"} -> {", ".join(want) or "none"}"""
         if self.mmproj != _proj_used(model): return "another projector"
         if self.live_stream and not is_warm and str(opt(body, "id_slot")) != "1": return ""   # a branch or background work runs in the layout there is: only the live conversation itself, or loading on purpose, may have the server its context sits in loaded again
         o = body.get("options") if isinstance(body.get("options"), dict) else {}
@@ -759,6 +767,7 @@ class MainServer(Service):
 
     async def load(self, model: dict, body: dict, session: str, _replanned: int = 0):
         (loras, absent), meta = held_loras(body), await model_meta(model)
+        if loras is None: loras = list(self.loras) if self.model and self.model["path"] == model["path"] else []   # loaded again for another reason: with the adapters it had
         if absent: print(f"""[LLAMA] LoRA(s) not on this machine, loaded without them: {", ".join(absent)} (place them in {lora_dir()})""", flush=True)
         async with self.lock:
             room = budget.can_free(services.REG, self.name, alone=False)
@@ -949,7 +958,7 @@ class LlamaAdapter(Adapter):
         self.mains, self.roles = {}, {}
         self.main = MainServer()
 
-    def models(self) -> list: return [_model_entry(m) for m in scan_models()]
+    def models(self) -> list: return [_model_entry(m) for m in scan_models()] + _lora_entries()
     def status(self) -> dict:
         inf = optim.info()
         return {

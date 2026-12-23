@@ -1,0 +1,387 @@
+{
+  "_doc": "Declarative model family profiles for Magpie/modules/sd_cpp. Ordered with locked-in primary stack first (Qwen-Image-2.1 Turbo & Base, Ideogram 4.6 Dev, Wan 2.1 FLF2V), plus optional profiles for any other GGUFs dropped into image_models/. Add custom *.json files under image_models/recipes/ to extend or override without editing Python.",
+  "profiles": {
+    "qwen_image_21_turbo": {
+      "label": "Qwen-Image-2.1 Turbo (Fast Draft + Small & Simple w/ RGBA, 8-step, shares Main encoder/VAE/LoRAs)",
+      "tier": "draft_and_simple",
+      "family": "qwen_image_2.1",
+      "sd_recipe": "qwen-image-21-turbo",
+      "kind": "image",
+      "match": [
+        "qwen[-_ ]?image[-_ ]?2[._]?1.*turbo"
+      ],
+      "defaults": {
+        "steps": 8,
+        "guidance_scale": 1.0,
+        "sampler": "euler",
+        "scheduler": "discrete",
+        "sigmas": "qwen-image-2.1-turbo",
+        "shift": null,
+        "width": 768,
+        "height": 768,
+        "align": 32,
+        "max_len": 4096
+      },
+      "features": {
+        "txt2img": true,
+        "img2img": true,
+        "inpaint": true,
+        "multi_ref": true,
+        "max_refs": 10,
+        "rgba": true,
+        "lora": true,
+        "negative_prompt": false,
+        "long_prose": true,
+        "controlnet": false,
+        "video": false
+      },
+      "slots": {
+        "llm": {
+          "required": true,
+          "patterns": [
+            "qwen3[-_ ]?vl[-_ ]?8b",
+            "qwen3vl[-_ ]?8b"
+          ],
+          "exclude": [
+            "mmproj"
+          ]
+        },
+        "llm_vision": {
+          "required": false,
+          "patterns": [
+            "mmproj.*qwen3[-_ ]?vl",
+            "qwen3[-_ ]?vl.*mmproj",
+            "mmproj"
+          ]
+        },
+        "vae": {
+          "required": true,
+          "patterns": [
+            "qwen[-_ ]?image[-_ ]?2[._]?1.*vae"
+          ]
+        }
+      },
+      "lora_subdirs": [
+        "qwen_image_2.1",
+        "qwen_image_21",
+        "qwen21"
+      ],
+      "rgba_wrap": {
+        "prefix": "This is an RGBA image with transparency. ",
+        "suffix": " The image has alpha channel and the background is transparent."
+      }
+    },
+    "qwen_image_21_base": {
+      "label": "Qwen-Image-2.1 Base (Main: 40-step 4K-prose adherence, 2.5D anime, 10 refs, inpaint, RGBA, LoRAs)",
+      "tier": "main",
+      "family": "qwen_image_2.1",
+      "sd_recipe": "qwen-image-21",
+      "kind": "image",
+      "match": [
+        "qwen[-_ ]?image[-_ ]?2[._]?1"
+      ],
+      "defaults": {
+        "steps": 40,
+        "guidance_scale": 4.0,
+        "sampler": "euler",
+        "scheduler": "discrete",
+        "sigmas": null,
+        "shift": null,
+        "width": 1024,
+        "height": 1024,
+        "align": 32,
+        "max_len": 4096
+      },
+      "features": {
+        "txt2img": true,
+        "img2img": true,
+        "inpaint": true,
+        "multi_ref": true,
+        "max_refs": 10,
+        "rgba": true,
+        "lora": true,
+        "negative_prompt": true,
+        "long_prose": true,
+        "controlnet": false,
+        "video": false
+      },
+      "slots": {
+        "llm": {
+          "required": true,
+          "patterns": [
+            "qwen3[-_ ]?vl[-_ ]?8b",
+            "qwen3vl[-_ ]?8b"
+          ],
+          "exclude": [
+            "mmproj"
+          ]
+        },
+        "llm_vision": {
+          "required": false,
+          "patterns": [
+            "mmproj.*qwen3[-_ ]?vl",
+            "qwen3[-_ ]?vl.*mmproj",
+            "mmproj"
+          ]
+        },
+        "vae": {
+          "required": true,
+          "patterns": [
+            "qwen[-_ ]?image[-_ ]?2[._]?1.*vae"
+          ]
+        }
+      },
+      "lora_subdirs": [
+        "qwen_image_2.1",
+        "qwen_image_21",
+        "qwen21"
+      ],
+      "rgba_wrap": {
+        "prefix": "This is an RGBA image with transparency. ",
+        "suffix": " The image has alpha channel and the background is transparent."
+      }
+    },
+    "ideogram_46_dev": {
+      "label": "Ideogram 4.6 Dev (Technical, diagrams, typography, low-drift edits; shares Qwen3-VL-8B)",
+      "tier": "technical",
+      "family": "ideogram_4.6",
+      "sd_recipe": "ideogram-46-dev",
+      "kind": "image",
+      "match": [
+        "ideogram[-_ .]?4[._]?6",
+        "ideogram[-_ .]?46"
+      ],
+      "defaults": {
+        "steps": 12,
+        "guidance_scale": 1.0,
+        "sampler": "euler",
+        "scheduler": "discrete",
+        "sigmas": null,
+        "shift": null,
+        "width": 1024,
+        "height": 1024,
+        "align": 16,
+        "max_len": 2048
+      },
+      "features": {
+        "txt2img": true,
+        "img2img": true,
+        "inpaint": true,
+        "multi_ref": true,
+        "max_refs": 8,
+        "rgba": false,
+        "lora": true,
+        "negative_prompt": false,
+        "long_prose": true,
+        "controlnet": false,
+        "video": false
+      },
+      "slots": {
+        "llm": {
+          "required": true,
+          "patterns": [
+            "qwen3[-_ ]?vl[-_ ]?8b",
+            "qwen3vl[-_ ]?8b"
+          ],
+          "exclude": [
+            "mmproj"
+          ]
+        },
+        "vae": {
+          "required": true,
+          "patterns": [
+            "ideogram[-_ .]?4[._]?6.*vae",
+            "ideogram.*vae"
+          ]
+        }
+      },
+      "lora_subdirs": [
+        "ideogram_4.6",
+        "ideogram46"
+      ]
+    },
+    "wan21_flf2v": {
+      "label": "Wan 2.1 / 2.2 Video (Animation: T2V / I2V / FLF2V start+end animatic bridging to GIF/MP4)",
+      "tier": "animation",
+      "family": "wan",
+      "sd_recipe": "wan22-i2v",
+      "kind": "video",
+      "match": [
+        "wan[-_ .]?2[._]?[12]"
+      ],
+      "defaults": {
+        "steps": 25,
+        "guidance_scale": 5.0,
+        "sampler": "euler",
+        "scheduler": "discrete",
+        "sigmas": null,
+        "shift": 5.0,
+        "width": 832,
+        "height": 480,
+        "align": 16,
+        "video_frames": 33,
+        "fps": 16
+      },
+      "features": {
+        "txt2img": false,
+        "img2img": false,
+        "inpaint": false,
+        "multi_ref": false,
+        "max_refs": 2,
+        "rgba": false,
+        "lora": true,
+        "negative_prompt": true,
+        "long_prose": true,
+        "controlnet": false,
+        "video": true,
+        "start_end_frames": true
+      },
+      "slots": {
+        "t5xxl": {
+          "required": true,
+          "patterns": [
+            "umt5[-_ ]?xxl",
+            "t5[-_ ]?xxl"
+          ]
+        },
+        "vae": {
+          "required": true,
+          "patterns": [
+            "wan[-_ .]?2[._]?[12].*vae",
+            "wan.*vae"
+          ]
+        },
+        "clip_vision": {
+          "required": false,
+          "patterns": [
+            "clip[-_ ]?vision",
+            "open_clip"
+          ]
+        }
+      },
+      "lora_subdirs": [
+        "wan",
+        "wan21",
+        "wan22"
+      ]
+    },
+    "flux2_klein_base": {
+      "label": "FLUX.2 Klein Base (optional A/B via sd.cpp Vulkan)",
+      "tier": "optional",
+      "family": "flux2",
+      "sd_recipe": "flux-2-klein-base",
+      "kind": "image",
+      "match": [
+        "flux[-_ .]?2.*klein.*base"
+      ],
+      "defaults": {
+        "steps": 50,
+        "guidance_scale": 4.0,
+        "sampler": "euler",
+        "scheduler": "discrete",
+        "sigmas": null,
+        "shift": null,
+        "width": 1024,
+        "height": 1024,
+        "align": 16,
+        "max_len": 512
+      },
+      "features": {
+        "txt2img": true,
+        "img2img": true,
+        "inpaint": true,
+        "multi_ref": true,
+        "max_refs": 4,
+        "rgba": false,
+        "lora": true,
+        "negative_prompt": true,
+        "long_prose": false,
+        "controlnet": false,
+        "video": false
+      },
+      "slots": {
+        "llm": {
+          "required": true,
+          "patterns": [
+            "qwen3[-_ ]?8b"
+          ],
+          "exclude": [
+            "mmproj",
+            "vl"
+          ]
+        },
+        "vae": {
+          "required": true,
+          "patterns": [
+            "flux[-_ .]?2.*vae",
+            "flux2.*ae",
+            "ae\\.safetensors"
+          ]
+        }
+      },
+      "lora_subdirs": [
+        "flux2",
+        "flux2_klein"
+      ]
+    },
+    "flux2_klein_distilled": {
+      "label": "FLUX.2 Klein Distilled (optional 4-step A/B via sd.cpp Vulkan)",
+      "tier": "optional",
+      "family": "flux2",
+      "sd_recipe": "flux-2-klein",
+      "kind": "image",
+      "match": [
+        "flux[-_ .]?2.*klein"
+      ],
+      "defaults": {
+        "steps": 4,
+        "guidance_scale": 1.0,
+        "sampler": "euler",
+        "scheduler": "discrete",
+        "sigmas": null,
+        "shift": null,
+        "width": 1024,
+        "height": 1024,
+        "align": 16,
+        "max_len": 512
+      },
+      "features": {
+        "txt2img": true,
+        "img2img": true,
+        "inpaint": true,
+        "multi_ref": true,
+        "max_refs": 4,
+        "rgba": false,
+        "lora": true,
+        "negative_prompt": false,
+        "long_prose": false,
+        "controlnet": false,
+        "video": false
+      },
+      "slots": {
+        "llm": {
+          "required": true,
+          "patterns": [
+            "qwen3[-_ ]?8b"
+          ],
+          "exclude": [
+            "mmproj",
+            "vl"
+          ]
+        },
+        "vae": {
+          "required": true,
+          "patterns": [
+            "flux[-_ .]?2.*vae",
+            "flux2.*ae",
+            "ae\\.safetensors"
+          ]
+        }
+      },
+      "lora_subdirs": [
+        "flux2",
+        "flux2_klein"
+      ]
+    }
+  }
+}

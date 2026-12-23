@@ -2,7 +2,7 @@
 import os, re, time, json, uuid
 from pathlib import Path
 import httpx
-from core import jobs, services, modules, api, journal, settings, files as store
+from core import jobs, services, modules, api, journal, pools, settings, files as store
 from core.http import Router, HTTPException, HTMLResponse, json_body, ndjson, sse
 
 router = Router()
@@ -77,7 +77,9 @@ async def ol_tags(request):
     return {"models": [_tag(m) for m in modules.models("" if c == "*" else c) + ([m for m in modules.models("embed")] if c == "chat" else [])]}
 
 @router.get("/api/ps")
-async def ol_ps(request): return {"models": [{"name": s.meta.get("model", s.name), "model": s.meta.get("model", s.name), "service": s.name, "size": 0, "size_vram": 0, "context_length": s.meta.get("ctx", 0), "kv_cache_type": s.meta.get("kv"), "rss_gb": s.rss_gb(), "plan": (s.info().get("plan"))} for s in services.running()]}
+async def ol_ps(request):
+    """What is loaded; and for another node (it names itself), what others than it have here per model: {"direct": asked of this node itself, "nodes": passed on by further nodes}."""
+    return {"others": pools.elsewhere(request.headers.get("x-magpie-from", "")), "models": [{"name": s.meta.get("model", s.name), "model": s.meta.get("model", s.name), "service": s.name, "size": 0, "size_vram": 0, "context_length": s.meta.get("ctx", 0), "kv_cache_type": s.meta.get("kv"), "rss_gb": s.rss_gb(), "plan": (s.info().get("plan"))} for s in services.running()]}
 
 @router.post("/api/show")
 async def ol_show(request):

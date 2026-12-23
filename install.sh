@@ -20,4 +20,5 @@ if [ ! -x .venv/bin/pip ] && ! venv; then
 fi
 .venv/bin/pip install --quiet --no-cache-dir -r requirements.txt
 .venv/bin/python magpie.py setup "$@"
+[ -n "$TERMUX_VERSION" ] && { echo; sh phone_limits.sh check || true; echo; }   # Android ends long-running programs unless told not to
 case " $* " in *" --autostart "*) echo "Key: data/state/first_admin.key, or MAGPIE_ADMIN_KEY in magpie.env" ;; *) echo "Run it: ./run.sh (or start it with the machine: .venv/bin/python magpie.py autostart on)    Key: data/state/first_admin.key, or set MAGPIE_ADMIN_KEY" ;; esac

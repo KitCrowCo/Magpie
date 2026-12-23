@@ -1,0 +1,88 @@
+{
+  "name": "svg",
+  "for": [
+    "image",
+    "svg"
+  ],
+  "label": "Raster-to-SVG vectorization via VTracer (pure Rust wheel, CPU-only, <1s on any node including Raspberry Pi)",
+  "provides": [
+    "image_to_svg"
+  ],
+  "settings": {
+    "adapters.svg_vtracer.idle_stop_s": {
+      "when": "runtime"
+    }
+  },
+  "drivers": [
+    {
+      "name": "vtracer_py",
+      "install": [
+        {
+          "pip": [
+            "vtracer",
+            "fastapi",
+            "uvicorn",
+            "pillow"
+          ]
+        }
+      ],
+      "credits": {
+        "project": "VTracer (VisionCortex)",
+        "url": "https://github.com/visioncortex/vtracer",
+        "license": "MIT"
+      }
+    }
+  ],
+  "defaults": {
+    "_doc": "Lightweight CPU-only SVG vectorizer over VisionCortex VTracer.",
+    "adapters": {
+      "svg_vtracer": {
+        "capabilities": {
+          "image_to_svg": {
+            "path": "/vectorize"
+          }
+        },
+        "runtime": {
+          "cmd": [
+            "{python}",
+            "-m",
+            "uvicorn",
+            "worker:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "{port}"
+          ],
+          "cwd": "{dir}",
+          "health": "/system/status",
+          "start_timeout_s": 60,
+          "stop_timeout_s": 10,
+          "env": {
+            "OUTPUT_DIR": "{loc:outputs}"
+          }
+        },
+        "memory": {
+          "ram_gb": 0.5,
+          "gpu_gb": 0.0,
+          "model_factor": 1.0,
+          "base_gb": 0.3
+        },
+        "idle_stop_s": 600,
+        "models": [
+          {
+            "call": "modules.svg.listing:models"
+          }
+        ],
+        "info": {
+          "svg_status": {
+            "path": "/system/status",
+            "stopped": {
+              "status": "stopped",
+              "backend": "vtracer"
+            }
+          }
+        }
+      }
+    }
+  }
+}
